@@ -5,12 +5,12 @@
 - 纯 Go 原生桌面应用（macOS Cocoa + Metal，无 Electron / 无 WebView / 无 JS 前端框架）
 - 单文档多块模型 + **块内独立行号（每块从 1 起算）** + **邻近块交替纯实色区分**（极简边框、无顶部臃肿文字工具栏、标签页切换、关闭块折叠与代码折叠）
 - **极简左侧文件树 + 右键菜单 + 底部 `Buffers | Search` 切换**（已移除“快速定位块”列表），**右上角浮动查找/替换卡片**与 **Heynote 翠绿底部图标状态栏**
-- **默认块类型为 Markdown**，支持默认渲染结果与源码一键切换（`⌘+E`），支持剪贴板/拖拽图片与图文混合粘贴（自动落盘 `assets/`）
+- **默认块类型为 Markdown（同屏混合渲染 + 原地实时编辑）**：Markdown 块与 Go/JSON/SQL/Math 等代码块在**同一个连续滚动文档**中无缝混合呈现；每个 Markdown 块（渲染态与源码态）**右上角均提供眼睛图标**一键切换模式；渲染态下点击任意节点即可原地进入实时编辑（Obsidian Live Preview 风格），并支持粘贴/拖拽图片与图文混合内容（自动落盘 `assets/`）
 - 核心七包（`editorcore` / `blockengine` / `langservice` / `mathblock` / `markdown` / `persistence` / `samples`）**零 Viva 依赖**
 
 ## 运行截图预览
 
-| 暗色主题多语言工作区（文件夹与多缓冲区 + 无贴膜实色块） | 亮色主题多语言工作区（纯净白/浅灰交替邻近块） |
+| 暗色主题混合渲染（Markdown + 右上角眼睛 + Go/JSON） | 亮色主题全源码（Markdown 源码右上角眼睛 + 独立行号） |
 | --- | --- |
 | ![暗色主题](docs/screenshots/01-dark-workspace.png) | ![亮色主题](docs/screenshots/02-light-workspace.png) |
 
@@ -22,7 +22,7 @@
 | --- | --- |
 | ![IME 与 Unicode](docs/screenshots/05-cjk-unicode-ime.png) | ![性能诊断](docs/screenshots/06-diagnostics-panel.png) |
 
-| Math Block 跟随式翠绿可点击结果按钮 | 默认 Markdown 渲染视图 + 真实 PNG 图片混排 |
+| Math Block 跟随式翠绿可点击结果按钮 | 混合渲染：Markdown + 真实 PNG 图片 + 下方 Go 代码 |
 | --- | --- |
 | ![Math Block](docs/screenshots/07-math-and-multiline.png) | ![Markdown 渲染与图片](docs/screenshots/08-markdown-render-and-image.png) |
 
@@ -70,7 +70,7 @@ go build -tags vivahead -o bin/screenshot-gen ./cmd/screenshot-gen
 - **文件夹与多缓冲区（Buffers）**：左侧极简文件树（支持展开/折叠目录、右键上下文菜单重命名/移动到文件夹/新建/删除）与底部 `Buffers | Search` 双页签（含跨缓冲区全文搜索跳转），顶部提供干净的缓冲区标签条与 `+` 图标按钮，兼容迁移旧版单文件 `scratchpad.heynote.txt`。磁盘结构为 `workspace.json` + `buffers/*.heynote.txt` + `assets/*`。
 - **块内独立行号与邻近块区分**：关闭 Viva 全局连续行号，自绘 44px 独立行号栏与 1px 竖分隔线，使**每个块均从 `1` 重新计行号**（状态栏 `Ln X Col Y` 同步为块内相对位置）；首块默认隐式 Markdown 无顶部多余空行；明暗双主题以纯实色交替背景 + 1px 横分隔线区分邻近块。
 - **浮动查找与图标化翠绿状态栏**：`⌘+F` 在编辑器右上角以带阴影边框的浮窗展开，不挤压编辑器布局，作用域切换为纯图标按钮（当前块/跨块）；底部状态栏采用 Heynote 翠绿配色，以 Lucide 风格矢量图标提供侧栏开关、Markdown 模式切换、格式化、自动折行、查找、主题切换与右下角设置菜单（含命令面板、加载示例与性能诊断）。
-- **默认 Markdown 渲染与图片粘贴**：默认块语言为 **Markdown**，非空块默认展示渲染结果（标题、粗体/斜体、行内代码、代码块、引用、表格、可点击回写的任务复选框与图片），按 `⌘ + E` 切换源码/渲染；支持粘贴纯 PNG 图片、图片文件、拖入图片及图文混合内容（自动保存至 `assets/` 并按 SHA-256 去重）。
+- **Markdown 混合渲染、右上角眼睛切换与原地实时编辑**：废除单块全屏替换渲染，所有渲染态 Markdown 块与 Go/JSON/SQL/Math 等代码块在**同一连续滚动视图**中混合排布，共享统一的 `44px` 槽宽与贯穿全页的 `1px` 竖分隔线。每个 Markdown 块（无论是渲染态还是源码态）右上角均有**眼睛图标**一键切换渲染/源码（`⌘+E`）。渲染态下点击任意标题、段落、列表文字、引用、代码块或表格即可**原地进入实时编辑**（其余节点保持渲染，复选框方块仍支持直接勾选回写，`Escape` 退出实时编辑恢复整块渲染，上下键无缝跨节点/跨块移动）；支持粘贴纯 PNG 图片、图片文件、拖入图片及图文混合内容（自动保存至 `assets/` 并按 SHA-256 去重）。
 - **大文本连续编辑（关闭折叠）**：已彻底关闭块折叠与代码折叠，并通过 Viva 原生 `window.TextInput{State, OnEvent}` 让方向键、`Backspace`/`Delete`、`Undo`/`Redo` 顺滑跨越隐藏分隔符；非首空块再按 `Backspace` 自动删除并返回上一块末尾。
 - **双模式查找与块级操作隔离**：查找默认仅搜索「当前块」（可切「跨块」）；格式化支持 JSON、JavaScript/TypeScript、HTML、CSS、Markdown、Go、SQL、YAML；跨块复制自动保留起始块语言头。
 - **Math Block 实时计算块**：紧跟每行文本末尾渲染翠绿圆角结果按钮，点击即可快速复制结果；支持中文变量、`prev`/`ans`、百分比、分段 `sum`/`avg`、常用函数及单位换算（含英文全称/复数与变量单位延续）。

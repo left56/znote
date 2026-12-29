@@ -128,7 +128,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// 1. 暗色主题主工作区（邻近块交替实色、块内独立行号从 1 起算、干净标签条与左侧文件树）
+	// 1. 暗色主题主工作区（同屏混合渲染：渲染态 Markdown + 右上角眼睛图标 + Go/JSON 代码块独立行号）
 	capture(filepath.Join(outDir, "01-dark-workspace.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       true,
@@ -138,12 +138,11 @@ func main() {
 		a.CreateBufferInFolder("待办清单", "")
 		a.SwitchBuffer(a.Workspace().Index().Buffers[0].ID)
 		a.SetShowSidebar(true)
-		a.JumpToBlock(1) // 定位到 Go 块以展示连续代码编辑器与多块独立行号
 		_ = sess.Frame()
-		a.Code().SetScrollY(0)
+		_ = sess.Frame()
 	})
 
-	// 2. 亮色主题主工作区（纯净白/浅灰交替邻近块、极简边框与翠绿状态栏）
+	// 2. 亮色主题主工作区（全源码模式：块 0 Markdown 右上角带眼睛图标 + 多块独立行号从 1 起算）
 	capture(filepath.Join(outDir, "02-light-workspace.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       false,
@@ -153,6 +152,7 @@ func main() {
 		a.CreateBufferInFolder("文件3", "")
 		a.SwitchBuffer(a.Workspace().Index().Buffers[0].ID)
 		a.SetShowSidebar(true)
+		a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 		a.JumpToBlock(1) // 展示多块独立行号
 		_ = sess.Frame()
 		a.Code().SetScrollY(0)
@@ -180,6 +180,7 @@ func main() {
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
 		a.SetShowSidebar(true)
+		a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 		a.JumpToBlock(1)
 		_ = sess.Frame()
 		idx := a.Index()
@@ -214,6 +215,7 @@ func main() {
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
 		a.SetShowSidebar(false)
+		a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 		a.JumpToBlock(1)
 		a.SetShowDiagnostics(true)
 		a.RunInlineBenchmark()
@@ -230,7 +232,7 @@ func main() {
 		a.JumpToBlock(0)
 	})
 
-	// 8. 默认 Markdown 渲染视图 + 粘贴真实 PNG 图片图文混排
+	// 8. 混合渲染：Markdown（含真实 PNG 图片与右上角眼睛）+ 下方 Go/JSON 代码同屏呈现
 	capture(filepath.Join(outDir, "08-markdown-render-and-image.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       false,
@@ -240,6 +242,8 @@ func main() {
 		a.JumpToBlock(0)
 		a.SetClipboardProvider(fakeShotClipboard{pngBytes: makeDemoBannerPNG()})
 		a.PasteImageOrMixed("以下为粘贴进来的真实 PNG 图片预览（图文混排已自动保存至 assets/）：")
+		_ = sess.Frame()
+		_ = sess.Frame()
 	})
 
 	// 9. ⌘+Shift+P 命令面板弹窗

@@ -5,21 +5,19 @@ import (
 	"strings"
 
 	"github.com/left56/znote/internal/blockengine"
+	"github.com/left56/znote/internal/editorcore"
 	"github.com/left56/znote/internal/langservice"
 	"github.com/left56/znote/internal/markdown"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/ui/codeeditor"
 )
 
-// IsActiveBlockMarkdownRendered 判断当前激活块是否应显示 Markdown 渲染结果视图。
-// 规则：Markdown 块默认展示渲染结果；当该块在 mdSourceMode 中标记为 true 时展示源码编辑器。
+// IsActiveBlockMarkdownRendered 判断当前激活块是否处于 Markdown 渲染模式。
+// 规则：Markdown 块默认展示渲染结果；当该块在 mdSourceMode 中标记为 true 时展示纯源码。
 func (a *App) IsActiveBlockMarkdownRendered() bool {
 	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
-		return false
-	}
-	// 组合输入期间保持源码编辑画布不卸载，避免中断中文 IME。
-	if _, composing := a.doc.Composition(); composing {
 		return false
 	}
 	b := a.index.Blocks[a.activeBlock]
@@ -47,6 +45,8 @@ func (a *App) ToggleMarkdownMode() bool {
 	}
 	nextSource := !a.mdSourceMode[b.ID]
 	a.mdSourceMode[b.ID] = nextSource
+	a.mdLiveEditBlockID = ""
+	a.resetMixedSliceHeights()
 	if nextSource {
 		a.focusEditorPending = true
 		a.statusNotice = "已切换到 Markdown 源码模式"
@@ -62,6 +62,67 @@ func (a *App) SetMarkdownSourceMode(blockID string, source bool) {
 		a.mdSourceMode = make(map[string]bool)
 	}
 	a.mdSourceMode[blockID] = source
+	if a.mdLiveEditBlockID == blockID {
+		a.mdLiveEditBlockID = ""
+	}
+	a.resetMixedSliceHeights()
+	if source {
+		if b, idx := a.index.BlockByID(blockID); b != nil {
+			caretB := a.doc.ByteOffset(a.doc.Caret())
+			if caretB < b.ContentStart || caretB > b.ContentEnd {
+				r := a.doc.RuneIndex(b.ContentStart)
+				a.doc.SetSelection(text.Range{Start: r, End: r})
+			}
+			a.activeBlock = idx
+		}
+		a.focusEditorPending = true
+	}
+}
+
+// StartMarkdownLiveEdit 在渲染态 Markdown 块中原地进入指定文档行的实时编辑态。
+func (a *App) StartMarkdownLiveEdit(blockIdx, docLine int) bool {
+	if a.index == nil || blockIdx < 0 || blockIdx >= len(a.index.Blocks) {
+		return false
+	}
+	b := a.index.Blocks[blockIdx]
+	if b.Language != blockengine.LangMarkdown {
+		return false
+	}
+	if docLine < b.ContentStartLine {
+		docLine = b.ContentStartLine
+	}
+	if docLine > b.EndLine {
+		docLine = b.EndLine
+	}
+	val := a.doc.String()
+	_, lineEndB := editorcore.LineByteRange(val, docLine)
+	lineEndB = max(b.ContentStart, min(lineEndB, b.ContentEnd))
+	r := a.doc.RuneIndex(lineEndB)
+	a.doc.SetSelection(text.Range{Start: r, End: r})
+	a.activeBlock = blockIdx
+	a.mdLiveEditBlockID = b.ID
+	a.focusEditorPending = true
+	a.syncDocumentState()
+	return true
+}
+
+// ExitMarkdownLiveEdit 退出当前 Markdown 块的原地实时编辑态，整块恢复渲染展示。
+func (a *App) ExitMarkdownLiveEdit() {
+	a.mdLiveEditBlockID = ""
+}
+
+// IsMarkdownLiveEditing 报告指定块当前是否正处于渲染态原地实时编辑模式。
+func (a *App) IsMarkdownLiveEditing(blockID string) bool {
+	return a.mdLiveEditBlockID != "" && a.mdLiveEditBlockID == blockID
+}
+
+// MarkdownEyeButtons 返回最近一帧中源码态 Markdown 块右上角眼睛按钮热区列表（供测试校验）。
+func (a *App) MarkdownEyeButtons() []gfx.Rect {
+	out := make([]gfx.Rect, len(a.mdToggleBtns))
+	for i, b := range a.mdToggleBtns {
+		out[i] = b.rect
+	}
+	return out
 }
 
 // ToggleMarkdownCheckboxAtLine 点击渲染视图中的任务复选框时直接回写底层文档。
@@ -82,78 +143,183 @@ func (a *App) ToggleMarkdownCheckboxAtLine(blockIdx, relLine int) bool {
 	return true
 }
 
-func (a *App) renderMarkdownBlockView(b blockengine.Block, blockIdx int) {
+// renderInlineMarkdownBlock 在统一混合文档流中渲染单个 Markdown 块：
+// - 左侧保留与代码块对齐的 44px 空白槽与 1px 竖分隔线，保持整页边框贯通；
+// - 右上角提供眼睛图标一键切到源码模式（旁置轻巧粘贴图片图标）；
+// - 支持原地实时编辑（点击任意节点就地替换为嵌入式编辑切片，其余节点保持富文本渲染）。
+func (a *App) renderInlineMarkdownBlock(b blockengine.Block, blockIdx int, slicePoolIdx *int) {
 	bg := blockSurfaceColor(a.darkTheme, blockIdx)
 	hairline := blockHairlineColor(a.darkTheme)
+	gutterDiv := gutterDividerColor(a.darkTheme)
 	content := a.index.BlockContent(b)
 	nodes := markdown.Parse(content)
 
-	ui.Column().Fill().Background(bg).Children(func() {
-		// 极简纯图标顶部栏（粘贴图片 / 切换源码）
-		ui.Row().FillWidth().Height(28).PadX(12).Gap(4).Items(ui.Center).Children(func() {
-			ui.Spacer()
-			if chromeIconButton(iconImage, "粘贴图片", "粘贴图片或图文混合内容 (⌘V)", false,
-				a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
-				clipText, _ := a.clipboardRead.Text()
-				if !a.PasteImageOrMixed(clipText) {
-					a.statusNotice = "剪贴板中未检测到图片"
-				}
+	// 计算原地实时编辑区间（相对于当前块正文的 0-based 行号）
+	liveEditing := a.mdLiveEditBlockID == b.ID && a.activeBlock == blockIdx
+	liveRelStart, liveRelEnd := -1, -1
+	if liveEditing {
+		caretB := a.doc.ByteOffset(a.doc.Caret())
+		caretDocLine := editorcore.PositionAt(a.doc.String(), caretB).Line
+		caretRel := max(0, caretDocLine-b.ContentStartLine)
+		matched := false
+		for _, nd := range nodes {
+			if caretRel >= nd.LineIndex && caretRel <= nd.EndLine {
+				liveRelStart = nd.LineIndex
+				liveRelEnd = nd.EndLine
+				matched = true
+				break
 			}
-			if chromeIconButton(iconCode, "编辑源码", "切换到 Markdown 源码 (⌘E)", false,
-				a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
-				a.ToggleMarkdownMode()
-			}
-		})
+		}
+		if !matched {
+			liveRelStart = caretRel
+			liveRelEnd = caretRel
+		}
+	}
 
-		ui.Scroll().Fill().Children(func() {
-			ui.Column().FillWidth().PadX(28).PadY(20).Gap(10).Children(func() {
-				if len(nodes) == 0 {
-					ui.Text("当前 Markdown 块为空，按 ⌘E 或点击右上角「编辑源码」开始输入，或按 ⌘V 直接粘贴图片。").
-						FontSize(13).Muted()
-				}
-				for ni, node := range nodes {
-					ui.KeyInt(ni)
-					switch node.Kind {
-					case markdown.NodeHeading:
-						a.renderMDHeading(node, hairline)
-					case markdown.NodeParagraph:
-						a.renderMDParagraph(node)
-					case markdown.NodeImage:
-						a.renderMDImage(node.Alt, node.URL)
-					case markdown.NodeListItem:
-						a.renderMDListItem(blockIdx, node)
-					case markdown.NodeBlockquote:
-						a.renderMDBlockquote(node)
-					case markdown.NodeCodeBlock:
-						a.renderMDCodeBlock(node)
-					case markdown.NodeDivider:
-						ui.Divider()
-					case markdown.NodeTable:
-						a.renderMDTable(node)
+	renderLiveSlice := func(relStart, relEnd int) {
+		s := a.ensureMixedSlice(*slicePoolIdx)
+		*slicePoolIdx++
+		s.kind = sliceMarkdownLive
+		s.startBlock = blockIdx
+		s.endBlock = blockIdx
+		s.liveStartLine = b.ContentStartLine + relStart
+		s.liveEndLine = b.ContentStartLine + relEnd
+		sliceVal, ok := a.syncSliceBounds(s)
+		if !ok {
+			return
+		}
+		h := s.measuredHeight
+		if h <= 0 {
+			h = s.estimatedHeight(sliceVal)
+		}
+		codeeditor.CanvasView("MarkdownLiveEditor", &s.canvas).FillWidth().Height(h)
+	}
+
+	_, activeBorder, _ := activeSidebarRowColors(a.darkTheme)
+	activeBg, _, _ := activeSidebarRowColors(a.darkTheme)
+
+	ui.Row().FillWidth().Background(bg).Children(func() {
+		// 与代码块 44px 行号槽完全对齐的左侧空白槽与 1px 竖分隔线
+		ui.Row().Width(43).FillHeight()
+		ui.Row().Width(1).FillHeight().Background(gutterDiv)
+
+		// 右侧内容区（自然高度流式排布，不嵌套内部 Scroll）
+		ui.Column().FillWidth().PadSides(8, 12, 12, 14).Gap(6).Children(func() {
+			// 块右上角极简图标栏：粘贴图片 + 眼睛（切换渲染/源码模式）
+			ui.Row().FillWidth().Height(22).Gap(4).Items(ui.Center).Children(func() {
+				ui.Spacer()
+				if chromeIconButton(iconImage, "粘贴图片", "粘贴图片或图文混合内容 (⌘V)", false,
+					a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
+					// 保证粘贴落在当前 Markdown 块
+					a.activeBlock = blockIdx
+					clipText, _ := a.clipboardRead.Text()
+					if !a.PasteImageOrMixed(clipText) {
+						a.statusNotice = "剪贴板中未检测到图片"
 					}
 				}
-
-				// 底部简洁块跳转图标栏（保持单文档多块连续工作流）
-				if len(a.index.Blocks) > 1 {
-					ui.Spacer().Height(8)
-					ui.Divider()
-					ui.Row().FillWidth().PadY(4).Gap(4).Items(ui.Center).Children(func() {
-						ui.Spacer()
-						if blockIdx > 0 {
-							if chromeIconButton(iconArrowUp, "上一块", "跳转到上一块 (⌘↑)", false,
-								a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
-								a.NavigateBlock(-1)
-							}
-						}
-						if blockIdx+1 < len(a.index.Blocks) {
-							if chromeIconButton(iconArrowDown, "下一块", "跳转到下一块 (⌘↓)", false,
-								a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
-								a.NavigateBlock(1)
-							}
-						}
-					})
+				if chromeIconButton(iconEye, "切换源码模式", "切换为 Markdown 源码 (⌘E)", true,
+					activeBorder, activeBg, activeBorder).Clicked() {
+					a.SetMarkdownSourceMode(b.ID, true)
 				}
 			})
+
+			if len(nodes) == 0 {
+				if liveEditing {
+					renderLiveSlice(liveRelStart, liveRelEnd)
+				} else {
+					emptyHint := ui.Row().FillWidth().PadY(4).Hit(ui.ID(), "编辑空 Markdown 块")
+					if emptyHint.Clicked() {
+						a.StartMarkdownLiveEdit(blockIdx, b.ContentStartLine)
+					}
+					emptyHint.Children(func() {
+						ui.Text("空 Markdown 块（点击直接编辑，⌘V 粘贴图片）").FontSize(13).Muted()
+					})
+				}
+				return
+			}
+
+			liveRendered := false
+			for ni, node := range nodes {
+				ui.KeyInt(ni)
+				// 若光标落在当前节点之前的空行，先插入该空行的原地编辑切片
+				if liveEditing && !liveRendered && liveRelEnd < node.LineIndex {
+					renderLiveSlice(liveRelStart, liveRelEnd)
+					liveRendered = true
+				}
+				// 若当前节点被原地编辑区间命中，则就地替换成嵌入式实时编辑器
+				if liveEditing && !liveRendered && node.LineIndex <= liveRelEnd && node.EndLine >= liveRelStart {
+					renderLiveSlice(liveRelStart, liveRelEnd)
+					liveRendered = true
+					continue
+				}
+
+				targetDocLine := b.ContentStartLine + node.LineIndex
+				switch node.Kind {
+				case markdown.NodeHeading:
+					wrap := ui.Column().FillWidth().Hit(ui.ID(), "编辑标题")
+					if wrap.Clicked() {
+						a.StartMarkdownLiveEdit(blockIdx, targetDocLine)
+					}
+					wrap.Children(func() {
+						a.renderMDHeading(node, hairline)
+					})
+				case markdown.NodeParagraph:
+					wrap := ui.Column().FillWidth().Hit(ui.ID(), "编辑段落")
+					if wrap.Clicked() {
+						a.StartMarkdownLiveEdit(blockIdx, targetDocLine)
+					}
+					wrap.Children(func() {
+						a.renderMDParagraph(node)
+					})
+				case markdown.NodeImage:
+					wrap := ui.Column().FillWidth().Hit(ui.ID(), "编辑图片语法")
+					if wrap.Clicked() {
+						a.StartMarkdownLiveEdit(blockIdx, targetDocLine)
+					}
+					wrap.Children(func() {
+						a.renderMDImage(node.Alt, node.URL)
+					})
+				case markdown.NodeListItem:
+					a.renderMDListItem(blockIdx, b.ContentStartLine, node)
+				case markdown.NodeBlockquote:
+					wrap := ui.Column().FillWidth().Hit(ui.ID(), "编辑引用")
+					if wrap.Clicked() {
+						a.StartMarkdownLiveEdit(blockIdx, targetDocLine)
+					}
+					wrap.Children(func() {
+						a.renderMDBlockquote(node)
+					})
+				case markdown.NodeCodeBlock:
+					wrap := ui.Column().FillWidth().Hit(ui.ID(), "编辑代码围栏")
+					if wrap.Clicked() {
+						a.StartMarkdownLiveEdit(blockIdx, targetDocLine)
+					}
+					wrap.Children(func() {
+						a.renderMDCodeBlock(node)
+					})
+				case markdown.NodeDivider:
+					wrap := ui.Row().FillWidth().PadY(4).Hit(ui.ID(), "编辑分割线")
+					if wrap.Clicked() {
+						a.StartMarkdownLiveEdit(blockIdx, targetDocLine)
+					}
+					wrap.Children(func() {
+						ui.Divider()
+					})
+				case markdown.NodeTable:
+					wrap := ui.Column().FillWidth().Hit(ui.ID(), "编辑表格")
+					if wrap.Clicked() {
+						a.StartMarkdownLiveEdit(blockIdx, targetDocLine)
+					}
+					wrap.Children(func() {
+						a.renderMDTable(node)
+					})
+				}
+			}
+
+			// 若光标落在最后一个节点之后的空行，在末尾渲染原地编辑切片
+			if liveEditing && !liveRendered {
+				renderLiveSlice(liveRelStart, liveRelEnd)
+			}
 		})
 	})
 }
@@ -162,7 +328,7 @@ func (a *App) renderMDHeading(node markdown.Node, hairline gfx.Color) {
 	var size float32
 	switch node.Level {
 	case 1:
-		size = 22
+		size = 21
 	case 2:
 		size = 18
 	case 3:
@@ -216,7 +382,6 @@ func (a *App) renderMDInlineSpans(spans []markdown.InlineSpan, fontSize float32)
 		ui.Wrap(spans[0].Text).FontSize(fontSize).Color(a.theme.Foreground)
 		return
 	}
-	// 检查是否含特殊样式，用紧凑行内 Row 呈现（短文字精排，长文自动折行兜底）。
 	totalLen := 0
 	for _, sp := range spans {
 		totalLen += len([]rune(sp.Text))
@@ -278,7 +443,7 @@ func (a *App) renderMDImage(alt, url string) {
 	})
 }
 
-func (a *App) renderMDListItem(blockIdx int, node markdown.Node) {
+func (a *App) renderMDListItem(blockIdx, blockStartLine int, node markdown.Node) {
 	indent := float32(node.Level * 18)
 	ui.Row().FillWidth().Gap(8).Items(ui.Center).PadX(indent).Children(func() {
 		if node.HasCheck {
@@ -301,7 +466,14 @@ func (a *App) renderMDListItem(blockIdx int, node markdown.Node) {
 		} else {
 			ui.Text("•").FontSize(14).Color(a.theme.MutedForeground)
 		}
-		a.renderMDInlineSpans(node.Spans, 14)
+		// 点击列表文字区域原地进入编辑态（不影响复选框独立点击）
+		textWrap := ui.Column().FillWidth().Hit(ui.ID(), "编辑列表项")
+		if textWrap.Clicked() {
+			a.StartMarkdownLiveEdit(blockIdx, blockStartLine+node.LineIndex)
+		}
+		textWrap.Children(func() {
+			a.renderMDInlineSpans(node.Spans, 14)
+		})
 	})
 }
 

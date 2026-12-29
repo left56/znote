@@ -13,6 +13,7 @@ import (
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
+	"github.com/vivaui/viva/window"
 )
 
 func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
@@ -1032,6 +1033,122 @@ func TestSidebarSearchFolderRenameAndFloatingFind(t *testing.T) {
 	}
 	if a.editorPaneRect.Width <= 0 || a.editorPaneRect.Height <= 0 {
 		t.Fatalf("editorPaneRect 应已记录有效尺寸: %+v", a.editorPaneRect)
+	}
+}
+
+func TestMixedMarkdownAndCodeBlocksUnifiedView(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	doc := "# 顶部标题\n\n第一段文字\n∞∞∞go\npackage main\nfunc main() {}\n∞∞∞markdown\n- [ ] 任务项\n\n第二段文字\n∞∞∞math\nx = 2 + 3\n"
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, doc)
+	a.Doc().SetSelection(text.Range{Start: 0, End: 0})
+	a.syncDocumentState()
+
+	// 首帧 + 第二帧让切片 measuredHeight 收敛
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧失败: %v", err)
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("第二帧失败: %v", err)
+	}
+
+	// 应进入统一混合视图，分段数为 4（渲染 MD / Go 切片 / 渲染 MD / Math 切片）
+	if !a.InMixedView() {
+		t.Fatal("含渲染态 Markdown 块时应启用统一混合视图")
+	}
+	if got := a.MixedSegmentCount(); got != 4 {
+		t.Fatalf("混合分段数 = %d, 期望 4", got)
+	}
+
+	// 渲染态 Markdown 下方的 Math 块必须同屏渲染出可点击结果胶囊
+	if pills := a.MathPills(); len(pills) == 0 || pills[0].CopyText != "5" {
+		t.Fatalf("混合视图中 Math 块结果胶囊未渲染: %+v", pills)
+	}
+
+	// 在 Go 块切片内通过 handleSliceTextEvent 插入文本并验证回写与 Undo
+	goBlk := a.Index().Blocks[1]
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(goBlk.ContentEnd), End: a.Doc().RuneIndex(goBlk.ContentEnd)})
+	a.syncDocumentState()
+	goSlice := a.activeCodeSlice()
+	if goSlice == nil || goSlice.kind != sliceBlocks {
+		t.Fatalf("未定位到 Go 块代码切片: %+v", goSlice)
+	}
+	insPosR := len([]rune(a.Index().BlockContent(goBlk)))
+	_, err := handleSliceTextEvent(a, goSlice, window.TextEvent{
+		Kind:           window.TextInsert,
+		Text:           "\n// mixed edit",
+		HasReplacement: true,
+		Replacement:    window.TextRange{Start: insPosR, End: insPosR},
+	})
+	if err != nil {
+		t.Fatalf("切片内编辑失败: %v", err)
+	}
+	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[1]), "// mixed edit") {
+		t.Fatalf("切片内编辑未回写底层文档: %q", a.Index().BlockContent(a.Index().Blocks[1]))
+	}
+	if !a.Doc().Undo() {
+		t.Fatal("切片内编辑应支持 Undo")
+	}
+
+	// 原地实时编辑渲染态 Markdown 块 0 的标题行，同时其余节点与 Go 块保持同屏呈现
+	if !a.StartMarkdownLiveEdit(0, 0) {
+		t.Fatal("StartMarkdownLiveEdit 失败")
+	}
+	if !a.IsMarkdownLiveEditing(a.Index().Blocks[0].ID) {
+		t.Fatal("块 0 应处于原地实时编辑状态")
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("原地实时编辑渲染帧失败: %v", err)
+	}
+	liveSlice := a.activeCodeSlice()
+	if liveSlice == nil || liveSlice.kind != sliceMarkdownLive {
+		t.Fatalf("原地编辑时未创建 sliceMarkdownLive 切片: %+v", liveSlice)
+	}
+	liveVal, _ := a.syncSliceBounds(liveSlice)
+	endR := len([]rune(liveVal))
+	_, err = handleSliceTextEvent(a, liveSlice, window.TextEvent{
+		Kind:           window.TextInsert,
+		Text:           " 新",
+		HasReplacement: true,
+		Replacement:    window.TextRange{Start: endR, End: endR},
+	})
+	if err != nil {
+		t.Fatalf("Markdown 原地编辑失败: %v", err)
+	}
+	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[0]), "# 顶部标题 新") {
+		t.Fatalf("Markdown 原地编辑未回写文档: %q", a.Index().BlockContent(a.Index().Blocks[0]))
+	}
+
+	// 按 Escape 退出原地编辑，恢复整块渲染
+	if res := a.onEditorKey(gfx.KeyEvent{Key: gfx.KeyEscape}); !res.Handled || a.IsMarkdownLiveEditing(a.Index().Blocks[0].ID) {
+		t.Fatal("按 Escape 应退出 Markdown 原地实时编辑态")
+	}
+
+	// 将块 0 切到源码模式：仍处于混合视图（因块 2 仍渲染），但分段合并为 3，且块 0 右上角应绘制眼睛按钮
+	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("块 0 源码模式渲染失败: %v", err)
+	}
+	if got := a.MixedSegmentCount(); got != 3 {
+		t.Fatalf("块 0 切源码后分段数应合并为 3，实际 %d", got)
+	}
+	if len(a.MarkdownEyeButtons()) != 1 {
+		t.Fatalf("源码态 Markdown 块右上角应绘制 1 个眼睛按钮，实际 %d", len(a.MarkdownEyeButtons()))
+	}
+
+	// 将块 2 也切到源码模式：全部为源码，应自动无缝回退至单画布模式
+	a.SetMarkdownSourceMode(a.Index().Blocks[2].ID, true)
+	if a.InMixedView() {
+		t.Fatal("全部 Markdown 块切源码后应回退单画布模式")
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("单画布回退渲染失败: %v", err)
+	}
+	if len(a.MarkdownEyeButtons()) != 2 {
+		t.Fatalf("单画布模式下 2 个源码态 Markdown 块均应绘制右上角眼睛按钮，实际 %d", len(a.MarkdownEyeButtons()))
 	}
 }
 

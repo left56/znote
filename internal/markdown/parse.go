@@ -47,7 +47,8 @@ type Node struct {
 	OrderNum  int
 	HasCheck  bool
 	Checked   bool
-	LineIndex int // 相对于 Markdown 块正文的零基行号（用于点击复选框精准回写）
+	LineIndex int // 相对于 Markdown 块正文的零基起始行号（用于点击复选框与原地编辑精准定位）
+	EndLine   int // 相对于 Markdown 块正文的零基闭区间末行号
 	Language  string
 	Raw       string
 	Alt       string
@@ -73,6 +74,7 @@ func Parse(content string) []Node {
 
 		// 1. 围栏代码块
 		if strings.HasPrefix(trimmed, "```") {
+			startLine := i
 			lang := strings.TrimSpace(trimmed[3:])
 			var body []string
 			i++
@@ -88,14 +90,15 @@ func Parse(content string) []Node {
 				Kind:      NodeCodeBlock,
 				Language:  lang,
 				Raw:       strings.Join(body, "\n"),
-				LineIndex: i,
+				LineIndex: startLine,
+				EndLine:   max(startLine, i-1),
 			})
 			continue
 		}
 
 		// 2. 分割线
 		if isDividerLine(trimmed) {
-			nodes = append(nodes, Node{Kind: NodeDivider, LineIndex: i})
+			nodes = append(nodes, Node{Kind: NodeDivider, LineIndex: i, EndLine: i})
 			i++
 			continue
 		}
@@ -108,6 +111,7 @@ func Parse(content string) []Node {
 				Raw:       text,
 				Spans:     ParseInline(text),
 				LineIndex: i,
+				EndLine:   i,
 			})
 			i++
 			continue
@@ -120,6 +124,7 @@ func Parse(content string) []Node {
 				Alt:       alt,
 				URL:       url,
 				LineIndex: i,
+				EndLine:   i,
 			})
 			i++
 			continue
@@ -127,6 +132,7 @@ func Parse(content string) []Node {
 
 		// 5. 表格（至少两行，且第二行为 | --- | 分隔行）
 		if i+1 < n && strings.Contains(trimmed, "|") && isTableSeparator(strings.TrimSpace(lines[i+1])) {
+			startLine := i
 			headers := splitTableRow(trimmed)
 			i += 2
 			var rows [][]string
@@ -142,7 +148,8 @@ func Parse(content string) []Node {
 				Kind:      NodeTable,
 				Headers:   headers,
 				Rows:      rows,
-				LineIndex: i,
+				LineIndex: startLine,
+				EndLine:   max(startLine, i-1),
 			})
 			continue
 		}
@@ -165,6 +172,7 @@ func Parse(content string) []Node {
 				Raw:       joined,
 				Spans:     ParseInline(joined),
 				LineIndex: startLine,
+				EndLine:   max(startLine, i-1),
 			})
 			continue
 		}
@@ -205,6 +213,7 @@ func Parse(content string) []Node {
 			Raw:       text,
 			Spans:     ParseInline(text),
 			LineIndex: startLine,
+			EndLine:   max(startLine, i-1),
 		})
 	}
 
@@ -298,7 +307,7 @@ func parseListItem(raw string, lineIndex int) (Node, bool) {
 	// 无序列表 / 复选框
 	if len(s) >= 2 && (s[0] == '-' || s[0] == '*' || s[0] == '+') && s[1] == ' ' {
 		rest := strings.TrimSpace(s[2:])
-		node := Node{Kind: NodeListItem, Level: level, LineIndex: lineIndex}
+		node := Node{Kind: NodeListItem, Level: level, LineIndex: lineIndex, EndLine: lineIndex}
 		switch {
 		case strings.HasPrefix(rest, "[ ] "):
 			node.HasCheck = true
@@ -341,6 +350,7 @@ func parseListItem(raw string, lineIndex int) (Node, bool) {
 			Raw:       rest,
 			Spans:     ParseInline(rest),
 			LineIndex: lineIndex,
+			EndLine:   lineIndex,
 		}, true
 	}
 	return Node{}, false

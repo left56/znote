@@ -748,6 +748,10 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 			a.syncDocumentState()
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
+		if a.mdLiveEditBlockID != "" {
+			a.mdLiveEditBlockID = ""
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
 		if a.showFind {
 			a.showFind = false
 			a.syncDocumentState()
@@ -839,6 +843,61 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 	if move == components.TextareaMoveNone {
 		return gfx.EventResult{}
 	}
+	if s := a.activeCodeSlice(); s != nil {
+		if sliceVal, ok := a.syncSliceBounds(s); ok {
+			fullCaretB := a.doc.ByteOffset(a.doc.Caret())
+			relCaret := max(0, min(fullCaretB-s.startB, len(sliceVal)))
+			relTo := s.code.Move(sliceVal, relCaret, move)
+			// 混合视图下上下键跨 Markdown 原地编辑节点 / 跨代码块连续平滑移动
+			if !extend && (move == components.TextareaMoveUp || move == components.TextareaMoveDown) {
+				caretLine := editorcore.PositionAt(a.doc.String(), fullCaretB).Line
+				if s.kind == sliceMarkdownLive && s.startBlock >= 0 && s.startBlock < len(a.index.Blocks) {
+					b := a.index.Blocks[s.startBlock]
+					if move == components.TextareaMoveUp && caretLine <= s.startLine {
+						if s.startLine > b.ContentStartLine {
+							_, prevEnd := editorcore.LineByteRange(a.doc.String(), s.startLine-1)
+							r := a.doc.RuneIndex(max(b.ContentStart, prevEnd))
+							a.doc.SetSelection(text.Range{Start: r, End: r})
+							a.focusEditorPending = true
+							a.syncDocumentState()
+							return gfx.EventResult{Handled: true, Repaint: true}
+						}
+						if s.startBlock > 0 {
+							a.NavigateBlock(-1)
+							return gfx.EventResult{Handled: true, Repaint: true}
+						}
+					}
+					if move == components.TextareaMoveDown && caretLine >= s.endLine {
+						if s.endLine < b.EndLine {
+							nextStart, _ := editorcore.LineByteRange(a.doc.String(), s.endLine+1)
+							r := a.doc.RuneIndex(min(b.ContentEnd, nextStart))
+							a.doc.SetSelection(text.Range{Start: r, End: r})
+							a.focusEditorPending = true
+							a.syncDocumentState()
+							return gfx.EventResult{Handled: true, Repaint: true}
+						}
+						if s.startBlock+1 < len(a.index.Blocks) {
+							a.NavigateBlock(1)
+							return gfx.EventResult{Handled: true, Repaint: true}
+						}
+					}
+				} else if s.kind == sliceBlocks {
+					if move == components.TextareaMoveUp && caretLine <= s.startLine && s.startBlock > 0 {
+						a.NavigateBlock(-1)
+						return gfx.EventResult{Handled: true, Repaint: true}
+					}
+					if move == components.TextareaMoveDown && caretLine >= s.endLine && s.endBlock+1 < len(a.index.Blocks) {
+						a.NavigateBlock(1)
+						return gfx.EventResult{Handled: true, Repaint: true}
+					}
+				}
+			}
+			to := a.snapOffsetOffDelimiter(s.startB+relTo, map[bool]int{true: -1, false: 1}[move == components.TextareaMoveUp || move == components.TextareaMovePageUp])
+			a.doc.MoveTo(a.doc.RuneIndex(to), extend)
+			a.syncDocumentState()
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
 	val := a.doc.String()
 	to := a.code.Move(val, a.doc.ByteOffset(a.doc.Caret()), move)
 	dir := 1
@@ -876,29 +935,74 @@ func rectContains(r gfx.Rect, x, y float32) bool {
 	return x >= r.X && x <= r.X+r.Width && y >= r.Y && y <= r.Y+r.Height
 }
 
-// onEditorPointer 处理 Math 结果按钮点击、折叠图标/徽标点击、Alt+Click 多光标、Alt+Shift+拖动 列选区、以及选区内拖拽移动。
+// handleOverlayButtonHit 优先拦截绘制在编辑器画布上的覆盖按钮（源码态 Markdown 眼睛图标与 Math 结果胶囊）。
+func (a *App) handleOverlayButtonHit(event gfx.PointerEvent) gfx.EventResult {
+	if hit, ok := a.mdToggleByID[event.Target]; ok {
+		a.SetMarkdownSourceMode(hit.blockID, false)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	for _, hit := range a.mdToggleBtns {
+		if rectContains(hit.rect, event.X, event.Y) {
+			a.SetMarkdownSourceMode(hit.blockID, false)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
+	if pill, ok := a.mathPillByID[event.Target]; ok {
+		a.copyMathPill(pill)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	for _, pill := range a.mathPills {
+		if rectContains(pill.rect, event.X, event.Y) {
+			a.copyMathPill(pill)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
+	return gfx.EventResult{}
+}
+
+// onEditorPointer 处理单画布编辑器的覆盖按钮、多光标、列选与选区拖拽。
 func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
+	return a.onEditorPointerWithSlice(nil, event)
+}
+
+// onEditorPointerWithSlice 同时服务于单画布编辑器（s==nil）与混合视图代码切片（s!=nil）。
+func (a *App) onEditorPointerWithSlice(s *mixedCodeSlice, event gfx.PointerEvent) gfx.EventResult {
+	offsetBase := 0
+	code := &a.code
+	if s != nil {
+		offsetBase = s.startB
+		code = &s.code
+	}
+	offsetAt := func(pt gfx.Point) (int, bool) {
+		off, ok := code.OffsetAt(pt)
+		if !ok {
+			return 0, false
+		}
+		return offsetBase + off, true
+	}
+
 	if event.Kind == gfx.PointerUp && event.Button == gfx.PointerButtonPrimary {
 		if _, ok := a.mathPillByID[event.Target]; ok {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-	}
-	if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonPrimary {
-		// 0. 最优先响应 Math Block 行内可点击结果胶囊按钮（不移动光标、不触发选区）
-		if pill, ok := a.mathPillByID[event.Target]; ok {
-			a.copyMathPill(pill)
+		if _, ok := a.mdToggleByID[event.Target]; ok {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-		for _, pill := range a.mathPills {
-			if rectContains(pill.rect, event.X, event.Y) {
-				a.copyMathPill(pill)
-				return gfx.EventResult{Handled: true, Repaint: true}
-			}
+	}
+	if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonPrimary {
+		// 0. 最优先响应源码态 Markdown 眼睛按钮与 Math Block 结果胶囊按钮
+		if res := a.handleOverlayButtonHit(event); res.Handled {
+			return res
+		}
+
+		// 点击非原地编辑块时自动退出原地实时编辑
+		if a.mdLiveEditBlockID != "" && (s == nil || s.kind != sliceMarkdownLive) {
+			a.mdLiveEditBlockID = ""
 		}
 
 		// 1. Alt+Shift+按下 开启多行矩形/列选区拖拽
 		if event.Modifiers&gfx.ModifierAlt != 0 && event.Modifiers&gfx.ModifierShift != 0 {
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := offsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				a.columnDragActive = true
 				a.columnDragAnchor = editorcore.PositionAt(a.doc.String(), off)
 				ri := a.doc.RuneIndex(off)
@@ -910,7 +1014,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 
 		// 3. Alt+Click 在点击位置添加副光标
 		if event.Modifiers&gfx.ModifierAlt != 0 {
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := offsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				off = a.snapOffsetOffDelimiter(off, 1)
 				ri := a.doc.RuneIndex(off)
 				a.doc.AddSelection(text.Range{Start: ri, End: ri})
@@ -922,7 +1026,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 		// 4. 检测是否按在已有选区内，开启编辑器内选区文本拖拽移动
 		sel := a.doc.Selection()
 		if sel.Start != sel.End && a.doc.SelectionCount() == 1 && event.Modifiers == 0 {
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := offsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				sb := a.doc.ByteOffset(sel.Start)
 				eb := a.doc.ByteOffset(sel.End)
 				if off >= sb && off < eb {
@@ -936,7 +1040,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 
 		// 5. 普通点击若落在隐藏分隔符行，吸附到正文首行
 		if event.Modifiers == 0 {
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := offsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				snapped := a.snapOffsetOffDelimiter(off, 1)
 				if snapped != off {
 					ri := a.doc.RuneIndex(snapped)
@@ -952,7 +1056,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 	if a.columnDragActive {
 		switch event.Kind {
 		case gfx.PointerMove:
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := offsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				curPos := editorcore.PositionAt(a.doc.String(), off)
 				sels, mainIdx := editorcore.BuildColumnSelections(a.backend, a.columnDragAnchor, curPos)
 				a.backend.SetSelections(sels, mainIdx)
@@ -979,7 +1083,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 			a.dragTextActive = false
 			if a.dragTextMoved {
 				a.dragTextMoved = false
-				if targetOff, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+				if targetOff, ok := offsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 					targetOff = a.snapOffsetOffDelimiter(targetOff, 1)
 					if editorcore.MoveSelectedText(a.backend, targetOff) {
 						a.markDocumentChanged()
@@ -987,7 +1091,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 						return gfx.EventResult{Handled: true, Repaint: true}
 					}
 				}
-			} else if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			} else if off, ok := offsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				off = a.snapOffsetOffDelimiter(off, 1)
 				ri := a.doc.RuneIndex(off)
 				a.doc.SetSelection(text.Range{Start: ri, End: ri})

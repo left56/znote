@@ -2,12 +2,9 @@ package vivaadapter
 
 import (
 	"fmt"
-	"math"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/left56/znote/internal/bench"
 	"github.com/left56/znote/internal/blockengine"
@@ -119,9 +116,15 @@ type App struct {
 	clipboardWrite func(string) error
 	clipboardRead  ClipboardProvider
 
-	// 图片解码缓存与 Markdown 块源码/渲染模式映射（默认 false 即展示渲染结果）
-	imgCache     *imageBitmapCache
-	mdSourceMode map[string]bool
+	// 图片解码缓存、Markdown 模式映射、原地实时编辑与统一混合视图切片池
+	imgCache          *imageBitmapCache
+	mdSourceMode      map[string]bool
+	mdLiveEditBlockID string
+	mdToggleBtns      []mdToggleHit
+	mdToggleByID      map[gfx.ID]mdToggleHit
+	mixedSlices       []*mixedCodeSlice
+	activeMixedCount  int
+	lastMixedView     bool
 
 	// 全局弹窗状态（命令面板 / 笔记选择器 / 语言选择器 / 移动块 / 文件夹 / 重命名）
 	activeModal   ModalKind
@@ -245,6 +248,7 @@ func NewApp(opts Options) (*App, error) {
 		clipboardRead:  nativeClipboardProvider{},
 		imgCache:       newImageBitmapCache(),
 		mdSourceMode:   make(map[string]bool),
+		mdToggleByID:   make(map[gfx.ID]mdToggleHit),
 		showSidebar:    showSidebar,
 		wrap:           wrap,
 		sampleList:     allSamples,
@@ -349,344 +353,20 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 	}
 
 	// 先绘制纯实色交替邻近块背景，消除 Viva textEntryTokens 在暗色模式下自动叠加的灰白“贴膜”与外边框。
-	a.paintBlockBackgrounds(d, snapshot)
+	endBlk := 0
+	if a.index != nil && len(a.index.Blocks) > 0 {
+		endBlk = len(a.index.Blocks) - 1
+	}
+	a.paintRangeBlockBackgrounds(d, snapshot, &a.code, 0, endBlk, 0, len(snapshot.Value), 0)
 	editorTheme := *d.Theme
 	editorTheme.Background.Alpha = 0
 	editorTheme.Input = gfx.Color{}
 	editorTheme.Ring = gfx.Color{}
 	a.code.Paint(d.Canvas, editorTheme, d.Rect, snapshot)
-	a.paintBlockOverlays(d, snapshot)
+	a.paintRangeBlockOverlays(d, snapshot, &a.code, parts, 0, endBlk, 0, len(snapshot.Value), 0, a.decorations.GutterWidth)
 	if a.focusEditorPending && d.Canvas != nil && !d.Node.ID.IsZero() {
 		a.focusEditorPending = false
 		d.Canvas.RequestFocusOnce(d.Node.ID)
-	}
-}
-
-// paintBlockBackgrounds 按块奇偶绘制干净的纯实色邻近块背景（无激活/非激活明暗遮罩）。
-func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
-	if d.Canvas == nil {
-		return
-	}
-	canvas := d.Canvas
-	bounds := d.Rect
-	baseBg := blockSurfaceColor(a.darkTheme, 0)
-	canvas.Fill(bounds, baseBg)
-
-	if a.index == nil || len(a.index.Blocks) == 0 || a.code.LineCount() == 0 {
-		return
-	}
-	size := snapshot.FontSize
-	if size <= 0 {
-		size = d.Theme.Metrics.FontSizeM
-	}
-	_, cellHeight := canvas.MonoCellSize(size, snapshot.MonoFace)
-	if cellHeight <= 0 {
-		return
-	}
-	lineHeight := max(cellHeight, float32(int(size*1.5+0.5)))
-	contentY := bounds.Y + 8
-	contentH := max(0, bounds.Height-16)
-	scrollY := a.code.ScrollY()
-	barWidth := float32(0)
-	if !snapshot.ScrollbarID.IsZero() {
-		barWidth = 12
-	}
-	fillW := max(0, bounds.Width-barWidth)
-	firstVisLine, lastVisLine := a.code.VisibleLines()
-
-	canvas.Clip(gfx.Rect{X: bounds.X, Y: bounds.Y, Width: fillW, Height: bounds.Height})
-	defer canvas.Unclip()
-
-	for i, b := range a.index.Blocks {
-		if b.EndLine < firstVisLine || b.StartLine > lastVisLine {
-			continue
-		}
-		if b.StartLine < 0 || b.StartLine >= len(a.index.LineStarts) {
-			continue
-		}
-		visStart := max(b.StartLine, firstVisLine)
-		visEnd := min(b.EndLine, lastVisLine)
-		y0Doc, ok0 := a.code.YAtOffset(a.index.LineStarts[visStart])
-		if !ok0 {
-			continue
-		}
-		y0 := contentY + y0Doc - scrollY
-		y1 := y0 + lineHeight
-		if visEnd >= 0 && visEnd < len(a.index.LineStarts) {
-			if yLastDoc, ok1 := a.code.YAtOffset(a.index.LineStarts[visEnd]); ok1 {
-				y1 = contentY + yLastDoc - scrollY + lineHeight
-			}
-		}
-		top := max(bounds.Y, y0)
-		bottom := min(bounds.Y+bounds.Height, y1)
-		if i == 0 && top > bounds.Y {
-			top = bounds.Y
-		}
-		if i == len(a.index.Blocks)-1 && bottom < contentY+contentH+8 {
-			bottom = bounds.Y + bounds.Height
-		}
-		if bottom > top {
-			canvas.Fill(gfx.Rect{
-				X:      bounds.X,
-				Y:      top,
-				Width:  fillW,
-				Height: bottom - top,
-			}, blockSurfaceColor(a.darkTheme, i))
-		}
-	}
-}
-
-// paintBlockOverlays 在编辑器画布之上绘制：
-// 1. 干净的 44px 块内独立行号槽（每个块均从 1 开始计行号）与 1px 竖分隔线；
-// 2. 隐藏 ∞∞∞<lang> 分隔符原文本，仅用当前块自身实色背景填充并绘制 1px 柔和横分隔线；
-// 3. 为 Math Block 的每行紧跟文本末尾绘制可点击快速复制的翠绿结果胶囊按钮。
-func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
-	a.mathPills = a.mathPills[:0]
-	clear(a.mathPillByID)
-	if a.index == nil || len(a.index.Blocks) == 0 || d.Canvas == nil {
-		return
-	}
-	canvas := d.Canvas
-	theme := *d.Theme
-	bounds := d.Rect
-	size := snapshot.FontSize
-	if size <= 0 {
-		size = theme.Metrics.FontSizeM
-	}
-	cellWidth, cellHeight := canvas.MonoCellSize(size, snapshot.MonoFace)
-	if cellWidth <= 0 || cellHeight <= 0 {
-		return
-	}
-	lineHeight := max(cellHeight, float32(int(size*1.5+0.5)))
-	contentY := bounds.Y + 8
-	contentH := max(0, bounds.Height-16)
-	scrollY := a.code.ScrollY()
-	barWidth := float32(0)
-	if !snapshot.ScrollbarID.IsZero() {
-		barWidth = 12
-	}
-	decorWidth := a.decorations.GutterWidth
-	// 已关闭 Viva 全局行号与 FoldGutter，仅保留自绘的块内行号槽宽度。
-	foldLane := float32(0)
-	numberLane := float32(0)
-	if snapshot.LineNumbers {
-		lines := max(a.code.LineCount(), len(a.index.LineStarts))
-		numberLane = float32(max(countDecimalDigits(lines), 2)+2) * cellWidth
-	}
-	inset := theme.Metrics.TextInsetX()
-	contentX := bounds.X + inset + decorWidth + foldLane + numberLane
-	textOriginX := contentX - a.code.ScrollX()
-	tabWidth := snapshot.TabWidth
-	if tabWidth <= 0 {
-		tabWidth = 4
-	}
-	parts := a.editorCanvas.Parts()
-	if decorWidth <= 0 || contentH <= 0 {
-		return
-	}
-
-	firstVisLine, lastVisLine := a.code.VisibleLines()
-	caretLine := editorcore.PositionAt(a.index.Text, snapshot.Caret).Line
-	lineTopY := func(line int) (float32, bool) {
-		if line < 0 || line >= len(a.index.LineStarts) {
-			return 0, false
-		}
-		yDoc, ok := a.code.YAtOffset(a.index.LineStarts[line])
-		if !ok {
-			return 0, false
-		}
-		return contentY + yDoc - scrollY, true
-	}
-
-	gutterDivColor := gutterDividerColor(a.darkTheme)
-	// 先绘制整列 1px 行号槽竖分隔线（贯穿编辑区高度，形成类似 Heynote 的干净边框）
-	if decorWidth > 1 {
-		canvas.Fill(gfx.Rect{
-			X:      bounds.X + decorWidth - 1,
-			Y:      bounds.Y,
-			Width:  1,
-			Height: bounds.Height,
-		}, gutterDivColor)
-	}
-
-	// 裁剪至包含行号槽的编辑器内容区，避免覆盖标签条/状态栏与滚动条。
-	clipRect := gfx.Rect{
-		X:      bounds.X,
-		Y:      contentY,
-		Width:  max(0, bounds.Width-barWidth),
-		Height: contentH,
-	}
-	canvas.Clip(clipRect)
-	defer canvas.Unclip()
-
-	hairline := blockHairlineColor(a.darkTheme)
-	numFontSize := max(11, size*0.88)
-
-	for i, b := range a.index.Blocks {
-		if b.EndLine < firstVisLine || b.StartLine > lastVisLine {
-			continue
-		}
-		blockBg := blockSurfaceColor(a.darkTheme, i)
-
-		// 1. 隐藏 ∞∞∞<lang> 分隔符行原文本，用当前块纯实色填充并绘制 1px 细横分隔线
-		if b.HasDelimiter && b.StartLine >= firstVisLine && b.StartLine <= lastVisLine {
-			if yDelim, ok := lineTopY(b.StartLine); ok {
-				if yDelim+lineHeight > contentY && yDelim < contentY+contentH {
-					canvas.Fill(gfx.Rect{
-						X:      bounds.X,
-						Y:      yDelim,
-						Width:  max(0, bounds.Width-barWidth),
-						Height: lineHeight,
-					}, blockBg)
-					if decorWidth > 1 {
-						canvas.Fill(gfx.Rect{
-							X:      bounds.X + decorWidth - 1,
-							Y:      yDelim,
-							Width:  1,
-							Height: lineHeight,
-						}, gutterDivColor)
-					}
-					if i > 0 {
-						canvas.Fill(gfx.Rect{
-							X:      bounds.X,
-							Y:      yDelim,
-							Width:  max(0, bounds.Width-barWidth),
-							Height: 1,
-						}, hairline)
-					}
-				}
-			}
-		}
-
-		// 2. 绘制块内独立行号（每个块正文首行均从 1 开始计行号）
-		visContentStart := max(b.ContentStartLine, firstVisLine)
-		visContentEnd := min(b.EndLine, lastVisLine)
-		for docLine := visContentStart; docLine <= visContentEnd; docLine++ {
-			yRow, ok := lineTopY(docLine)
-			if !ok || yRow+lineHeight <= contentY || yRow >= contentY+contentH {
-				continue
-			}
-			relLine := docLine - b.ContentStartLine + 1
-			numStyle := gfx.TextStyle{
-				Size:     numFontSize,
-				Weight:   gfx.WeightRegular,
-				Color:    gutterNumberColor(a.darkTheme, docLine == caretLine),
-				Mono:     true,
-				MonoFace: snapshot.MonoFace,
-			}
-			canvas.LabelAligned(
-				strconv.Itoa(relLine),
-				gfx.Rect{
-					X:      bounds.X + 4,
-					Y:      yRow,
-					Width:  max(0, decorWidth-14),
-					Height: lineHeight,
-				},
-				numStyle,
-				gfx.AlignRight,
-			)
-		}
-
-		// 3. Math Block 行内跟随文本的可点击快速复制结果胶囊按钮
-		if b.Language == blockengine.LangMath && b.ContentStart < b.ContentEnd {
-			results := a.evalMathBlock(b)
-			val := a.index.Text
-			rightEdge := bounds.X + bounds.Width - barWidth - 12
-			now := time.Now()
-			for _, res := range results {
-				if !res.HasValue {
-					continue
-				}
-				docLine := b.ContentStartLine + res.LineIndex
-				if docLine < firstVisLine || docLine > lastVisLine || docLine < 0 || docLine >= len(a.index.LineStarts) {
-					continue
-				}
-				lineStartB := a.index.LineStarts[docLine]
-				lineEndB := len(val)
-				if docLine+1 < len(a.index.LineStarts) {
-					lineEndB = max(lineStartB, a.index.LineStarts[docLine+1]-1)
-				}
-				if lineEndB > lineStartB && val[lineEndB-1] == '\r' {
-					lineEndB--
-				}
-				yStartDoc, okS := a.code.YAtOffset(lineStartB)
-				if !okS {
-					continue
-				}
-				// Viva 的 YAtOffset 在行尾字节处按 fraction=1 会返回下一行顶部，
-				// 因此使用行内最后一个 rune 起始偏移并向下取整到行高，精确取得末折行顶部 Y。
-				yEndRowDoc := yStartDoc
-				if lineEndB > lineStartB {
-					_, lastSize := utf8.DecodeLastRuneInString(val[lineStartB:lineEndB])
-					lastRuneB := max(lineStartB, lineEndB-lastSize)
-					if ye, okE := a.code.YAtOffset(lastRuneB); okE {
-						yEndRowDoc = float32(math.Floor(float64(ye/lineHeight+1e-4))) * lineHeight
-					}
-				}
-				yRow := contentY + yEndRowDoc - scrollY
-				if yRow+lineHeight <= contentY || yRow >= contentY+contentH {
-					continue
-				}
-
-				// 计算末行视觉宽度（自动折行时仅测量最后一个折行片段）
-				segStartB := lineStartB
-				if yEndRowDoc > yStartDoc+lineHeight*0.5 {
-					if off, okOff := a.code.OffsetAt(gfx.Point{X: contentX + 1, Y: yRow + lineHeight/2}); okOff && off > lineStartB && off <= lineEndB {
-						segStartB = off
-					}
-				}
-				cells := lineDisplayCells(val[segStartB:lineEndB], tabWidth)
-				lineEndX := textOriginX + float32(cells)*cellWidth
-
-				copied := a.copiedMathLine == docLine && now.Sub(a.copiedMathAt) < 1200*time.Millisecond
-				label := res.Formatted
-				if copied {
-					label = "✓ " + res.Formatted
-				}
-				pillStyle := gfx.TextStyle{
-					Size:     max(10, size*0.9),
-					Weight:   gfx.WeightMedium,
-					Mono:     true,
-					MonoFace: snapshot.MonoFace,
-				}
-				pillH := max(16, cellHeight)
-				pillW := max(canvas.TextWidthStyle(label, pillStyle)+14, 24)
-				pillX := lineEndX + 10
-				if pillX+pillW > rightEdge {
-					pillX = max(contentX, rightEdge-pillW)
-				}
-				pillY := yRow + (lineHeight-pillH)/2
-				pillRect := gfx.Rect{X: pillX, Y: pillY, Width: pillW, Height: pillH}
-
-				var pillID gfx.ID
-				if !parts.IsZero() {
-					pillID = parts.At(1_000_000 + docLine)
-				}
-				st := canvas.StateOf(pillID)
-				bg, fg := mathPillColors(a.darkTheme, st.Hovered, st.Pressed, copied)
-				pillStyle.Color = fg
-
-				canvas.Rounded(pillRect, 4, bg)
-				canvas.LabelCenter(label, pillRect, pillStyle)
-				if !pillID.IsZero() {
-					canvas.HitWithOptions(pillID, pillRect, "复制计算结果 "+res.Formatted, gfx.HitOptions{
-						Role:      gfx.RoleButton,
-						Cursor:    gfx.PointerCursorHand,
-						SkipFocus: true,
-					})
-				}
-				hit := mathPillHit{
-					id:       pillID,
-					docLine:  docLine,
-					rect:     pillRect,
-					copyText: res.Formatted,
-				}
-				a.mathPills = append(a.mathPills, hit)
-				if !pillID.IsZero() {
-					a.mathPillByID[pillID] = hit
-				}
-			}
-		}
 	}
 }
 
@@ -762,6 +442,11 @@ func (a *App) evalMathBlock(b blockengine.Block) []mathblock.LineResult {
 }
 
 func (a *App) routeEditorPointer(event gfx.PointerEvent) gfx.EventResult {
+	if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonPrimary {
+		if res := a.handleOverlayButtonHit(event); res.Handled {
+			return res
+		}
+	}
 	if result := a.code.Pointer(event); result.Handled {
 		return result
 	}
@@ -936,6 +621,8 @@ func (a *App) LoadSample(id string) bool {
 	a.doc.SetSavePoint()
 	a.index = blockengine.Parse(s.Content, nil)
 	a.lastText = s.Content
+	a.mdLiveEditBlockID = ""
+	a.resetMixedSliceHeights()
 	a.selectedSample = id
 	a.lastSample = id
 	a.statusNotice = "已加载示例: " + s.Title
@@ -1249,6 +936,8 @@ func (a *App) SwitchBuffer(targetID string) bool {
 		a.doc.SetSelection(text.Range{Start: 0, End: 0})
 	}
 	clear(a.mdSourceMode)
+	a.mdLiveEditBlockID = ""
+	a.resetMixedSliceHeights()
 	a.syncDocumentState()
 	a.statusNotice = "已切换至: " + meta.Title
 	return true
@@ -1456,8 +1145,12 @@ func (a *App) FormatActiveBlock() {
 func (a *App) NavigateBlock(delta int) {
 	if target, ok := blockengine.NavigateBlock(a.backend, a.index, a.activeBlock, delta, a.cursorMem); ok {
 		a.activeBlock = target
+		if a.index != nil && target >= 0 && target < len(a.index.Blocks) && a.mdLiveEditBlockID != a.index.Blocks[target].ID {
+			a.mdLiveEditBlockID = ""
+		}
 		a.syncDocumentState()
 		a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+		a.focusEditorPending = true
 	}
 }
 
@@ -1465,8 +1158,12 @@ func (a *App) NavigateBlock(delta int) {
 func (a *App) JumpToBlock(targetIdx int) {
 	if blockengine.JumpToBlock(a.backend, a.index, a.activeBlock, targetIdx, a.cursorMem) {
 		a.activeBlock = targetIdx
+		if a.index != nil && targetIdx >= 0 && targetIdx < len(a.index.Blocks) && a.mdLiveEditBlockID != a.index.Blocks[targetIdx].ID {
+			a.mdLiveEditBlockID = ""
+		}
 		a.syncDocumentState()
 		a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+		a.focusEditorPending = true
 	}
 }
 
@@ -1775,6 +1472,13 @@ func (a *App) RunInlineBenchmark() {
 func (a *App) View() {
 	frameStart := time.Now()
 	a.syncDocumentState()
+	// 在每帧开始统一清空一次覆盖热区，避免混合视图内多个切片互相覆盖彼此的按钮热区。
+	a.editorFocused = false
+	a.mathPills = a.mathPills[:0]
+	clear(a.mathPillByID)
+	a.mdToggleBtns = a.mdToggleBtns[:0]
+	clear(a.mdToggleByID)
+	a.activeMixedCount = 0
 
 	var editorArea ui.Box
 	ui.Column().Fill().Background(a.theme.Background).Children(func() {
@@ -1791,9 +1495,10 @@ func (a *App) View() {
 
 				editorArea = ui.Column().Fill()
 				editorArea.Children(func() {
-					if a.IsActiveBlockMarkdownRendered() && !a.showFind {
-						b := a.index.Blocks[a.activeBlock]
-						a.renderMarkdownBlockView(b, a.activeBlock)
+					useMixed := a.shouldUseMixedView()
+					a.lastMixedView = useMixed
+					if useMixed {
+						a.renderMixedDocumentView()
 					} else {
 						a.snapshot.ShowCaret = true
 						codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
