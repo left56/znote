@@ -13,7 +13,6 @@ import (
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
-	"github.com/vivaui/viva/window"
 )
 
 func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
@@ -91,8 +90,7 @@ func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
 		t.Fatal("切换亮色主题后背景色应发生变化")
 	}
 
-	// 测试多光标输入（切换到 Go 块或开启源码模式确保显示源码编辑器）
-	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
+	// 测试多光标输入
 	a.Doc().SetSelection(text.Range{Start: 0, End: 0})
 	a.Doc().AddSelection(text.Range{Start: 2, End: 2})
 	a.syncDocumentState()
@@ -159,7 +157,6 @@ func TestMousePointerPositioningDragAndCollapseSelection(t *testing.T) {
 		DisableAutosave: true,
 	})
 	a.SetShowSidebar(true)
-	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 	if err := sess.Frame(); err != nil {
 		t.Fatalf("首帧刷新失败: %v", err)
 	}
@@ -589,7 +586,6 @@ func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
 	doc := "∞∞∞markdown\nfirst line\n∞∞∞go\npackage main"
 	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, doc)
 	a.syncDocumentState()
-	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 	if err := sess.Frame(); err != nil {
 		t.Fatalf("刷新帧失败: %v", err)
 	}
@@ -664,7 +660,6 @@ func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
 
 	// 6. 清空第 1 块后再按真实 Backspace：不删除第 1 块
 	b0 := a.Index().Blocks[0]
-	a.SetMarkdownSourceMode(b0.ID, true)
 	a.Doc().ReplaceRange(text.Range{Start: a.Doc().RuneIndex(b0.ContentStart), End: a.Doc().RuneIndex(b0.ContentEnd)}, "")
 	a.syncDocumentState()
 	if err := sess.Frame(); err != nil {
@@ -683,7 +678,6 @@ func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
 	// 7. 真实 KeyUp / KeyDown 跳过隐藏分隔符
 	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "∞∞∞markdown\nline A\n∞∞∞go\nline B")
 	a.syncDocumentState()
-	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(a.Index().Blocks[0].ContentStart), End: a.Doc().RuneIndex(a.Index().Blocks[0].ContentStart)})
 	a.syncDocumentState()
 	if err := sess.Frame(); err != nil {
@@ -828,65 +822,77 @@ func TestClipboardImageAndMixedPaste(t *testing.T) {
 		text:     "图文混合说明",
 	})
 
-	// 原先是 Plain Text 块，粘贴图文混合内容后应自动升级为 Markdown 并保存图片至 assets/
+	// 粘贴图文混合内容：保存图片至 assets/ 且保留纯文本编辑，不强制篡改当前块语言
 	if !a.PasteImageOrMixed("图文混合说明") {
 		t.Fatal("PasteImageOrMixed 应返回 true")
 	}
 	curBlk := a.Index().Blocks[a.activeBlock]
-	if curBlk.Language != blockengine.LangMarkdown {
-		t.Fatalf("粘贴图片后应自动升级为 markdown，实际 %q", curBlk.Language)
-	}
 	content := a.Index().BlockContent(curBlk)
 	if !strings.Contains(content, "图文混合说明") || !strings.Contains(content, "![image](assets/") {
 		t.Fatalf("图文混合粘贴内容异常: %q", content)
 	}
 
-	// 渲染帧应成功解码预乘 BGRA Bitmap
+	// 图片托盘默认必须处于收起状态
+	if a.ShowImageTray() {
+		t.Fatal("图片托盘默认应处于收起状态")
+	}
+
+	// 首帧应自动在图片引用行尾绘制「复制图片」与「预览」两个行内胶囊
 	if err := sess.Frame(); err != nil {
-		t.Fatalf("渲染含图片 Markdown 视图失败: %v", err)
+		t.Fatalf("渲染含图片行内胶囊失败: %v", err)
+	}
+	pills := a.ImagePills()
+	var copyPill, prevPill *ImagePillInfo
+	for i := range pills {
+		switch pills[i].Kind {
+		case ImagePillCopy:
+			copyPill = &pills[i]
+		case ImagePillPreview:
+			prevPill = &pills[i]
+		}
+	}
+	if copyPill == nil || prevPill == nil {
+		t.Fatalf("图片引用行尾应绘制复制图片和预览两个胶囊，实际: %+v", pills)
+	}
+
+	// 注入图片剪贴板写入器，验证点击行内「复制图片」胶囊与 ⌘+Shift+C 均能写出真实 PNG 字节
+	var copiedPNG []byte
+	a.SetClipboardImageWriter(func(data []byte) error {
+		copiedPNG = append([]byte(nil), data...)
+		return nil
+	})
+	if err := sess.Click(copyPill.Rect.X+copyPill.Rect.Width/2, copyPill.Rect.Y+copyPill.Rect.Height/2); err != nil {
+		t.Fatalf("点击行内复制图片胶囊失败: %v", err)
+	}
+	if !bytes.Equal(copiedPNG, pngBuf.Bytes()) {
+		t.Fatalf("复制出的 PNG 字节不匹配: got=%d want=%d", len(copiedPNG), len(pngBuf.Bytes()))
+	}
+
+	// 测试 ⌘+Shift+C 快捷键复制当前行图片
+	copiedPNG = nil
+	a.jumpToImageLine(copyPill.DocLine)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "c"}); !res.Handled {
+		t.Fatal("⌘+Shift+C 应处理复制当前行图片")
+	}
+	if !bytes.Equal(copiedPNG, pngBuf.Bytes()) {
+		t.Fatalf("⌘+Shift+C 未写出正确的 PNG 字节: got=%d want=%d", len(copiedPNG), len(pngBuf.Bytes()))
+	}
+
+	// 测试展开底部图片托盘并渲染缩略图缓存
+	a.SetShowImageTray(true)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("展开底部图片托盘渲染失败: %v", err)
 	}
 	if len(a.imgCache.items) == 0 {
-		t.Fatal("图片解码缓存应包含新粘贴的 PNG 图片")
+		t.Fatal("托盘渲染后图片缓存应包含新粘贴的 PNG 缩略图")
 	}
-}
 
-func TestMarkdownDefaultRenderAndToggleSource(t *testing.T) {
-	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
-		DarkTheme:       false,
-		DisableAutosave: true,
-	})
-	// 首块是 Markdown，默认必须展示渲染结果视图
-	if !a.IsActiveBlockMarkdownRendered() {
-		t.Fatal("Markdown 块默认应展示渲染结果视图")
-	}
+	// 测试打开与关闭大图预览弹窗
+	a.OpenImagePreview(copyPill.Path, copyPill.DocLine)
 	if err := sess.Frame(); err != nil {
-		t.Fatalf("渲染视图首帧失败: %v", err)
+		t.Fatalf("渲染图片预览弹窗失败: %v", err)
 	}
-
-	// 点击任务复选框应直接回写底层文档
-	if !a.ToggleMarkdownCheckboxAtLine(0, 6) {
-		t.Fatal("ToggleMarkdownCheckboxAtLine 未切换待办行")
-	}
-	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[0]), "- [x] ⌘ + E") {
-		t.Fatalf("复选框切换后未回写文档: %q", a.Index().BlockContent(a.Index().Blocks[0]))
-	}
-
-	// ⌘+E 切换到源码模式
-	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "e"}); !res.Handled {
-		t.Fatal("⌘+E 应切换 Markdown 模式")
-	}
-	if a.IsActiveBlockMarkdownRendered() {
-		t.Fatal("按一次 ⌘+E 后应为源码编辑模式")
-	}
-	if err := sess.Frame(); err != nil {
-		t.Fatalf("源码模式渲染失败: %v", err)
-	}
-	// 再按一次 ⌘+E 切回渲染视图
-	a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "e"})
-	if !a.IsActiveBlockMarkdownRendered() {
-		t.Fatal("再次按 ⌘+E 后应回到渲染视图")
-	}
+	a.CloseImagePreview()
 }
 
 func TestCmdEnterViaOnShortcutCreatesAndFocusesNewBlock(t *testing.T) {
@@ -897,10 +903,6 @@ func TestCmdEnterViaOnShortcutCreatesAndFocusesNewBlock(t *testing.T) {
 	})
 	if err := sess.Frame(); err != nil {
 		t.Fatalf("首帧失败: %v", err)
-	}
-	// 默认处于第 0 块（Markdown 渲染视图）
-	if !a.IsActiveBlockMarkdownRendered() {
-		t.Fatal("初始应处于 Markdown 渲染视图")
 	}
 	beforeCount := len(a.Index().Blocks)
 
@@ -914,9 +916,6 @@ func TestCmdEnterViaOnShortcutCreatesAndFocusesNewBlock(t *testing.T) {
 	}
 	if a.activeBlock != 1 {
 		t.Fatalf("Command+Enter 后活动块应切入新建块 1，实际 %d", a.activeBlock)
-	}
-	if a.IsActiveBlockMarkdownRendered() {
-		t.Fatal("新建空 Markdown 块应直接进入源码可输入态")
 	}
 
 	// 刷新帧后无需手动点击，直接键入文本应落入新建块正文
@@ -1033,122 +1032,6 @@ func TestSidebarSearchFolderRenameAndFloatingFind(t *testing.T) {
 	}
 	if a.editorPaneRect.Width <= 0 || a.editorPaneRect.Height <= 0 {
 		t.Fatalf("editorPaneRect 应已记录有效尺寸: %+v", a.editorPaneRect)
-	}
-}
-
-func TestMixedMarkdownAndCodeBlocksUnifiedView(t *testing.T) {
-	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
-		DarkTheme:       true,
-		DisableAutosave: true,
-	})
-	doc := "# 顶部标题\n\n第一段文字\n∞∞∞go\npackage main\nfunc main() {}\n∞∞∞markdown\n- [ ] 任务项\n\n第二段文字\n∞∞∞math\nx = 2 + 3\n"
-	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, doc)
-	a.Doc().SetSelection(text.Range{Start: 0, End: 0})
-	a.syncDocumentState()
-
-	// 首帧 + 第二帧让切片 measuredHeight 收敛
-	if err := sess.Frame(); err != nil {
-		t.Fatalf("首帧失败: %v", err)
-	}
-	if err := sess.Frame(); err != nil {
-		t.Fatalf("第二帧失败: %v", err)
-	}
-
-	// 应进入统一混合视图，分段数为 4（渲染 MD / Go 切片 / 渲染 MD / Math 切片）
-	if !a.InMixedView() {
-		t.Fatal("含渲染态 Markdown 块时应启用统一混合视图")
-	}
-	if got := a.MixedSegmentCount(); got != 4 {
-		t.Fatalf("混合分段数 = %d, 期望 4", got)
-	}
-
-	// 渲染态 Markdown 下方的 Math 块必须同屏渲染出可点击结果胶囊
-	if pills := a.MathPills(); len(pills) == 0 || pills[0].CopyText != "5" {
-		t.Fatalf("混合视图中 Math 块结果胶囊未渲染: %+v", pills)
-	}
-
-	// 在 Go 块切片内通过 handleSliceTextEvent 插入文本并验证回写与 Undo
-	goBlk := a.Index().Blocks[1]
-	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(goBlk.ContentEnd), End: a.Doc().RuneIndex(goBlk.ContentEnd)})
-	a.syncDocumentState()
-	goSlice := a.activeCodeSlice()
-	if goSlice == nil || goSlice.kind != sliceBlocks {
-		t.Fatalf("未定位到 Go 块代码切片: %+v", goSlice)
-	}
-	insPosR := len([]rune(a.Index().BlockContent(goBlk)))
-	_, err := handleSliceTextEvent(a, goSlice, window.TextEvent{
-		Kind:           window.TextInsert,
-		Text:           "\n// mixed edit",
-		HasReplacement: true,
-		Replacement:    window.TextRange{Start: insPosR, End: insPosR},
-	})
-	if err != nil {
-		t.Fatalf("切片内编辑失败: %v", err)
-	}
-	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[1]), "// mixed edit") {
-		t.Fatalf("切片内编辑未回写底层文档: %q", a.Index().BlockContent(a.Index().Blocks[1]))
-	}
-	if !a.Doc().Undo() {
-		t.Fatal("切片内编辑应支持 Undo")
-	}
-
-	// 原地实时编辑渲染态 Markdown 块 0 的标题行，同时其余节点与 Go 块保持同屏呈现
-	if !a.StartMarkdownLiveEdit(0, 0) {
-		t.Fatal("StartMarkdownLiveEdit 失败")
-	}
-	if !a.IsMarkdownLiveEditing(a.Index().Blocks[0].ID) {
-		t.Fatal("块 0 应处于原地实时编辑状态")
-	}
-	if err := sess.Frame(); err != nil {
-		t.Fatalf("原地实时编辑渲染帧失败: %v", err)
-	}
-	liveSlice := a.activeCodeSlice()
-	if liveSlice == nil || liveSlice.kind != sliceMarkdownLive {
-		t.Fatalf("原地编辑时未创建 sliceMarkdownLive 切片: %+v", liveSlice)
-	}
-	liveVal, _ := a.syncSliceBounds(liveSlice)
-	endR := len([]rune(liveVal))
-	_, err = handleSliceTextEvent(a, liveSlice, window.TextEvent{
-		Kind:           window.TextInsert,
-		Text:           " 新",
-		HasReplacement: true,
-		Replacement:    window.TextRange{Start: endR, End: endR},
-	})
-	if err != nil {
-		t.Fatalf("Markdown 原地编辑失败: %v", err)
-	}
-	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[0]), "# 顶部标题 新") {
-		t.Fatalf("Markdown 原地编辑未回写文档: %q", a.Index().BlockContent(a.Index().Blocks[0]))
-	}
-
-	// 按 Escape 退出原地编辑，恢复整块渲染
-	if res := a.onEditorKey(gfx.KeyEvent{Key: gfx.KeyEscape}); !res.Handled || a.IsMarkdownLiveEditing(a.Index().Blocks[0].ID) {
-		t.Fatal("按 Escape 应退出 Markdown 原地实时编辑态")
-	}
-
-	// 将块 0 切到源码模式：仍处于混合视图（因块 2 仍渲染），但分段合并为 3，且块 0 右上角应绘制眼睛按钮
-	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
-	if err := sess.Frame(); err != nil {
-		t.Fatalf("块 0 源码模式渲染失败: %v", err)
-	}
-	if got := a.MixedSegmentCount(); got != 3 {
-		t.Fatalf("块 0 切源码后分段数应合并为 3，实际 %d", got)
-	}
-	if len(a.MarkdownEyeButtons()) != 1 {
-		t.Fatalf("源码态 Markdown 块右上角应绘制 1 个眼睛按钮，实际 %d", len(a.MarkdownEyeButtons()))
-	}
-
-	// 将块 2 也切到源码模式：全部为源码，应自动无缝回退至单画布模式
-	a.SetMarkdownSourceMode(a.Index().Blocks[2].ID, true)
-	if a.InMixedView() {
-		t.Fatal("全部 Markdown 块切源码后应回退单画布模式")
-	}
-	if err := sess.Frame(); err != nil {
-		t.Fatalf("单画布回退渲染失败: %v", err)
-	}
-	if len(a.MarkdownEyeButtons()) != 2 {
-		t.Fatalf("单画布模式下 2 个源码态 Markdown 块均应绘制右上角眼睛按钮，实际 %d", len(a.MarkdownEyeButtons()))
 	}
 }
 

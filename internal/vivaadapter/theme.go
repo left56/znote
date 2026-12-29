@@ -158,28 +158,36 @@ func activeSidebarRowColors(dark bool) (bg, border, fg gfx.Color) {
 	return gfx.RGB(225, 240, 232), gfx.RGB(76, 168, 120), gfx.RGB(34, 43, 38)
 }
 
-// liveEditHighlightColors 返回 Markdown 原地实时编辑切片的柔和底色与描边色。
-func liveEditHighlightColors(dark bool) (bg, border gfx.Color) {
-	if dark {
-		return gfx.RGBA(70, 168, 118, 0.10), gfx.RGBA(70, 168, 118, 0.32)
-	}
-	return gfx.RGBA(61, 158, 108, 0.08), gfx.RGBA(61, 158, 108, 0.28)
-}
-
-// eyeButtonHoverColors 返回源码态 Markdown 块右上角眼睛按钮的悬停/按下配色。
-func eyeButtonHoverColors(dark, pressed bool) (bg, fg gfx.Color) {
-	if dark {
-		fg = gfx.RGB(82, 184, 131)
-		if pressed {
-			return gfx.RGBA(70, 168, 118, 0.24), fg
+// imagePillColors 返回图片引用行末「复制图片 / 预览」胶囊的统一松绿配色。
+func imagePillColors(dark, hovered, pressed, copied, secondary bool) (bg, border, fg gfx.Color) {
+	if secondary {
+		if dark {
+			fg = gfx.RGB(168, 198, 180)
+			bg = gfx.RGB(30, 44, 37)
+			border = gfx.RGB(58, 92, 74)
+			if hovered {
+				bg = gfx.RGB(38, 56, 47)
+				border = gfx.RGB(74, 148, 110)
+			}
+			if pressed {
+				bg = gfx.RGB(44, 66, 55)
+			}
+			return bg, border, fg
 		}
-		return gfx.RGBA(70, 168, 118, 0.14), fg
+		fg = gfx.RGB(46, 106, 74)
+		bg = gfx.RGB(232, 244, 237)
+		border = gfx.RGB(186, 218, 200)
+		if hovered {
+			bg = gfx.RGB(218, 238, 226)
+			border = gfx.RGB(112, 182, 144)
+		}
+		if pressed {
+			bg = gfx.RGB(204, 230, 215)
+		}
+		return bg, border, fg
 	}
-	fg = gfx.RGB(61, 158, 108)
-	if pressed {
-		return gfx.RGBA(61, 158, 108, 0.20), fg
-	}
-	return gfx.RGBA(61, 158, 108, 0.12), fg
+	bg, fg = mathPillColors(dark, hovered, pressed, copied)
+	return bg, gfx.Color{}, fg
 }
 
 // tokenColor 将通用语言词法类别映射到柔和耐看的松炭暗底 / 松纸亮底色板。

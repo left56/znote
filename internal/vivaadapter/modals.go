@@ -104,13 +104,14 @@ func (a *App) commandPaletteItems() []paletteItem {
 		{title: "更改块语言", shortcut: "⌘+L", action: func() { a.OpenModal(ModalLanguagePicker) }},
 		{title: "自动检测当前块语言", action: func() { a.DetectActiveBlockLanguage() }},
 		{title: "格式化当前块", shortcut: "⌥+⇧+F", action: func() { a.FormatActiveBlock() }},
-		{title: "切换 Markdown 渲染 / 源码", shortcut: "⌘+E", action: func() { a.ToggleMarkdownMode() }},
 		{title: "粘贴图片或图文混合内容", action: func() {
 			clip, _ := a.clipboardRead.Text()
 			if !a.PasteImageOrMixed(clip) {
 				a.statusNotice = "剪贴板中未检测到图片"
 			}
 		}},
+		{title: "复制当前行图片到剪贴板", shortcut: "⌘+⇧+C", action: func() { a.CopyImageAtCaretLine() }},
+		{title: "展开 / 收起图片托盘", shortcut: "⌘+⇧+I", action: func() { a.SetShowImageTray(!a.showImageTray) }},
 		{title: "删除当前块", shortcut: "⌘+⇧+⌫", action: func() { a.DeleteActiveBlock() }},
 		{title: "跳转到下一个块", shortcut: "⌘+↓", action: func() { a.NavigateBlock(1) }},
 		{title: "跳转到上一个块", shortcut: "⌘+↑", action: func() { a.NavigateBlock(-1) }},
@@ -165,13 +166,6 @@ func (a *App) currentModalItems() []paletteItem {
 					subtitle: l,
 					action: func() {
 						a.ChangeActiveBlockLanguage(l)
-						// 若切换成 Markdown 且内容为空，默认进入源码以便输入。
-						if l == blockengine.LangMarkdown && a.index != nil && a.activeBlock < len(a.index.Blocks) {
-							b := a.index.Blocks[a.activeBlock]
-							if strings.TrimSpace(a.index.BlockContent(b)) == "" {
-								a.SetMarkdownSourceMode(b.ID, true)
-							}
-						}
 					},
 				})
 			}

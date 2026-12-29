@@ -116,15 +116,18 @@ type App struct {
 	clipboardWrite func(string) error
 	clipboardRead  ClipboardProvider
 
-	// 图片解码缓存、Markdown 模式映射、原地实时编辑与统一混合视图切片池
-	imgCache          *imageBitmapCache
-	mdSourceMode      map[string]bool
-	mdLiveEditBlockID string
-	mdToggleBtns      []mdToggleHit
-	mdToggleByID      map[gfx.ID]mdToggleHit
-	mixedSlices       []*mixedCodeSlice
-	activeMixedCount  int
-	lastMixedView     bool
+	// 图片资源缓存、剪贴板写入、行内复制/预览胶囊、默认收起的图片托盘与预览弹窗
+	imgCache            *imageBitmapCache
+	clipboardWriteImage func([]byte) error
+	copiedImagePath     string
+	copiedImageAt       time.Time
+	imagePills          []imagePillHit
+	imagePillByID       map[gfx.ID]imagePillHit
+	showImageTray       bool
+	imageTrayAllBlocks  bool
+	previewImagePath    string
+	previewImageLine    int
+	previewImageOpen    bool
 
 	// 全局弹窗状态（命令面板 / 笔记选择器 / 语言选择器 / 移动块 / 文件夹 / 重命名）
 	activeModal   ModalKind
@@ -246,9 +249,9 @@ func NewApp(opts Options) (*App, error) {
 		copiedMathLine: -1,
 		clipboardWrite: vivaapp.SetClipboardText,
 		clipboardRead:  nativeClipboardProvider{},
-		imgCache:       newImageBitmapCache(),
-		mdSourceMode:   make(map[string]bool),
-		mdToggleByID:   make(map[gfx.ID]mdToggleHit),
+		imgCache:            newImageBitmapCache(),
+		clipboardWriteImage: vivaapp.SetClipboardImage,
+		imagePillByID:       make(map[gfx.ID]imagePillHit),
 		showSidebar:    showSidebar,
 		wrap:           wrap,
 		sampleList:     allSamples,
@@ -353,17 +356,13 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 	}
 
 	// 先绘制纯实色交替邻近块背景，消除 Viva textEntryTokens 在暗色模式下自动叠加的灰白“贴膜”与外边框。
-	endBlk := 0
-	if a.index != nil && len(a.index.Blocks) > 0 {
-		endBlk = len(a.index.Blocks) - 1
-	}
-	a.paintRangeBlockBackgrounds(d, snapshot, &a.code, 0, endBlk, 0, len(snapshot.Value), 0)
+	a.paintBlockBackgrounds(d, snapshot)
 	editorTheme := *d.Theme
 	editorTheme.Background.Alpha = 0
 	editorTheme.Input = gfx.Color{}
 	editorTheme.Ring = gfx.Color{}
 	a.code.Paint(d.Canvas, editorTheme, d.Rect, snapshot)
-	a.paintRangeBlockOverlays(d, snapshot, &a.code, parts, 0, endBlk, 0, len(snapshot.Value), 0, a.decorations.GutterWidth)
+	a.paintBlockOverlays(d, snapshot, parts)
 	if a.focusEditorPending && d.Canvas != nil && !d.Node.ID.IsZero() {
 		a.focusEditorPending = false
 		d.Canvas.RequestFocusOnce(d.Node.ID)
@@ -621,8 +620,6 @@ func (a *App) LoadSample(id string) bool {
 	a.doc.SetSavePoint()
 	a.index = blockengine.Parse(s.Content, nil)
 	a.lastText = s.Content
-	a.mdLiveEditBlockID = ""
-	a.resetMixedSliceHeights()
 	a.selectedSample = id
 	a.lastSample = id
 	a.statusNotice = "已加载示例: " + s.Title
@@ -637,9 +634,6 @@ func (a *App) CreateBlockAfterActive(lang string) {
 		lang = blockengine.DefaultLanguage
 	}
 	a.index = blockengine.CreateBlockAfter(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
-	if lang == blockengine.LangMarkdown && a.activeBlock+1 < len(a.index.Blocks) {
-		a.SetMarkdownSourceMode(a.index.Blocks[a.activeBlock+1].ID, true)
-	}
 	a.markDocumentChanged()
 	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
@@ -652,9 +646,6 @@ func (a *App) CreateBlockBeforeActive(lang string) {
 		lang = blockengine.DefaultLanguage
 	}
 	a.index = blockengine.CreateBlockBefore(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
-	if lang == blockengine.LangMarkdown && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
-		a.SetMarkdownSourceMode(a.index.Blocks[a.activeBlock].ID, true)
-	}
 	a.markDocumentChanged()
 	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
@@ -667,9 +658,6 @@ func (a *App) CreateBlockAtEnd(lang string) {
 		lang = blockengine.DefaultLanguage
 	}
 	a.index = blockengine.CreateBlockAtEnd(a.backend, a.index, lang, a.cursorMem)
-	if lang == blockengine.LangMarkdown && len(a.index.Blocks) > 0 {
-		a.SetMarkdownSourceMode(a.index.Blocks[len(a.index.Blocks)-1].ID, true)
-	}
 	a.markDocumentChanged()
 	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
@@ -682,9 +670,6 @@ func (a *App) CreateBlockAtStart(lang string) {
 		lang = blockengine.DefaultLanguage
 	}
 	a.index = blockengine.CreateBlockAtStart(a.backend, a.index, lang, a.cursorMem)
-	if lang == blockengine.LangMarkdown && len(a.index.Blocks) > 0 {
-		a.SetMarkdownSourceMode(a.index.Blocks[0].ID, true)
-	}
 	a.markDocumentChanged()
 	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
@@ -695,12 +680,6 @@ func (a *App) CreateBlockAtStart(lang string) {
 func (a *App) SplitActiveBlockAtCaret() {
 	a.index = blockengine.SplitBlockAtCaret(a.backend, a.index, a.activeBlock, a.cursorMem)
 	a.markDocumentChanged()
-	if a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
-		b := a.index.Blocks[a.activeBlock]
-		if b.Language == blockengine.LangMarkdown {
-			a.SetMarkdownSourceMode(b.ID, true)
-		}
-	}
 	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
 	a.statusNotice = "已拆分当前块"
@@ -892,10 +871,6 @@ func (a *App) CreateBufferInFolder(title, folderID string) string {
 		return ""
 	}
 	a.SwitchBuffer(meta.ID)
-	// 新建空 Markdown 缓冲区默认直接进入源码编辑态方便立即输入。
-	if a.index != nil && len(a.index.Blocks) > 0 {
-		a.SetMarkdownSourceMode(a.index.Blocks[0].ID, true)
-	}
 	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
 	a.statusNotice = "已创建新缓冲区: " + meta.Title
@@ -935,9 +910,6 @@ func (a *App) SwitchBuffer(targetID string) bool {
 	} else {
 		a.doc.SetSelection(text.Range{Start: 0, End: 0})
 	}
-	clear(a.mdSourceMode)
-	a.mdLiveEditBlockID = ""
-	a.resetMixedSliceHeights()
 	a.syncDocumentState()
 	a.statusNotice = "已切换至: " + meta.Title
 	return true
@@ -975,7 +947,6 @@ func (a *App) DeleteBuffer(id string) {
 			a.doc.SetSavePoint()
 			a.index = blockengine.Parse(content, nil)
 			a.lastText = content
-			clear(a.mdSourceMode)
 			a.syncDocumentState()
 		}
 	}
@@ -1145,9 +1116,6 @@ func (a *App) FormatActiveBlock() {
 func (a *App) NavigateBlock(delta int) {
 	if target, ok := blockengine.NavigateBlock(a.backend, a.index, a.activeBlock, delta, a.cursorMem); ok {
 		a.activeBlock = target
-		if a.index != nil && target >= 0 && target < len(a.index.Blocks) && a.mdLiveEditBlockID != a.index.Blocks[target].ID {
-			a.mdLiveEditBlockID = ""
-		}
 		a.syncDocumentState()
 		a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 		a.focusEditorPending = true
@@ -1158,9 +1126,6 @@ func (a *App) NavigateBlock(delta int) {
 func (a *App) JumpToBlock(targetIdx int) {
 	if blockengine.JumpToBlock(a.backend, a.index, a.activeBlock, targetIdx, a.cursorMem) {
 		a.activeBlock = targetIdx
-		if a.index != nil && targetIdx >= 0 && targetIdx < len(a.index.Blocks) && a.mdLiveEditBlockID != a.index.Blocks[targetIdx].ID {
-			a.mdLiveEditBlockID = ""
-		}
 		a.syncDocumentState()
 		a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 		a.focusEditorPending = true
@@ -1472,13 +1437,11 @@ func (a *App) RunInlineBenchmark() {
 func (a *App) View() {
 	frameStart := time.Now()
 	a.syncDocumentState()
-	// 在每帧开始统一清空一次覆盖热区，避免混合视图内多个切片互相覆盖彼此的按钮热区。
 	a.editorFocused = false
 	a.mathPills = a.mathPills[:0]
 	clear(a.mathPillByID)
-	a.mdToggleBtns = a.mdToggleBtns[:0]
-	clear(a.mdToggleByID)
-	a.activeMixedCount = 0
+	a.imagePills = a.imagePills[:0]
+	clear(a.imagePillByID)
 
 	var editorArea ui.Box
 	ui.Column().Fill().Background(a.theme.Background).Children(func() {
@@ -1495,15 +1458,13 @@ func (a *App) View() {
 
 				editorArea = ui.Column().Fill()
 				editorArea.Children(func() {
-					useMixed := a.shouldUseMixedView()
-					a.lastMixedView = useMixed
-					if useMixed {
-						a.renderMixedDocumentView()
-					} else {
-						a.snapshot.ShowCaret = true
-						codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
-					}
+					a.snapshot.ShowCaret = true
+					codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
 				})
+				if a.showImageTray {
+					ui.Divider()
+					a.renderImageTray()
+				}
 			})
 
 			if a.showDiagnostics {
@@ -1522,6 +1483,7 @@ func (a *App) View() {
 	if a.showFind {
 		a.renderFloatingFindOverlay()
 	}
+	a.renderImagePreviewModal()
 	a.renderActiveModal()
 	a.lastFrameMs = float64(time.Since(frameStart).Microseconds()) / 1000.0
 }
@@ -1970,16 +1932,13 @@ func (a *App) renderStatusBar() {
 			ui.Text(langName).FontSize(11).Color(fg)
 		})
 
-		if curBlockLang == blockengine.LangMarkdown {
-			mdIcon := iconCode
-			mdTip := "切换到 Markdown 源码 (⌘E)"
-			if !a.IsActiveBlockMarkdownRendered() {
-				mdIcon = iconEye
-				mdTip = "切换到 Markdown 渲染结果 (⌘E)"
-			}
-			if statusIconButton(mdIcon, "切换 Markdown 模式", mdTip, !a.IsActiveBlockMarkdownRendered(), fg, hoverBg).Clicked() {
-				a.ToggleMarkdownMode()
-			}
+		imgCount := len(a.CollectImageRefs(true))
+		imgTip := "展开 / 收起图片托盘 (⌘⇧I)"
+		if imgCount > 0 {
+			imgTip = fmt.Sprintf("图片托盘 (%d 张) (⌘⇧I)", imgCount)
+		}
+		if statusIconButton(iconImage, "切换图片托盘", imgTip, a.showImageTray, fg, hoverBg).Clicked() {
+			a.SetShowImageTray(!a.showImageTray)
 		}
 		if statusIconButton(iconFormat, "格式化当前块", "格式化当前块 (⌥⇧F)", false, fg, hoverBg).Clicked() {
 			a.FormatActiveBlock()

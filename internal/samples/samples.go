@@ -21,8 +21,8 @@ const sampleMixedWorkspace = `# znote 工作区草稿（Heynote 完整版）
 
 - [x] ⌘ + Enter 在当前块下方添加新块，⌥ + Enter 在上方添加
 - [x] ⌘ + Shift + P 打开命令面板，⌘ + P 打开笔记选择器
-- [ ] ⌘ + E 切换当前 Markdown 块渲染结果 / 源码
-- [ ] ⌘ + V 支持直接粘贴剪贴板图片或图文混合内容
+- [ ] ⌘ + Shift + I 展开 / 收起底部图片托盘（默认收起）
+- [ ] ⌘ + V 粘贴图片，点行尾「复制图片」或 ⌘ + Shift + C 复制原图
 ∞∞∞go
 package main
 

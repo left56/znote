@@ -70,40 +70,46 @@ func capture(outPath string, opts vivaadapter.Options, setup func(*vivaadapter.A
 	fmt.Printf("已生成截图: %s\n", outPath)
 }
 
-func makeDemoBannerPNG() []byte {
-	w, h := 520, 128
+func makeDemoDiagramPNG(seed int) []byte {
+	w, h := 360, 128
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			t := float64(x) / float64(w)
 			u := float64(y) / float64(h)
-			r := uint8(28 + 30*t + 18*u)
-			g := uint8(98 + 82*t - 18*u)
-			b := uint8(168 - 32*t + 42*u)
-			img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+			if seed == 0 {
+				r := uint8(34 + 28*t + 16*u)
+				g := uint8(118 + 68*t - 12*u)
+				b := uint8(82 + 42*u)
+				img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+			} else {
+				r := uint8(42 + 44*u)
+				g := uint8(98 + 72*t)
+				b := uint8(84 + 34*t)
+				img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+			}
 		}
 	}
-	// 绘制简洁的几何卡片条纹，模拟粘贴的架构/截图预览图
 	for y := 24; y < h-24; y++ {
-		for x := 24; x < 170; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 235})
+		for x := 22; x < 118; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 245, G: 250, B: 247, A: 255})
 		}
-		for x := 190; x < 340; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 232, G: 248, B: 240, A: 220})
+		for x := 134; x < 230; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 224, G: 242, B: 232, A: 255})
 		}
-		for x := 360; x < w-24; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 230, G: 240, B: 255, A: 220})
+		for x := 246; x < w-22; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 214, G: 236, B: 224, A: 255})
 		}
 	}
 	for y := 44; y < 56; y++ {
-		for x := 40; x < 150; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 56, G: 139, B: 253, A: 255})
+		for x := 34; x < 104; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 61, G: 158, B: 108, A: 255})
 		}
-		for x := 206; x < 316; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 45, G: 164, B: 99, A: 255})
+		for x := 146; x < 216; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 46, G: 126, B: 84, A: 255})
 		}
-		for x := 376; x < 476; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 130, G: 80, B: 223, A: 255})
+		for x := 258; x < w-34; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 84, G: 148, B: 120, A: 255})
 		}
 	}
 	var buf bytes.Buffer
@@ -128,7 +134,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// 1. 暗色主题主工作区（同屏混合渲染：渲染态 Markdown + 右上角眼睛图标 + Go/JSON 代码块独立行号）
+	// 1. 暗色主题纯文本多块工作区（默认收起图片托盘，满屏极简 + 每块独立行号）
 	capture(filepath.Join(outDir, "01-dark-workspace.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       true,
@@ -138,11 +144,12 @@ func main() {
 		a.CreateBufferInFolder("待办清单", "")
 		a.SwitchBuffer(a.Workspace().Index().Buffers[0].ID)
 		a.SetShowSidebar(true)
+		a.JumpToBlock(1)
 		_ = sess.Frame()
-		_ = sess.Frame()
+		a.Code().SetScrollY(0)
 	})
 
-	// 2. 亮色主题主工作区（全源码模式：块 0 Markdown 右上角带眼睛图标 + 多块独立行号从 1 起算）
+	// 2. 亮色主题纯文本多块工作区（松纸白 + 柔和松绿 + 独立行号）
 	capture(filepath.Join(outDir, "02-light-workspace.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       false,
@@ -152,8 +159,7 @@ func main() {
 		a.CreateBufferInFolder("文件3", "")
 		a.SwitchBuffer(a.Workspace().Index().Buffers[0].ID)
 		a.SetShowSidebar(true)
-		a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
-		a.JumpToBlock(1) // 展示多块独立行号
+		a.JumpToBlock(1)
 		_ = sess.Frame()
 		a.Code().SetScrollY(0)
 	})
@@ -180,7 +186,6 @@ func main() {
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
 		a.SetShowSidebar(true)
-		a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 		a.JumpToBlock(1)
 		_ = sess.Frame()
 		idx := a.Index()
@@ -215,7 +220,6 @@ func main() {
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
 		a.SetShowSidebar(false)
-		a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 		a.JumpToBlock(1)
 		a.SetShowDiagnostics(true)
 		a.RunInlineBenchmark()
@@ -232,7 +236,7 @@ func main() {
 		a.JumpToBlock(0)
 	})
 
-	// 8. 混合渲染：Markdown（含真实 PNG 图片与右上角眼睛）+ 下方 Go/JSON 代码同屏呈现
+	// 8. 纯文本粘贴多张图片：行内「复制图片 / 预览」胶囊 + 手动展开的底部「图片托盘」
 	capture(filepath.Join(outDir, "08-markdown-render-and-image.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       false,
@@ -240,10 +244,15 @@ func main() {
 	}, func(a *vivaadapter.App, sess *headless.Session) {
 		a.SetShowSidebar(true)
 		a.JumpToBlock(0)
-		a.SetClipboardProvider(fakeShotClipboard{pngBytes: makeDemoBannerPNG()})
-		a.PasteImageOrMixed("以下为粘贴进来的真实 PNG 图片预览（图文混排已自动保存至 assets/）：")
+		a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(a.Index().Blocks[0].ContentEnd), End: a.Doc().RuneIndex(a.Index().Blocks[0].ContentEnd)})
+		a.SetClipboardProvider(fakeShotClipboard{pngBytes: makeDemoDiagramPNG(0)})
+		a.PasteImageOrMixed("\n接口报错截图：")
+		a.Doc().Insert("\n")
+		a.SetClipboardProvider(fakeShotClipboard{pngBytes: makeDemoDiagramPNG(1)})
+		a.PasteImageOrMixed("修改前后对比图：")
+		a.SetShowImageTray(true)
 		_ = sess.Frame()
-		_ = sess.Frame()
+		a.Code().SetScrollY(0)
 	})
 
 	// 9. ⌘+Shift+P 命令面板弹窗
