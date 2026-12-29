@@ -13,6 +13,8 @@ func TestHighlightAllLanguagesValidAndSorted(t *testing.T) {
 		blockengine.LangGo:         `func main() { fmt.Println("你好") // 注释`,
 		blockengine.LangJavaScript: `const greet = (name) => "hi " + name; // JS`,
 		blockengine.LangTypeScript: `interface User { id: number; name: string }`,
+		blockengine.LangHTML:       `<div class="card">Hello <!-- comment --></div>`,
+		blockengine.LangCSS:        `.card { color: #ff00aa; padding: 12px; } /* style */`,
 		blockengine.LangJSON:       `{"key": "中文值", "count": 42, "ok": true}`,
 		blockengine.LangSQL:        `SELECT id, name FROM users WHERE active = 1 -- 查询`,
 		blockengine.LangYAML:       `server: "localhost" # 端口配置`,
@@ -75,6 +77,22 @@ func TestFormatAndFold(t *testing.T) {
 	gotGo, err := Format(blockengine.LangGo, "package main\nfunc  main(){return}")
 	if err != nil || !strings.Contains(gotGo, "func main() { return }") {
 		t.Fatalf("Go 格式化结果异常: %q err=%v", gotGo, err)
+	}
+	gotJS, err := Format(blockengine.LangJavaScript, "function f(){\nreturn 1;\n}")
+	if err != nil || !strings.Contains(gotJS, "\n  return 1;\n") {
+		t.Fatalf("JS 格式化结果异常: %q err=%v", gotJS, err)
+	}
+	gotHTML, err := Format(blockengine.LangHTML, "<div><p>hi</p><br></div>")
+	if err != nil || !strings.Contains(gotHTML, "\n  <p>hi</p>\n") {
+		t.Fatalf("HTML 格式化结果异常: %q err=%v", gotHTML, err)
+	}
+	gotCSS, err := Format(blockengine.LangCSS, ".btn{color:#fff;padding:4px;}")
+	if err != nil || !strings.Contains(gotCSS, "\n  color:#fff;\n") {
+		t.Fatalf("CSS 格式化结果异常: %q err=%v", gotCSS, err)
+	}
+	gotMD, err := Format(blockengine.LangMarkdown, "#标题   \n\n\n正文\n```json\n{\"k\":1}\n```")
+	if err != nil || !strings.Contains(gotMD, "# 标题\n\n正文") || !strings.Contains(gotMD, "  \"k\": 1") {
+		t.Fatalf("Markdown 格式化结果异常: %q err=%v", gotMD, err)
 	}
 
 	folds := ScanCodeFolds(blockengine.LangJSON, "{\n  \"a\": {\n    \"b\": 1\n  }\n}", 10)

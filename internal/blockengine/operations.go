@@ -127,6 +127,106 @@ func CreateBlockAfter(backend editorcore.TextBackend, idx *DocumentIndex, curBlo
 	return Parse(backend.String(), idx)
 }
 
+// CreateBlockBefore 在指定块正上方插入新块（对应 ⌥+Enter），并将光标移入新块正文开头。
+func CreateBlockBefore(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx int, lang string, mem *BlockCursorMemory) *DocumentIndex {
+	if backend == nil || idx == nil || len(idx.Blocks) == 0 {
+		return idx
+	}
+	curBlockIdx = max(0, min(curBlockIdx, len(idx.Blocks)-1))
+	cur := &idx.Blocks[curBlockIdx]
+	if mem != nil {
+		mem.Save(cur, backend.ByteOffset(backend.Caret()))
+	}
+
+	val := backend.String()
+	insertAtB := cur.ContentStart
+	if cur.HasDelimiter {
+		insertAtB = cur.DelimiterStart
+	}
+	if insertAtB > len(val) {
+		insertAtB = len(val)
+	}
+	delimLine := FormatDelimiterLine(lang)
+	prefix := ""
+	if insertAtB > 0 && val[insertAtB-1] != '\n' {
+		prefix = "\n"
+	}
+	inserted := prefix + delimLine + "\n\n"
+	sr := backend.RuneIndex(insertAtB)
+	backend.ReplaceRange(editorcore.Range{Start: sr, End: sr}, inserted)
+
+	caretByte := insertAtB + len(prefix) + len(delimLine) + 1
+	caretRune := backend.RuneIndex(caretByte)
+	backend.SetSelection(editorcore.Range{Start: caretRune, End: caretRune})
+	return Parse(backend.String(), idx)
+}
+
+// CreateBlockAtEnd 在缓冲区末尾追加新块（对应 ⌘+Shift+Enter），并将光标移入新块正文开头。
+func CreateBlockAtEnd(backend editorcore.TextBackend, idx *DocumentIndex, lang string, mem *BlockCursorMemory) *DocumentIndex {
+	if backend == nil || idx == nil || len(idx.Blocks) == 0 {
+		return idx
+	}
+	return CreateBlockAfter(backend, idx, len(idx.Blocks)-1, lang, mem)
+}
+
+// CreateBlockAtStart 在缓冲区开头插入新块（对应 ⌥+Shift+Enter），并将光标移入新块正文开头。
+func CreateBlockAtStart(backend editorcore.TextBackend, idx *DocumentIndex, lang string, mem *BlockCursorMemory) *DocumentIndex {
+	if backend == nil || idx == nil || len(idx.Blocks) == 0 {
+		return idx
+	}
+	return CreateBlockBefore(backend, idx, 0, lang, mem)
+}
+
+// SplitBlockAtCaret 在当前光标位置将当前块拆分为两个同语言块（对应 ⌘+⌥+Enter），
+// 光标定位到拆分出的下半块正文开头。
+func SplitBlockAtCaret(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx int, mem *BlockCursorMemory) *DocumentIndex {
+	if backend == nil || idx == nil || len(idx.Blocks) == 0 {
+		return idx
+	}
+	curBlockIdx = max(0, min(curBlockIdx, len(idx.Blocks)-1))
+	cur := idx.Blocks[curBlockIdx]
+	val := backend.String()
+	caretB := backend.ByteOffset(backend.Caret())
+	if caretB < cur.ContentStart {
+		caretB = cur.ContentStart
+	}
+	if caretB > cur.ContentEnd {
+		caretB = cur.ContentEnd
+	}
+	delimLine := FormatDelimiterLine(cur.Language)
+	prefix := "\n"
+	if caretB == 0 || (caretB > 0 && val[caretB-1] == '\n') {
+		prefix = ""
+	}
+	inserted := prefix + delimLine + "\n"
+	sr := backend.RuneIndex(caretB)
+	backend.ReplaceRange(editorcore.Range{Start: sr, End: sr}, inserted)
+
+	newCaretB := caretB + len(inserted)
+	newCaretR := backend.RuneIndex(newCaretB)
+	backend.SetSelection(editorcore.Range{Start: newCaretR, End: newCaretR})
+	next := Parse(backend.String(), idx)
+	if mem != nil && curBlockIdx < len(next.Blocks) {
+		mem.Save(&next.Blocks[curBlockIdx], next.Blocks[curBlockIdx].ContentEnd)
+	}
+	return next
+}
+
+// ExtractAndRemoveBlock 提取指定块的完整序列化文本（始终包含 ∞∞∞<lang> 头）并将其从当前文档移除，
+// 用于 ⌘+S「将当前块移动到另一个（或新）缓冲区」。
+func ExtractAndRemoveBlock(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx int) (rawBlock string, lang string, nextIdx *DocumentIndex) {
+	if backend == nil || idx == nil || len(idx.Blocks) == 0 {
+		return "", DefaultLanguage, idx
+	}
+	curBlockIdx = max(0, min(curBlockIdx, len(idx.Blocks)-1))
+	b := idx.Blocks[curBlockIdx]
+	lang = b.Language
+	content := idx.BlockContent(b)
+	rawBlock = FormatDelimiterLine(lang) + "\n" + content
+	nextIdx = DeleteBlock(backend, idx, curBlockIdx)
+	return rawBlock, lang, nextIdx
+}
+
 // DeleteBlock 删除指定块（含其分隔符行），并将光标放置在相邻块的合理位置。
 func DeleteBlock(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx int) *DocumentIndex {
 	if backend == nil || idx == nil || len(idx.Blocks) == 0 {

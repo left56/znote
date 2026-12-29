@@ -97,6 +97,17 @@ type App struct {
 	copiedMathLine int
 	copiedMathAt   time.Time
 	clipboardWrite func(string) error
+	clipboardRead  ClipboardProvider
+
+	// 图片解码缓存与 Markdown 块源码/渲染模式映射（默认 false 即展示渲染结果）
+	imgCache     *imageBitmapCache
+	mdSourceMode map[string]bool
+
+	// 全局弹窗状态（命令面板 / 笔记选择器 / 语言选择器 / 移动块 / 文件夹 / 重命名）
+	activeModal   ModalKind
+	modalOpen     bool
+	modalQuery    string
+	modalSelected int
 
 	// 焦点与空块两阶段全选状态
 	editorFocused         bool
@@ -126,7 +137,8 @@ type App struct {
 	selectedSample  string
 	lastSample      string
 
-	// 持久化
+	// 持久化（多缓冲区 + 文件夹 + 图片 assets/）
+	workspace *persistence.WorkspaceStore
 	store     *persistence.Store
 	autosaver *persistence.Autosaver
 	saveState string
@@ -140,30 +152,35 @@ type App struct {
 	benchEnvSummary string
 }
 
-// NewApp 初始化主编辑器工作区，自动从持久化存储恢复内容或加载默认示例。
+// NewApp 初始化主编辑器工作区，自动从多缓冲区工作区恢复内容或加载默认示例。
 func NewApp(opts Options) (*App, error) {
 	allSamples := samples.All()
-	initialText := allSamples[0].Content
-	viewState := persistence.DefaultViewState()
-	viewState.DarkTheme = opts.DarkTheme
+	defaultContent := allSamples[0].Content
+	darkTheme := opts.DarkTheme
+	wrap := true
+	showSidebar := true
 
-	var store *persistence.Store
-	var loaded persistence.LoadedDocument
-	var err error
-	if opts.DataDir != "" {
-		store, err = persistence.NewStore(opts.DataDir)
-		if err != nil {
-			return nil, err
-		}
-		loaded, err = store.Load()
-		if err != nil {
-			return nil, err
-		}
-		if loaded.Exists {
-			initialText = loaded.Content
-			viewState = loaded.State
-		}
+	ws, err := persistence.NewWorkspaceStore(opts.DataDir, defaultContent, darkTheme)
+	if err != nil {
+		return nil, err
 	}
+	idxState := ws.Index()
+	if opts.DataDir != "" && opts.InitialSampleID == "" {
+		darkTheme = idxState.DarkTheme
+		wrap = idxState.Wrap
+		showSidebar = idxState.ShowSidebar
+	}
+
+	activeMeta, _ := ws.ActiveBuffer()
+	initialText, err := ws.LoadBufferContent(activeMeta.ID)
+	if err != nil {
+		return nil, err
+	}
+	if initialText == "" {
+		initialText = defaultContent
+	}
+	cursorOffset := activeMeta.CursorByteOffset
+	blockCursors := activeMeta.BlockCursors
 
 	// 若命令行显式指定了示例，则优先载入示例。
 	selectedSample := allSamples[0].ID
@@ -171,9 +188,14 @@ func NewApp(opts Options) (*App, error) {
 		if s, ok := samples.ByID(opts.InitialSampleID); ok {
 			initialText = s.Content
 			selectedSample = s.ID
-			viewState.CursorByteOffset = 0
-			viewState.FoldedBlockIDs = nil
+			cursorOffset = 0
+			blockCursors = nil
 		}
+	}
+
+	var store *persistence.Store
+	if opts.DataDir != "" {
+		store, _ = persistence.NewStore(opts.DataDir)
 	}
 
 	doc := text.NewEditor(initialText)
@@ -181,8 +203,8 @@ func NewApp(opts Options) (*App, error) {
 	backend := NewVivaTextBackend(doc)
 
 	a := &App{
-		theme:          makeTheme(viewState.DarkTheme),
-		darkTheme:      viewState.DarkTheme,
+		theme:          makeTheme(darkTheme),
+		darkTheme:      darkTheme,
 		doc:            doc,
 		backend:        backend,
 		cursorMem:      blockengine.NewBlockCursorMemory(),
@@ -192,11 +214,15 @@ func NewApp(opts Options) (*App, error) {
 		mathPillByID:   make(map[gfx.ID]mathPillHit),
 		copiedMathLine: -1,
 		clipboardWrite: vivaapp.SetClipboardText,
-		showSidebar:    viewState.ShowSidebar,
-		wrap:           viewState.Wrap,
+		clipboardRead:  nativeClipboardProvider{},
+		imgCache:       newImageBitmapCache(),
+		mdSourceMode:   make(map[string]bool),
+		showSidebar:    showSidebar,
+		wrap:           wrap,
 		sampleList:     allSamples,
 		selectedSample: selectedSample,
 		lastSample:     selectedSample,
+		workspace:      ws,
 		store:          store,
 		saveState:      "已保存",
 		snapshot: components.CodeEditorSnapshot{
@@ -207,14 +233,9 @@ func NewApp(opts Options) (*App, error) {
 			ShowCaret:             true,
 			ScrollbarID:           codeeditor.Shown,
 			HorizontalScrollbarID: codeeditor.Shown,
-			Wrap:                  viewState.Wrap,
+			Wrap:                  wrap,
 			TabWidth:              4,
 		},
-	}
-
-	if loaded.Recovered {
-		a.saveState = "已从恢复点还原"
-		a.statusNotice = "检测到上次异常退出，已自动恢复未保存内容"
 	}
 
 	// 绕过 Viva ui/codeeditor.View 命中顺序缺陷：
@@ -233,13 +254,13 @@ func NewApp(opts Options) (*App, error) {
 	a.findBar.Pointer = a.onFindPointer
 	a.findBar.Text = a.onFindText
 
-	// 构建初始块索引并恢复光标记忆（折叠功能已关闭，不再恢复 FoldedBlockIDs / FoldedLines）
+	// 构建初始块索引并恢复光标记忆
 	a.index = blockengine.Parse(initialText, nil)
-	if len(viewState.BlockCursors) > 0 {
-		a.cursorMem.Import(viewState.BlockCursors)
+	if len(blockCursors) > 0 {
+		a.cursorMem.Import(blockCursors)
 	}
-	if viewState.CursorByteOffset >= 0 && viewState.CursorByteOffset <= len(initialText) {
-		r := doc.RuneIndex(viewState.CursorByteOffset)
+	if cursorOffset >= 0 && cursorOffset <= len(initialText) {
+		r := doc.RuneIndex(cursorOffset)
 		doc.SetSelection(text.Range{Start: r, End: r})
 	} else {
 		doc.SetSelection(text.Range{Start: 0, End: 0})
@@ -254,7 +275,6 @@ func NewApp(opts Options) (*App, error) {
 				a.saveState = "已自动保存"
 			}
 		})
-		_ = store.MarkSessionActive(a.exportViewState())
 	}
 
 	a.syncDocumentState()
@@ -296,14 +316,94 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 		snapshot.HorizontalScrollbarID = parts.At(1)
 	}
 	a.editorFocused = d.Canvas != nil && d.Canvas.Focused() == d.Node.ID
-	a.code.Paint(d.Canvas, *d.Theme, d.Rect, snapshot)
+
+	// 先绘制纯实色交替邻近块背景，消除 Viva textEntryTokens 在暗色模式下自动叠加的灰白“贴膜”与外边框。
+	a.paintBlockBackgrounds(d, snapshot)
+	editorTheme := *d.Theme
+	editorTheme.Background.Alpha = 0
+	editorTheme.Input = gfx.Color{}
+	editorTheme.Ring = gfx.Color{}
+	a.code.Paint(d.Canvas, editorTheme, d.Rect, snapshot)
 	a.paintBlockOverlays(d, snapshot)
 }
 
+// paintBlockBackgrounds 按块奇偶绘制干净的纯实色邻近块背景（无激活/非激活明暗遮罩）。
+func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
+	if d.Canvas == nil {
+		return
+	}
+	canvas := d.Canvas
+	bounds := d.Rect
+	baseBg := blockSurfaceColor(a.darkTheme, 0)
+	canvas.Fill(bounds, baseBg)
+
+	if a.index == nil || len(a.index.Blocks) == 0 || a.code.LineCount() == 0 {
+		return
+	}
+	size := snapshot.FontSize
+	if size <= 0 {
+		size = d.Theme.Metrics.FontSizeM
+	}
+	_, cellHeight := canvas.MonoCellSize(size, snapshot.MonoFace)
+	if cellHeight <= 0 {
+		return
+	}
+	lineHeight := max(cellHeight, float32(int(size*1.5+0.5)))
+	contentY := bounds.Y + 8
+	contentH := max(0, bounds.Height-16)
+	scrollY := a.code.ScrollY()
+	barWidth := float32(0)
+	if !snapshot.ScrollbarID.IsZero() {
+		barWidth = 12
+	}
+	fillW := max(0, bounds.Width-barWidth)
+	firstVisLine, lastVisLine := a.code.VisibleLines()
+
+	canvas.Clip(gfx.Rect{X: bounds.X, Y: bounds.Y, Width: fillW, Height: bounds.Height})
+	defer canvas.Unclip()
+
+	for i, b := range a.index.Blocks {
+		if b.EndLine < firstVisLine || b.StartLine > lastVisLine {
+			continue
+		}
+		if b.StartLine < 0 || b.StartLine >= len(a.index.LineStarts) {
+			continue
+		}
+		visStart := max(b.StartLine, firstVisLine)
+		visEnd := min(b.EndLine, lastVisLine)
+		y0Doc, ok0 := a.code.YAtOffset(a.index.LineStarts[visStart])
+		if !ok0 {
+			continue
+		}
+		y0 := contentY + y0Doc - scrollY
+		y1 := y0 + lineHeight
+		if visEnd >= 0 && visEnd < len(a.index.LineStarts) {
+			if yLastDoc, ok1 := a.code.YAtOffset(a.index.LineStarts[visEnd]); ok1 {
+				y1 = contentY + yLastDoc - scrollY + lineHeight
+			}
+		}
+		top := max(bounds.Y, y0)
+		bottom := min(bounds.Y+bounds.Height, y1)
+		if i == 0 && top > bounds.Y {
+			top = bounds.Y
+		}
+		if i == len(a.index.Blocks)-1 && bottom < contentY+contentH+8 {
+			bottom = bounds.Y + bounds.Height
+		}
+		if bottom > top {
+			canvas.Fill(gfx.Rect{
+				X:      bounds.X,
+				Y:      top,
+				Width:  fillW,
+				Height: bottom - top,
+			}, blockSurfaceColor(a.darkTheme, i))
+		}
+	}
+}
+
 // paintBlockOverlays 在编辑器画布之上绘制：
-// 1. 非激活块的整宽柔和降对比度遮罩，使激活块与非激活块边界一目了然；
-// 2. 隐藏 ∞∞∞<lang> 分隔符原文本，仅绘制横贯水平分隔线（不展示块类型）；
-// 3. 为 Math Block 的每行紧跟文本末尾绘制可点击快速复制的翠绿结果胶囊按钮。
+// 1. 隐藏 ∞∞∞<lang> 分隔符原文本，仅用当前块自身实色背景填充并绘制 1px 柔和细分隔线；
+// 2. 为 Math Block 的每行紧跟文本末尾绘制可点击快速复制的翠绿结果胶囊按钮。
 func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
 	a.mathPills = a.mathPills[:0]
 	clear(a.mathPillByID)
@@ -373,84 +473,37 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	canvas.Clip(clipRect)
 	defer canvas.Unclip()
 
-	dimColor := inactiveBlockDimOverlay(a.darkTheme)
-	activeDivider := blockDividerColor(a.darkTheme, true)
-	inactiveDivider := blockDividerColor(a.darkTheme, false)
-	hideBg := theme.Background
+	hairline := blockHairlineColor(a.darkTheme)
 
 	for i, b := range a.index.Blocks {
 		if b.EndLine < firstVisLine || b.StartLine > lastVisLine {
 			continue
 		}
-		isActive := i == a.activeBlock
+		blockBg := blockSurfaceColor(a.darkTheme, i)
 
-		// 1. 非激活块整宽降对比度遮罩
-		if !isActive {
-			startLine := b.StartLine
-			if b.HasDelimiter {
-				startLine = b.ContentStartLine
-			}
-			if b.ContentStart <= b.ContentEnd && startLine <= b.EndLine {
-				visStart := max(startLine, firstVisLine)
-				visEnd := min(b.EndLine, lastVisLine)
-				if y0, ok0 := lineTopY(visStart); ok0 {
-					y1 := y0 + lineHeight
-					if yLast, ok1 := lineTopY(visEnd); ok1 {
-						y1 = yLast + lineHeight
-					}
-					top := max(contentY, y0)
-					bottom := min(contentY+contentH, y1)
-					if bottom > top {
-						canvas.Fill(gfx.Rect{
-							X:      bounds.X + decorWidth + 1,
-							Y:      top,
-							Width:  max(0, bounds.Width-decorWidth-barWidth-2),
-							Height: bottom - top,
-						}, dimColor)
-					}
-				}
-			}
-		}
-
-		// 2. 隐藏 ∞∞∞<lang> 分隔符行原文本，绘制横贯水平分隔线（不展示块类型）
+		// 1. 隐藏 ∞∞∞<lang> 分隔符行原文本，用当前块纯实色填充并绘制 1px 细分隔线
 		if b.HasDelimiter && b.StartLine >= firstVisLine && b.StartLine <= lastVisLine {
 			if yDelim, ok := lineTopY(b.StartLine); ok {
 				if yDelim+lineHeight > contentY && yDelim < contentY+contentH {
-					// 覆盖行号与分隔符文本区域，确保 ∞∞∞<lang> 完全不可见
 					canvas.Fill(gfx.Rect{
-						X:      maskStartX,
+						X:      bounds.X + decorWidth,
 						Y:      yDelim,
-						Width:  maskWidth,
+						Width:  max(0, bounds.Width-decorWidth-barWidth),
 						Height: lineHeight,
-					}, hideBg)
-					// 非激活分隔行同样叠加轻度遮罩以保持块层次统一
-					if !isActive {
+					}, blockBg)
+					if i > 0 {
 						canvas.Fill(gfx.Rect{
-							X:      maskStartX,
+							X:      bounds.X,
 							Y:      yDelim,
-							Width:  maskWidth,
-							Height: lineHeight,
-						}, gfx.Color{Red: dimColor.Red, Green: dimColor.Green, Blue: dimColor.Blue, Alpha: dimColor.Alpha * 0.5})
+							Width:  max(0, bounds.Width-barWidth),
+							Height: 1,
+						}, hairline)
 					}
-
-					lineColor := inactiveDivider
-					lineH := float32(1)
-					if isActive || (i > 0 && i-1 == a.activeBlock) {
-						lineColor = activeDivider
-						lineH = 1.5
-					}
-					lineY := yDelim + (lineHeight-lineH)/2
-					canvas.Fill(gfx.Rect{
-						X:      maskStartX + 4,
-						Y:      lineY,
-						Width:  max(0, maskWidth-12),
-						Height: lineH,
-					}, lineColor)
 				}
 			}
 		}
 
-		// 3. Math Block 行内跟随文本的可点击快速复制结果胶囊按钮
+		// 2. Math Block 行内跟随文本的可点击快速复制结果胶囊按钮
 		if b.Language == blockengine.LangMath && b.ContentStart < b.ContentEnd {
 			results := a.evalMathBlock(b)
 			val := a.index.Text
@@ -526,7 +579,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 					pillID = parts.At(1_000_000 + docLine)
 				}
 				st := canvas.StateOf(pillID)
-				bg, fg := mathPillColors(a.darkTheme, isActive, st.Hovered, st.Pressed, copied)
+				bg, fg := mathPillColors(a.darkTheme, st.Hovered, st.Pressed, copied)
 				pillStyle.Color = fg
 
 				canvas.Rounded(pillRect, 4, bg)
@@ -807,11 +860,252 @@ func (a *App) LoadSample(id string) bool {
 	return true
 }
 
-// CreateBlockAfterActive 在当前活动块后创建新块。
+// CreateBlockAfterActive 在当前活动块下方创建新块（⌘+Enter）。
 func (a *App) CreateBlockAfterActive(lang string) {
+	if lang == "" {
+		lang = blockengine.DefaultLanguage
+	}
 	a.index = blockengine.CreateBlockAfter(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
+	if lang == blockengine.LangMarkdown && a.activeBlock+1 < len(a.index.Blocks) {
+		a.SetMarkdownSourceMode(a.index.Blocks[a.activeBlock+1].ID, true)
+	}
 	a.markDocumentChanged()
-	a.statusNotice = "已创建新块"
+	a.statusNotice = "已在下方创建新块"
+}
+
+// CreateBlockBeforeActive 在当前活动块上方创建新块（⌥+Enter）。
+func (a *App) CreateBlockBeforeActive(lang string) {
+	if lang == "" {
+		lang = blockengine.DefaultLanguage
+	}
+	a.index = blockengine.CreateBlockBefore(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
+	if lang == blockengine.LangMarkdown && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+		a.SetMarkdownSourceMode(a.index.Blocks[a.activeBlock].ID, true)
+	}
+	a.markDocumentChanged()
+	a.statusNotice = "已在上方创建新块"
+}
+
+// CreateBlockAtEnd 在缓冲区末尾添加新块（⌘+Shift+Enter）。
+func (a *App) CreateBlockAtEnd(lang string) {
+	if lang == "" {
+		lang = blockengine.DefaultLanguage
+	}
+	a.index = blockengine.CreateBlockAtEnd(a.backend, a.index, lang, a.cursorMem)
+	if lang == blockengine.LangMarkdown && len(a.index.Blocks) > 0 {
+		a.SetMarkdownSourceMode(a.index.Blocks[len(a.index.Blocks)-1].ID, true)
+	}
+	a.markDocumentChanged()
+	a.statusNotice = "已在末尾创建新块"
+}
+
+// CreateBlockAtStart 在缓冲区开头添加新块（⌥+Shift+Enter）。
+func (a *App) CreateBlockAtStart(lang string) {
+	if lang == "" {
+		lang = blockengine.DefaultLanguage
+	}
+	a.index = blockengine.CreateBlockAtStart(a.backend, a.index, lang, a.cursorMem)
+	if lang == blockengine.LangMarkdown && len(a.index.Blocks) > 0 {
+		a.SetMarkdownSourceMode(a.index.Blocks[0].ID, true)
+	}
+	a.markDocumentChanged()
+	a.statusNotice = "已在开头创建新块"
+}
+
+// SplitActiveBlockAtCaret 在光标位置拆分当前块（⌘+⌥+Enter）。
+func (a *App) SplitActiveBlockAtCaret() {
+	a.index = blockengine.SplitBlockAtCaret(a.backend, a.index, a.activeBlock, a.cursorMem)
+	a.markDocumentChanged()
+	a.statusNotice = "已拆分当前块"
+}
+
+// AddCursorVertical 在上方或下方添加额外光标（⌘+⌥+↑/↓）。
+func (a *App) AddCursorVertical(up bool) bool {
+	if editorcore.AddCursorVertical(a.backend, up) {
+		a.syncDocumentState()
+		return true
+	}
+	return false
+}
+
+// Workspace 返回多缓冲区工作区存储指针。
+func (a *App) Workspace() *persistence.WorkspaceStore { return a.workspace }
+
+// CreateFolder 新建文件夹。
+func (a *App) CreateFolder(name string) {
+	if a.workspace == nil {
+		return
+	}
+	if _, err := a.workspace.CreateFolder(name, ""); err != nil {
+		a.statusNotice = err.Error()
+		return
+	}
+	a.statusNotice = "已新建文件夹: " + name
+}
+
+// DeleteFolder 删除文件夹（其内缓冲区移至根目录）。
+func (a *App) DeleteFolder(id string) {
+	if a.workspace == nil {
+		return
+	}
+	if err := a.workspace.DeleteFolder(id); err != nil {
+		a.statusNotice = err.Error()
+		return
+	}
+	a.statusNotice = "已删除文件夹"
+}
+
+// ToggleFolderExpanded 切换文件夹展开状态。
+func (a *App) ToggleFolderExpanded(id string) {
+	if a.workspace == nil {
+		return
+	}
+	_ = a.workspace.ToggleFolderExpanded(id)
+}
+
+// CreateBuffer 新建笔记缓冲区并立即切换（⌘+N）。
+func (a *App) CreateBuffer(title string) string {
+	if a.workspace == nil {
+		return ""
+	}
+	_ = a.SaveNow()
+	folderID := ""
+	if cur, ok := a.workspace.ActiveBuffer(); ok {
+		folderID = cur.FolderID
+	}
+	meta, err := a.workspace.CreateBuffer(title, folderID, "∞∞∞markdown\n")
+	if err != nil {
+		a.statusNotice = err.Error()
+		return ""
+	}
+	a.SwitchBuffer(meta.ID)
+	// 新建空 Markdown 缓冲区默认直接进入源码编辑态方便立即输入。
+	if a.index != nil && len(a.index.Blocks) > 0 {
+		a.SetMarkdownSourceMode(a.index.Blocks[0].ID, true)
+	}
+	a.statusNotice = "已创建新缓冲区: " + meta.Title
+	return meta.ID
+}
+
+// SwitchBuffer 保存当前缓冲区并切换到目标缓冲区。
+func (a *App) SwitchBuffer(targetID string) bool {
+	if a.workspace == nil {
+		return false
+	}
+	if a.workspace.BufferByID(targetID) == nil {
+		return false
+	}
+	_ = a.SaveNow()
+	content, err := a.workspace.LoadBufferContent(targetID)
+	if err != nil {
+		a.statusNotice = err.Error()
+		return false
+	}
+	meta := a.workspace.BufferByID(targetID)
+	a.workspace.Index().ActiveBufferID = targetID
+	_ = a.workspace.SaveIndex()
+
+	a.doc.ReplaceRange(text.Range{Start: 0, End: a.doc.RuneCount()}, content)
+	a.doc.SetSavePoint()
+	a.index = blockengine.Parse(content, nil)
+	a.lastText = content
+	if len(meta.BlockCursors) > 0 {
+		a.cursorMem.Import(meta.BlockCursors)
+	} else {
+		a.cursorMem = blockengine.NewBlockCursorMemory()
+	}
+	if meta.CursorByteOffset >= 0 && meta.CursorByteOffset <= len(content) {
+		r := a.doc.RuneIndex(meta.CursorByteOffset)
+		a.doc.SetSelection(text.Range{Start: r, End: r})
+	} else {
+		a.doc.SetSelection(text.Range{Start: 0, End: 0})
+	}
+	clear(a.mdSourceMode)
+	a.syncDocumentState()
+	a.statusNotice = "已切换至: " + meta.Title
+	return true
+}
+
+// RenameActiveBuffer 重命名当前激活缓冲区。
+func (a *App) RenameActiveBuffer(newTitle string) {
+	if a.workspace == nil {
+		return
+	}
+	if cur, ok := a.workspace.ActiveBuffer(); ok {
+		if err := a.workspace.RenameBuffer(cur.ID, newTitle); err != nil {
+			a.statusNotice = err.Error()
+			return
+		}
+		a.statusNotice = "已重命名为: " + newTitle
+	}
+}
+
+// DeleteBuffer 删除指定缓冲区（至少保留 1 个）。
+func (a *App) DeleteBuffer(id string) {
+	if a.workspace == nil {
+		return
+	}
+	wasActive := a.workspace.Index().ActiveBufferID == id
+	if err := a.workspace.DeleteBuffer(id); err != nil {
+		a.statusNotice = err.Error()
+		return
+	}
+	if wasActive {
+		if next, ok := a.workspace.ActiveBuffer(); ok {
+			content, _ := a.workspace.LoadBufferContent(next.ID)
+			a.doc.ReplaceRange(text.Range{Start: 0, End: a.doc.RuneCount()}, content)
+			a.doc.SetSelection(text.Range{Start: 0, End: 0})
+			a.doc.SetSavePoint()
+			a.index = blockengine.Parse(content, nil)
+			a.lastText = content
+			clear(a.mdSourceMode)
+			a.syncDocumentState()
+		}
+	}
+	a.statusNotice = "已删除缓冲区"
+}
+
+// MoveActiveBlockToBuffer 将当前块提取并追加到目标缓冲区（⌘+S）。
+func (a *App) MoveActiveBlockToBuffer(targetBufferID string) bool {
+	if a.workspace == nil || a.index == nil || len(a.index.Blocks) == 0 {
+		return false
+	}
+	if a.workspace.BufferByID(targetBufferID) == nil {
+		return false
+	}
+	raw, _, nextIdx := blockengine.ExtractAndRemoveBlock(a.backend, a.index, a.activeBlock)
+	if err := a.workspace.AppendBlockToBuffer(targetBufferID, raw); err != nil {
+		a.statusNotice = err.Error()
+		return false
+	}
+	a.index = nextIdx
+	a.markDocumentChanged()
+	_ = a.SaveNow()
+	target := a.workspace.BufferByID(targetBufferID)
+	a.statusNotice = "已将当前块移动至: " + target.Title
+	return true
+}
+
+// MoveActiveBlockToNewBuffer 创建新缓冲区并将当前块移入其中（⌘+S）。
+func (a *App) MoveActiveBlockToNewBuffer(title string) string {
+	if a.workspace == nil || a.index == nil || len(a.index.Blocks) == 0 {
+		return ""
+	}
+	raw, _, nextIdx := blockengine.ExtractAndRemoveBlock(a.backend, a.index, a.activeBlock)
+	folderID := ""
+	if cur, ok := a.workspace.ActiveBuffer(); ok {
+		folderID = cur.FolderID
+	}
+	meta, err := a.workspace.CreateBuffer(title, folderID, raw)
+	if err != nil {
+		a.statusNotice = err.Error()
+		return ""
+	}
+	a.index = nextIdx
+	a.markDocumentChanged()
+	_ = a.SaveNow()
+	a.statusNotice = "已将当前块移动至新缓冲区: " + meta.Title
+	return meta.ID
 }
 
 // DeleteActiveBlock 删除当前活动块。
@@ -946,14 +1240,35 @@ func (a *App) JumpToBlock(targetIdx int) {
 	}
 }
 
-// SaveNow 立即同步落盘当前文档与视图状态。
+// SaveNow 立即同步落盘当前缓冲区与工作区索引。
 func (a *App) SaveNow() error {
+	val := a.doc.String()
+	if a.workspace != nil {
+		if cur, ok := a.workspace.ActiveBuffer(); ok {
+			if meta := a.workspace.BufferByID(cur.ID); meta != nil {
+				meta.CursorByteOffset = a.doc.ByteOffset(a.doc.Caret())
+				meta.ScrollY = a.code.ScrollY()
+				meta.BlockCursors = a.cursorMem.Export()
+			}
+			if err := a.workspace.SaveBufferContent(cur.ID, val); err != nil {
+				a.saveState = "保存失败"
+				return err
+			}
+		}
+		idx := a.workspace.Index()
+		idx.DarkTheme = a.darkTheme
+		idx.Wrap = a.wrap
+		idx.ShowSidebar = a.showSidebar
+		if err := a.workspace.SaveIndex(); err != nil {
+			a.saveState = "保存失败"
+			return err
+		}
+	}
 	if a.store == nil {
 		a.doc.SetSavePoint()
 		a.saveState = "内存模式"
 		return nil
 	}
-	val := a.doc.String()
 	state := a.exportViewState()
 	var err error
 	if a.autosaver != nil {
@@ -972,6 +1287,10 @@ func (a *App) SaveNow() error {
 
 // Close 在窗口关闭前刷写最终状态并标记干净退出。
 func (a *App) Close() error {
+	if a.workspace != nil {
+		a.workspace.Index().CleanExit = true
+		_ = a.SaveNow()
+	}
 	if a.store == nil {
 		return nil
 	}
@@ -1062,30 +1381,28 @@ func (a *App) syncDocumentState() {
 	a.snapshot.Wrap = a.wrap
 }
 
-// syncDecorations 在 gutter 最左侧绘制块指示条：
-// 激活块使用 8px 醒目强调色竖条，非激活块保持极低对比度，突出当前激活块。
+// syncDecorations 在 gutter 最左侧绘制 4px 邻近块交替色条（无激活/非激活明暗区别）。
 func (a *App) syncDecorations() {
 	if a.index == nil || len(a.index.LineStarts) == 0 {
 		a.decorations.GutterWidth = 0
 		a.decorations.GutterBars = nil
 		return
 	}
-	a.decorations.GutterWidth = 8
-	a.decorations.GutterBackground = a.theme.Background
-	activeColor := activeBlockBarColor(a.darkTheme)
-	inactiveColor := inactiveBlockBarColor(a.darkTheme)
+	a.decorations.GutterWidth = 4
+	a.decorations.GutterBackground = gfx.Color{}
 
 	// 对于超大文档（>5000 行）仅保留活动块指示条，避免每帧验证数万条 GutterBar。
 	lineCount := len(a.index.LineStarts)
 	if lineCount > 5000 {
 		if a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
 			b := a.index.Blocks[a.activeBlock]
+			color := blockEdgeColor(a.darkTheme, a.activeBlock)
 			span := min(b.EndLine-b.StartLine+1, 200)
 			bars := make([]components.CodeEditorGutterBar, 0, span)
 			for line := b.StartLine; line <= b.EndLine && len(bars) < 200; line++ {
 				bars = append(bars, components.CodeEditorGutterBar{
 					Line:       line,
-					Fill:       activeColor,
+					Fill:       color,
 					JoinBefore: line > b.StartLine,
 					JoinAfter:  line < b.EndLine,
 				})
@@ -1097,10 +1414,7 @@ func (a *App) syncDecorations() {
 
 	bars := a.decorations.GutterBars[:0]
 	for i, b := range a.index.Blocks {
-		color := inactiveColor
-		if i == a.activeBlock {
-			color = activeColor
-		}
+		color := blockEdgeColor(a.darkTheme, i)
 		for line := b.StartLine; line <= b.EndLine && line < lineCount; line++ {
 			bars = append(bars, components.CodeEditorGutterBar{
 				Line:       line,
@@ -1306,8 +1620,13 @@ func (a *App) View() {
 					})
 					ui.Divider()
 				}
-				a.snapshot.ShowCaret = true
-				codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
+				if a.IsActiveBlockMarkdownRendered() && !a.showFind {
+					b := a.index.Blocks[a.activeBlock]
+					a.renderMarkdownBlockView(b, a.activeBlock)
+				} else {
+					a.snapshot.ShowCaret = true
+					codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
+				}
 			})
 
 			if a.showDiagnostics {
@@ -1320,6 +1639,7 @@ func (a *App) View() {
 		a.renderStatusBar()
 	})
 
+	a.renderActiveModal()
 	a.lastFrameMs = float64(time.Since(frameStart).Microseconds()) / 1000.0
 }
 
@@ -1346,7 +1666,7 @@ func (a *App) renderToolbar() {
 		}
 
 		if ui.Button("+ 块").XSmall().Outline().Clicked() {
-			a.CreateBlockAfterActive(blockengine.LangText)
+			a.CreateBlockAfterActive(blockengine.DefaultLanguage)
 		}
 		if ui.Button("删除").XSmall().Ghost().Clicked() {
 			a.DeleteActiveBlock()
@@ -1357,6 +1677,17 @@ func (a *App) renderToolbar() {
 			a.ChangeActiveBlockLanguage(a.selectedLang)
 		}
 
+		if a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) &&
+			a.index.Blocks[a.activeBlock].Language == blockengine.LangMarkdown {
+			modeLabel := "源码"
+			if !a.IsActiveBlockMarkdownRendered() {
+				modeLabel = "渲染"
+			}
+			if ui.Button(modeLabel).XSmall().Outline().Clicked() {
+				a.ToggleMarkdownMode()
+			}
+		}
+
 		if ui.Button("检测").XSmall().Ghost().Clicked() {
 			a.DetectActiveBlockLanguage()
 		}
@@ -1365,6 +1696,10 @@ func (a *App) renderToolbar() {
 		}
 
 		ui.Spacer()
+
+		if ui.Button("命令").XSmall().Ghost().Clicked() {
+			a.OpenModal(ModalCommandPalette)
+		}
 
 		wrapLabel := "折行"
 		if a.wrap {
@@ -1410,9 +1745,83 @@ func (a *App) renderToolbar() {
 }
 
 func (a *App) renderSidebar() {
-	ui.Column().Width(216).FillHeight().Pad(6).Gap(4).Background(a.theme.Card).Children(func() {
+	ui.Column().Width(232).FillHeight().Pad(6).Gap(6).Background(a.theme.Card).Children(func() {
+		// 上半区：文件夹与多缓冲区
+		ui.Row().FillWidth().PadX(4).Gap(2).Items(ui.Center).Children(func() {
+			ui.Text("笔记库").FontSize(11).Weight(gfx.WeightSemibold).Muted()
+			ui.Spacer()
+			if ui.Button("+笔记").XSmall().Ghost().Clicked() {
+				a.CreateBuffer("")
+			}
+			if ui.Button("+目录").XSmall().Ghost().Clicked() {
+				a.OpenModal(ModalNewFolder)
+			}
+		})
+
+		ui.Scroll().Height(220).FillWidth().Children(func() {
+			ui.Column().FillWidth().Gap(2).Children(func() {
+				if a.workspace == nil {
+					return
+				}
+				wsIdx := a.workspace.Index()
+				renderBuf := func(buf persistence.BufferMeta, indent float32) {
+					id := buf.ID
+					active := id == wsIdx.ActiveBufferID
+					bg := a.theme.Card
+					fg := a.theme.MutedForeground
+					if active {
+						bg = a.theme.Muted
+						fg = a.theme.Foreground
+					}
+					row := ui.Row().FillWidth().Height(24).PadX(8+indent).Gap(6).Radius(4).
+						Items(ui.Center).Background(bg).Clip().Hit(ui.ID(), "缓冲区 "+buf.Title)
+					if row.Clicked() {
+						a.SwitchBuffer(id)
+					}
+					row.Children(func() {
+						ui.Text(buf.Title).FontSize(11).Color(fg)
+					})
+				}
+
+				for fi, f := range wsIdx.Folders {
+					folderID := f.ID
+					icon := "▾"
+					if !f.Expanded {
+						icon = "▸"
+					}
+					ui.KeyInt(fi)
+					frow := ui.Row().FillWidth().Height(24).PadX(4).Gap(4).Radius(4).Items(ui.Center).
+						Hit(ui.ID(), "文件夹 "+f.Name)
+					if frow.Clicked() {
+						a.ToggleFolderExpanded(folderID)
+					}
+					frow.Children(func() {
+						ui.Text(icon).FontSize(10).Muted()
+						ui.Text(f.Name).FontSize(11).Weight(gfx.WeightMedium).Color(a.theme.Foreground)
+					})
+					if f.Expanded {
+						for bi, buf := range wsIdx.Buffers {
+							if buf.FolderID == folderID {
+								ui.KeyInt(1000 + fi*100 + bi)
+								renderBuf(buf, 12)
+							}
+						}
+					}
+				}
+				for bi, buf := range wsIdx.Buffers {
+					if buf.FolderID == "" {
+						ui.KeyInt(5000 + bi)
+						renderBuf(buf, 0)
+					}
+				}
+			})
+		})
+
+		ui.Divider()
+
+		// 下半区：当前缓冲区块跳转（不展示块类型与折叠箭头）
 		ui.Row().FillWidth().PadX(4).Items(ui.Center).Children(func() {
-			ui.Textf("内容块 (%d)", len(a.index.Blocks)).FontSize(11).Weight(gfx.WeightSemibold).Muted()
+			ui.Textf("当前块 (%d)", len(a.index.Blocks)).FontSize(11).Weight(gfx.WeightSemibold).Muted()
 			ui.Spacer()
 			if ui.Button("↑").XSmall().Ghost().Clicked() {
 				a.NavigateBlock(-1)
@@ -1429,18 +1838,17 @@ func (a *App) renderSidebar() {
 					isActive := idx == a.activeBlock
 					bg := a.theme.Card
 					textColor := a.theme.MutedForeground
-					badgeColor := a.theme.MutedForeground
+					badgeColor := blockEdgeColor(a.darkTheme, idx)
 					if isActive {
 						bg = a.theme.Muted
 						textColor = a.theme.Foreground
-						badgeColor = activeBlockBarColor(a.darkTheme)
 					}
 					preview := b.Preview
 					if len([]rune(preview)) > 24 {
 						preview = string([]rune(preview)[:23]) + "…"
 					}
 					ui.KeyInt(idx)
-					itemRow := ui.Row().FillWidth().Height(26).PadX(8).Gap(6).Radius(4).Items(ui.Center).
+					itemRow := ui.Row().FillWidth().Height(25).PadX(8).Gap(6).Radius(4).Items(ui.Center).
 						Background(bg).Clip().Hit(ui.ID(), fmt.Sprintf("块 %d %s", idx+1, b.Preview))
 					if itemRow.Clicked() {
 						a.JumpToBlock(idx)

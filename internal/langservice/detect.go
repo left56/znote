@@ -38,6 +38,8 @@ func Detect(content string) string {
 		blockengine.LangGo:         0,
 		blockengine.LangTypeScript: 0,
 		blockengine.LangJavaScript: 0,
+		blockengine.LangHTML:       0,
+		blockengine.LangCSS:        0,
 		blockengine.LangSQL:        0,
 		blockengine.LangYAML:       0,
 		blockengine.LangMarkdown:   0,
@@ -109,8 +111,27 @@ func Detect(content string) string {
 			scores[blockengine.LangShell] += 3
 		}
 
-		// Math 特征
+		// HTML 特征
 		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "<!doctype html") || strings.HasPrefix(lower, "<html") ||
+			strings.HasPrefix(lower, "<div") || strings.HasPrefix(lower, "<span") ||
+			strings.HasPrefix(lower, "<section") || strings.HasPrefix(lower, "<head") ||
+			strings.HasPrefix(lower, "<body") || strings.Contains(line, "</") {
+			scores[blockengine.LangHTML] += 3
+		}
+
+		// CSS 特征
+		if !strings.Contains(line, "=>") && strings.Contains(line, ":") && strings.HasSuffix(line, ";") &&
+			!strings.HasPrefix(line, "const ") && !strings.HasPrefix(line, "let ") && !strings.HasPrefix(line, "var ") &&
+			!strings.HasPrefix(line, "return ") {
+			scores[blockengine.LangCSS] += 2
+		}
+		if (strings.HasPrefix(line, ".") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "@media")) &&
+			strings.HasSuffix(line, "{") {
+			scores[blockengine.LangCSS] += 3
+		}
+
+		// Math 特征
 		if lower == "sum" || lower == "total" || lower == "avg" ||
 			strings.Contains(lower, "% of ") ||
 			strings.Contains(lower, " in km") || strings.Contains(lower, " in m") ||
@@ -130,6 +151,8 @@ func Detect(content string) string {
 		blockengine.LangGo,
 		blockengine.LangTypeScript,
 		blockengine.LangJavaScript,
+		blockengine.LangHTML,
+		blockengine.LangCSS,
 		blockengine.LangSQL,
 		blockengine.LangYAML,
 		blockengine.LangMarkdown,

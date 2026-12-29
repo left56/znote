@@ -28,6 +28,7 @@ func openTestSession(t *testing.T, opts Options) (*App, *headless.Session) {
 		Title:      "znote test",
 		Width:      1120,
 		Height:     720,
+		OnKey:      a.OnGlobalKey,
 		OnShortcut: a.OnShortcut,
 	})
 	sess, err := headless.Open(cfg, nil, headless.Options{Scale: 2})

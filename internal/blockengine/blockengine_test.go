@@ -13,8 +13,8 @@ func TestParseImplicitAndExplicitBlocks(t *testing.T) {
 	if len(idx.Blocks) != 3 {
 		t.Fatalf("块数量 = %d, 期望 3", len(idx.Blocks))
 	}
-	if idx.Blocks[0].Language != LangText || idx.Blocks[0].HasDelimiter {
-		t.Fatalf("首块应为隐式 text 块: %+v", idx.Blocks[0])
+	if idx.Blocks[0].Language != LangMarkdown || idx.Blocks[0].HasDelimiter {
+		t.Fatalf("首块应为隐式 markdown 块: %+v", idx.Blocks[0])
 	}
 	if idx.Blocks[1].Language != LangGo || !idx.Blocks[1].HasDelimiter {
 		t.Fatalf("第二块应为 go 块: %+v", idx.Blocks[1])
@@ -200,5 +200,56 @@ func TestExtractCopyTextAndPlanCrossBlockPaste(t *testing.T) {
 	// 普通无分隔符粘贴应返回 ok=false
 	if _, _, _, _, ok := PlanCrossBlockPaste(endIdx, 0, 0, "hello\nworld"); ok {
 		t.Fatal("普通粘贴不应触发跨块粘贴")
+	}
+}
+
+func TestBlockCreateBeforeEndsSplitAndExtract(t *testing.T) {
+	initial := "∞∞∞go\nline1\nline2"
+	backend := editorcore.NewMemoryBackend(initial)
+	idx := Parse(initial, nil)
+	mem := NewBlockCursorMemory()
+
+	// CreateBlockBefore
+	idx = CreateBlockBefore(backend, idx, 0, LangMarkdown, mem)
+	if len(idx.Blocks) != 2 || idx.Blocks[0].Language != LangMarkdown || idx.Blocks[1].Language != LangGo {
+		t.Fatalf("CreateBlockBefore 失败: %+v text=%q", idx.Blocks, backend.String())
+	}
+	backend.Insert("# title")
+	idx = Parse(backend.String(), idx)
+
+	// CreateBlockAtStart
+	idx = CreateBlockAtStart(backend, idx, LangYAML, mem)
+	if len(idx.Blocks) != 3 || idx.Blocks[0].Language != LangYAML {
+		t.Fatalf("CreateBlockAtStart 失败: %+v", idx.Blocks)
+	}
+
+	// CreateBlockAtEnd
+	idx = CreateBlockAtEnd(backend, idx, LangJSON, mem)
+	if len(idx.Blocks) != 4 || idx.Blocks[3].Language != LangJSON {
+		t.Fatalf("CreateBlockAtEnd 失败: %+v", idx.Blocks)
+	}
+
+	// SplitBlockAtCaret 在 Go 块 line1 与 line2 之间拆分
+	goBlk := idx.Blocks[2]
+	splitB := goBlk.ContentStart + len("line1\n")
+	backend.SetSelection(editorcore.Range{Start: backend.RuneIndex(splitB), End: backend.RuneIndex(splitB)})
+	idx = SplitBlockAtCaret(backend, idx, 2, mem)
+	if len(idx.Blocks) != 5 || idx.Blocks[2].Language != LangGo || idx.Blocks[3].Language != LangGo {
+		t.Fatalf("SplitBlockAtCaret 失败: %+v text=%q", idx.Blocks, backend.String())
+	}
+	if got := strings.TrimSpace(idx.BlockContent(idx.Blocks[2])); got != "line1" {
+		t.Fatalf("拆分上半块 = %q, 期望 line1", got)
+	}
+	if got := strings.TrimSpace(idx.BlockContent(idx.Blocks[3])); got != "line2" {
+		t.Fatalf("拆分下半块 = %q, 期望 line2", got)
+	}
+
+	// ExtractAndRemoveBlock 提取并移除第 3 块（line2）
+	raw, lang, idx := ExtractAndRemoveBlock(backend, idx, 3)
+	if lang != LangGo || !strings.HasPrefix(raw, "∞∞∞go\n") || !strings.Contains(raw, "line2") {
+		t.Fatalf("ExtractAndRemoveBlock 返回异常: lang=%q raw=%q", lang, raw)
+	}
+	if len(idx.Blocks) != 4 {
+		t.Fatalf("移除后块数量应为 4，实际 %d", len(idx.Blocks))
 	}
 }

@@ -30,6 +30,10 @@ func HighlightLine(language, line string, dst []Token) []Token {
 		return highlightCLike(line, dst, jsKeywords, jsTypes, "//")
 	case blockengine.LangTypeScript:
 		return highlightCLike(line, dst, tsKeywords, tsTypes, "//")
+	case blockengine.LangHTML:
+		return highlightHTML(line, dst)
+	case blockengine.LangCSS:
+		return highlightCSS(line, dst)
 	case blockengine.LangJSON:
 		return highlightJSON(line, dst)
 	case blockengine.LangSQL:
@@ -497,6 +501,135 @@ func highlightMath(line string, dst []Token) []Token {
 				dst = append(dst, Token{Start: i, End: stop, Kind: TokenKeyword})
 			}
 			i = stop
+			continue
+		}
+		i++
+	}
+	return dst
+}
+
+// highlightHTML 对 HTML 行进行轻量着色（注释、标签名、属性名、字符串）。
+func highlightHTML(line string, dst []Token) []Token {
+	n := len(line)
+	for i := 0; i < n; {
+		if strings.HasPrefix(line[i:], "<!--") {
+			end := strings.Index(line[i+4:], "-->")
+			if end < 0 {
+				return append(dst, Token{Start: i, End: n, Kind: TokenComment})
+			}
+			stop := i + 4 + end + 3
+			dst = append(dst, Token{Start: i, End: stop, Kind: TokenComment})
+			i = stop
+			continue
+		}
+		if line[i] == '<' {
+			start := i
+			i++
+			if i < n && (line[i] == '/' || line[i] == '!') {
+				i++
+			}
+			nameStart := i
+			for i < n && (isIdentPart(line[i]) || line[i] == '-' || line[i] == ':') {
+				i++
+			}
+			if i > nameStart {
+				dst = append(dst, Token{Start: start, End: i, Kind: TokenKeyword})
+			}
+			for i < n && line[i] != '>' {
+				if line[i] == '"' || line[i] == '\'' {
+					stop := scanQuoted(line, i, line[i], true)
+					dst = append(dst, Token{Start: i, End: stop, Kind: TokenString})
+					i = stop
+					continue
+				}
+				if isIdentStart(line[i]) {
+					aStart := i
+					for i < n && (isIdentPart(line[i]) || line[i] == '-' || line[i] == ':' || line[i] == '@') {
+						i++
+					}
+					dst = append(dst, Token{Start: aStart, End: i, Kind: TokenProperty})
+					continue
+				}
+				i++
+			}
+			if i < n && line[i] == '>' {
+				dst = append(dst, Token{Start: i, End: i + 1, Kind: TokenKeyword})
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return dst
+}
+
+// highlightCSS 对 CSS 行进行轻量着色（注释、选择器、属性、颜色/数值、字符串）。
+func highlightCSS(line string, dst []Token) []Token {
+	n := len(line)
+	colonSeen := false
+	for i := 0; i < n; {
+		if strings.HasPrefix(line[i:], "/*") {
+			end := strings.Index(line[i+2:], "*/")
+			if end < 0 {
+				return append(dst, Token{Start: i, End: n, Kind: TokenComment})
+			}
+			stop := i + 2 + end + 2
+			dst = append(dst, Token{Start: i, End: stop, Kind: TokenComment})
+			i = stop
+			continue
+		}
+		c := line[i]
+		if c == '"' || c == '\'' {
+			stop := scanQuoted(line, i, c, true)
+			dst = append(dst, Token{Start: i, End: stop, Kind: TokenString})
+			i = stop
+			continue
+		}
+		if c == ':' && !colonSeen {
+			colonSeen = true
+			i++
+			continue
+		}
+		if c == ';' || c == '{' || c == '}' {
+			colonSeen = false
+			i++
+			continue
+		}
+		if c == '#' && colonSeen {
+			stop := i + 1
+			for stop < n && (isASCIIByteDigit(line[stop]) || (line[stop] >= 'a' && line[stop] <= 'f') || (line[stop] >= 'A' && line[stop] <= 'F')) {
+				stop++
+			}
+			if stop > i+1 {
+				dst = append(dst, Token{Start: i, End: stop, Kind: TokenNumber})
+				i = stop
+				continue
+			}
+		}
+		if isASCIIByteDigit(c) && colonSeen {
+			stop := scanNumber(line, i)
+			for stop < n && (line[stop] == '%' || (line[stop] >= 'a' && line[stop] <= 'z')) {
+				stop++
+			}
+			dst = append(dst, Token{Start: i, End: stop, Kind: TokenNumber})
+			i = stop
+			continue
+		}
+		if isIdentStart(c) || c == '-' || (c == '.' && !colonSeen) || (c == '#' && !colonSeen) || (c == '@' && !colonSeen) {
+			start := i
+			i++
+			for i < n && (isIdentPart(line[i]) || line[i] == '-') {
+				i++
+			}
+			if !colonSeen {
+				if line[start] == '@' {
+					dst = append(dst, Token{Start: start, End: i, Kind: TokenKeyword})
+				} else if line[start] == '.' || line[start] == '#' {
+					dst = append(dst, Token{Start: start, End: i, Kind: TokenType})
+				} else {
+					dst = append(dst, Token{Start: start, End: i, Kind: TokenProperty})
+				}
+			}
 			continue
 		}
 		i++

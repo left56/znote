@@ -7,30 +7,36 @@ import "strings"
 // DelimiterPrefix 是块分隔符行的固定前缀（与 Heynote 的 ∞∞∞ 保持一致）。
 const DelimiterPrefix = "∞∞∞"
 
-// 支持的 9 种规范化语言标识符。
+// 支持的 12 种规范化语言标识符（默认使用 Markdown 作为隐式首块语言）。
 const (
+	LangMarkdown   = "markdown"
 	LangText       = "text"
 	LangGo         = "go"
 	LangJavaScript = "javascript"
 	LangTypeScript = "typescript"
+	LangHTML       = "html"
+	LangCSS        = "css"
 	LangJSON       = "json"
 	LangSQL        = "sql"
 	LangYAML       = "yaml"
-	LangMarkdown   = "markdown"
 	LangShell      = "shell"
 	LangMath       = "math"
+	// DefaultLanguage 是无显式分隔符或新建块时的默认语言。
+	DefaultLanguage = LangMarkdown
 )
 
 // SupportedLanguages 返回按界面展示顺序排列的支持语言列表。
 var SupportedLanguages = []string{
+	LangMarkdown,
 	LangText,
 	LangGo,
 	LangJavaScript,
 	LangTypeScript,
+	LangHTML,
+	LangCSS,
 	LangJSON,
 	LangSQL,
 	LangYAML,
-	LangMarkdown,
 	LangShell,
 	LangMath,
 }
@@ -75,6 +81,10 @@ func NormalizeLanguage(raw string) string {
 		return LangJavaScript
 	case "ts", "typescript", "mts", "cts":
 		return LangTypeScript
+	case "html", "htm":
+		return LangHTML
+	case "css", "scss", "less":
+		return LangCSS
 	case "json", "jsonc":
 		return LangJSON
 	case "sql", "sqlite", "postgres", "mysql":

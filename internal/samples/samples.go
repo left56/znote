@@ -16,12 +16,14 @@ type Sample struct {
 }
 
 const sampleMixedWorkspace = `∞∞∞markdown
-# znote 工作区草稿（Heynote POC）
+# znote 工作区草稿（Heynote 完整版）
 
-这是一个基于 **Viva UI** 原生渲染的多语言块草稿本。
-- 按 ` + "`Cmd+Enter`" + ` 创建新块，按 ` + "`Ctrl+Alt+↑/↓`" + ` 在块间跳转
-- 按 ` + "`Cmd+D`" + ` 添加下一个匹配光标，按 ` + "`Esc`" + ` 退出多光标
-- 支持中英混排、Emoji 🚀 以及补充平面字符 𠮷
+欢迎使用 **Viva UI** 原生渲染的多语言块草稿本！默认块类型为 **Markdown**，并支持图片粘贴与图文混排。
+
+- [x] ⌘ + Enter 在当前块下方添加新块，⌥ + Enter 在上方添加
+- [x] ⌘ + Shift + P 打开命令面板，⌘ + P 打开笔记选择器
+- [ ] ⌘ + E 切换当前 Markdown 块渲染结果 / 源码
+- [ ] ⌘ + V 支持直接粘贴剪贴板图片或图文混合内容
 ∞∞∞go
 package main
 
@@ -251,11 +253,25 @@ time * 2
 sum
 `
 
+const sampleHTMLCSS = `∞∞∞html
+<section class="card">
+  <h1>Heynote Native</h1>
+  <p>支持 HTML 与 CSS 高亮与格式化</p>
+</section>
+∞∞∞css
+.card {
+  padding: 16px;
+  color: #1f2328;
+  background: #f5f7fa;
+}
+`
+
 // All 返回内置示例列表（不含动态生成的 1MB 大文档以外的高开销项；1MB 文档按需缓存）。
 func All() []Sample {
 	return []Sample{
 		{ID: "workspace", Title: "多语言工作区", Description: "包含 Markdown/Go/JSON/SQL/YAML/Shell/Math 的综合示例", Content: sampleMixedWorkspace},
 		{ID: "math", Title: "Math 计算块", Description: "实时表达式、中文变量、百分比、分段汇总与单位换算", Content: sampleMath},
+		{ID: "html-css", Title: "HTML / CSS", Description: "前端标签与样式语法高亮与格式化", Content: sampleHTMLCSS},
 		{ID: "cjk-ime", Title: "中英混排 / IME", Description: "中文、Emoji、ZWJ 簇与 UTF-16 代理对专项样本", Content: sampleCJKIME},
 		{ID: "go", Title: "Go 代码", Description: "泛型并发安全缓存示例", Content: sampleGo},
 		{ID: "javascript", Title: "JavaScript", Description: "防抖函数与箭头函数", Content: sampleJS},

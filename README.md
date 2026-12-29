@@ -1,14 +1,15 @@
-# znote — 基于 Viva UI 的 Heynote Editor POC
+# znote — 基于 Viva UI 的 Heynote 原生桌面复刻
 
-`znote` 是一个使用 **Go + [Viva UI](https://github.com/vivaui/viva)** 原生渲染构建的 [Heynote](https://github.com/heyman/heynote) 风格多语言块草稿本技术验证项目（POC），用于实证评估 Viva 是否适合作为生产级 Heynote 重写的桌面 UI 与编辑底座。
+`znote` 是一个使用 **Go + [Viva UI](https://github.com/vivaui/viva)** 原生渲染构建的 [Heynote](https://github.com/heyman/heynote) 风格多语言块草稿本。已从技术验证 POC 演进为具备完整快捷键、命令面板、文件夹与多缓冲区、默认 Markdown 渲染视图、图文混合粘贴以及 Math Block 实时计算的原生桌面应用。
 
 - 纯 Go 原生桌面应用（macOS Cocoa + Metal，无 Electron / 无 WebView / 无 JS 前端框架）
-- 单文档模型 + 单编辑表面（通过 `∞∞∞<lang>` 分隔多语言块）
-- 核心逻辑（`editorcore` / `blockengine` / `langservice` / `mathblock` / `persistence` / `samples`）**零 Viva 依赖**
+- 单文档多块模型 + **邻近块交替纯实色区分**（已移除激活/非激活明暗遮罩贴膜，保持大文本连续体验，关闭块折叠与代码折叠）
+- **默认块类型为 Markdown**，支持默认渲染结果与源码一键切换（`⌘+E`），支持剪贴板/拖拽图片与图文混合粘贴（自动落盘 `assets/`）
+- 核心七包（`editorcore` / `blockengine` / `langservice` / `mathblock` / `markdown` / `persistence` / `samples`）**零 Viva 依赖**
 
 ## 运行截图预览
 
-| 暗色主题多语言工作区（隐藏分隔符与块类型） | 亮色主题多语言工作区（活动块高亮对比） |
+| 暗色主题多语言工作区（文件夹与多缓冲区 + 无贴膜实色块） | 亮色主题多语言工作区（纯净白/浅灰交替邻近块） |
 | --- | --- |
 | ![暗色主题](docs/screenshots/01-dark-workspace.png) | ![亮色主题](docs/screenshots/02-light-workspace.png) |
 
@@ -20,9 +21,13 @@
 | --- | --- |
 | ![IME 与 Unicode](docs/screenshots/05-cjk-unicode-ime.png) | ![性能诊断](docs/screenshots/06-diagnostics-panel.png) |
 
-| Math Block 实时右侧计算结果 |
+| Math Block 跟随式翠绿可点击结果按钮 | 默认 Markdown 渲染视图 + 真实 PNG 图片混排 |
+| --- | --- |
+| ![Math Block](docs/screenshots/07-math-and-multiline.png) | ![Markdown 渲染与图片](docs/screenshots/08-markdown-render-and-image.png) |
+
+| 命令面板（`⌘ + Shift + P`） |
 | --- |
-| ![Math Block](docs/screenshots/07-math-and-multiline.png) |
+| ![命令面板](docs/screenshots/09-command-palette.png) |
 
 ## 环境要求
 
@@ -33,13 +38,13 @@
 ## 快速开始
 
 ```bash
-# 1. 构建并运行主编辑器 POC
+# 1. 构建并运行主应用
 go build -o bin/znote ./cmd/znote
 ./bin/znote
 
 # 可选参数
 ./bin/znote --sample workspace --theme dark --data-dir ~/.znote
-./bin/znote --sample cjk-ime --theme light
+./bin/znote --sample math --theme light
 ./bin/znote --sample large-1mb
 
 # 2. 运行 10KB / 100KB / 1MB / 10MB 真实性能基准
@@ -52,46 +57,47 @@ go build -o bin/phase1-probe ./cmd/phase1-probe
 # 4. 运行全部自动化测试
 go test -v ./...
 
-# 5. 重新生成 7 张 Metal 离屏渲染截图
+# 5. 重新生成 9 张 Metal 离屏渲染截图
 go build -tags vivahead -o bin/screenshot-gen ./cmd/screenshot-gen
 ./bin/screenshot-gen
 ```
 
 > 说明：如遇部分受限环境无法写入系统 Go 缓存目录，可在命令前加 `GOCACHE=/tmp/go-build`。
 
-## 核心特性说明
+## 核心功能说明
 
-- **块视觉隔离与无类型画布**：编辑区隐藏原始 `∞∞∞<lang>` 分隔符行与块类型文字，改以横贯分隔线区隔；非激活块自动降对比度遮罩，左侧块导航栏仅显示序号与内容摘要（当前块类型仅在顶部工具栏下拉与底部状态栏展示）。
-- **大文本连续体验与关闭折叠**：总体原则为「虽然分了块，仍视为一个大文本」。已彻底关闭块折叠与代码折叠功能（编辑器 gutter 与左侧导航栏均无折叠图标），并通过接入 Viva 原生 `window.TextInput{State, OnEvent}` 让 `Left`/`Right`/`Up`/`Down`/`Backspace`/`Delete` 在块间顺滑跨越隐藏分隔符。
-- **块级操作隔离与空块二次删除**：格式化、行移动/删除/注释/缩进与首次全选均仅影响当前激活块（`Cmd+A` 第一次选中当前块，再按一次升级为全文选中；支持 `Cmd+Shift+F` 或 `Opt+Shift+F` 格式化）；非首块正文清空后再按 `Backspace` 会自动删除当前块并将光标移回上一个块的末尾。
-- **跨块复制与粘贴**：跨块选区复制时自动补齐起始块的 `∞∞∞<lang>` 语言头，粘贴回本程序时仍保留原有的多块结构（支持单步撤销）。
-- **双模式查找与替换**：支持「当前块」（默认）和「跨块」两种范围，自动跳过隐藏的分隔符行；全部替换支持单步撤销。
-- **多光标 / 多行编辑**：支持 `Cmd+D`、`Cmd+Shift+L`、`Alt+Shift+I`、`Alt+Click`、`Cmd+Alt+↑/↓` / `Ctrl+Shift+↑/↓`、`Alt+Shift+拖动` 列选区，以及多光标 `Enter`/`Tab`/方向键/行首行尾与等行粘贴分发。
-- **Math Block 实时计算块**：支持 `math` 语言块（独立纯 Go 包 `internal/mathblock`），紧跟每行文本末尾渲染翠绿圆角结果按钮，点击即可快速复制结果；支持中文变量、`prev`/`ans`、百分比（`20% of 150` / `150 - 15%`）、空行分段的 `sum`/`avg`、常用数学函数、长度/重量/数据/时间/温度单位换算及变量单位延续（如 `time * 2`）。
+- **文件夹与多缓冲区（Buffers）**：左侧「笔记库」支持创建文件夹、展开/折叠目录、新建/切换/重命名/删除缓冲区，并兼容迁移旧版单文件 `scratchpad.heynote.txt`。磁盘结构为 `workspace.json` + `buffers/*.heynote.txt` + `assets/*`。
+- **邻近块视觉区分（去贴膜）**：明暗双主题均以纯实色交替背景 + 4px 柔和色条 + 1px 分隔线区分邻近块，彻底移除半透明遮罩膜与隐藏的 `∞∞∞<lang>` 原文本。
+- **默认 Markdown 渲染与图片粘贴**：默认块语言为 **Markdown**，非空块默认展示渲染结果（标题、粗体/斜体、行内代码、代码块、引用、表格、可点击回写的任务复选框与图片），按 `⌘ + E` 切换源码/渲染；支持粘贴纯 PNG 图片、图片文件、拖入图片及图文混合内容（自动保存至 `assets/` 并按 SHA-256 去重）。
+- **大文本连续编辑（关闭折叠）**：已彻底关闭块折叠与代码折叠，并通过 Viva 原生 `window.TextInput{State, OnEvent}` 让方向键、`Backspace`/`Delete`、`Undo`/`Redo` 顺滑跨越隐藏分隔符；非首空块再按 `Backspace` 自动删除并返回上一块末尾。
+- **双模式查找与块级操作隔离**：查找默认仅搜索「当前块」（可切「跨块」）；格式化支持 JSON、JavaScript/TypeScript、HTML、CSS、Markdown、Go、SQL、YAML；跨块复制自动保留起始块语言头。
+- **Math Block 实时计算块**：紧跟每行文本末尾渲染翠绿圆角结果按钮，点击即可快速复制结果；支持中文变量、`prev`/`ans`、百分比、分段 `sum`/`avg`、常用函数及单位换算（含英文全称/复数与变量单位延续）。
 
-## 常用快捷键（macOS）
+## 完整快捷键（macOS，对标原版 Heynote）
 
 | 快捷键 | 功能 |
 | --- | --- |
-| `Cmd+A` | 首次全选当前激活块，再按一次全选全文 |
-| `Cmd+Enter` | 在当前块后新建块 |
-| `Cmd+Shift+Backspace` | 删除当前块（空块再按 `Backspace` 亦可删除并返回上一块） |
-| `Ctrl+Alt+↑ / ↓` | 跳转到上一块 / 下一块（保留光标记忆） |
-| `Cmd+D` | 选中当前词 / 添加下一处匹配光标（尊重查找作用域） |
-| `Cmd+Shift+L` | 选中全部匹配并添加多光标 |
-| `Alt+Shift+I` | 将当前选区拆分为每行一个光标 |
-| `Cmd+Alt+↑ / ↓` 或 `Ctrl+Shift+↑ / ↓` | 在上一行 / 下一行添加副光标 |
-| `Alt+Click` | 在点击位置添加副光标 |
-| `Alt+Shift+拖动` | 列选区（矩形多光标选择） |
-| `Esc` | 退出多光标 / 关闭查找栏 |
-| `Cmd+F` / `Cmd+Opt+F` | 打开查找 / 查找替换栏（默认「当前块」） |
-| `Alt+B` | 切换查找作用域（当前块 / 跨块） |
-| `F3` / `Shift+F3` | 下一个 / 上一个匹配 |
-| `Cmd+/` | 切换当前行注释 |
-| `Cmd+Shift+F` | 格式化当前块 |
-| `Cmd+B` | 显示 / 隐藏左侧块导航面板 |
-| `Cmd+Shift+B` | 显示 / 隐藏性能诊断面板 |
-| `Cmd+S` | 立即保存（默认 800ms 防抖自动保存） |
+| `⌘ + Enter` | 在当前块下方添加新块 |
+| `⌥ + Enter` | 在当前块上方添加新块 |
+| `⌘ + Shift + Enter` | 在缓冲区末尾添加新块 |
+| `⌥ + Shift + Enter` | 在缓冲区开头添加新块 |
+| `⌘ + ⌥ + Enter` | 在光标位置拆分当前块 |
+| `⌘ + L` | 更改块语言 |
+| `⌘ + N` | 创建新的笔记缓冲区 |
+| `⌘ + S` | 将当前块移动到另一个（或新）缓冲区 |
+| `⌘ + Shift + S` | 立即保存工作区 |
+| `⌘ + P` | 打开笔记选择器 |
+| `⌘ + Shift + P` | 打开命令面板 |
+| `⌘ + Down` / `⌘ + Up` | 跳转到下一个块 / 上一个块 |
+| `⌘ + A` | 选择当前块全部文本；再次按住/连按选择整个缓冲区 |
+| `⌘ + ⌥ + 上 / 下` | 在上方 / 下方添加额外光标 |
+| `⌥ + Shift + F`（或 `⌘ + Shift + F`） | 格式化当前块（JSON / JS / TS / HTML / CSS / Markdown / Go / SQL） |
+| `⌘ + E` | 切换当前 Markdown 块渲染结果 / 源码 |
+| `⌘ + V` | 在编辑区或 Markdown 渲染态直接粘贴图片 / 图文混合内容 |
+| `⌘ + Shift + Backspace` | 删除当前块（空块再按 `Backspace` 亦可删除并返回上一块） |
+| `⌘ + D` / `⌘ + Shift + L` / `⌥ + Shift + I` | 选中下一处匹配 / 全部匹配 / 拆分选区为多行光标 |
+| `⌘ + F` / `⌘ + ⌥ + F` / `⌥ + B` | 查找 / 替换（默认当前块）/ 切换查找作用域 |
+| `⌘ + B` / `⌘ + Shift + B` | 显示或隐藏左侧导航栏 / 性能诊断面板 |
 
 ## 文档索引
 

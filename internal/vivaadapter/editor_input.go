@@ -89,6 +89,10 @@ func (a *App) PasteText(clipText string) bool {
 }
 
 func (a *App) handleEditorPaste(clipText string) bool {
+	// 优先处理纯图片或图文混合剪贴板粘贴（存入 assets/ 并插入 Markdown 图片语法）
+	if a.PasteImageOrMixed(clipText) {
+		return true
+	}
 	if clipText == "" {
 		return false
 	}
@@ -309,6 +313,10 @@ func (a *App) handleEditorTextEvent(event window.TextEvent) (window.TextState, e
 
 		case window.TextMoveDocumentStart, window.TextMoveDocumentStartAndModifySelection:
 			extend := event.Command == window.TextMoveDocumentStartAndModifySelection
+			if !extend && !composing {
+				a.NavigateBlock(-1)
+				return returnState(false)
+			}
 			event.Apply(a.doc)
 			if a.index != nil && len(a.index.Blocks) > 0 && a.index.Blocks[0].HasDelimiter {
 				b0 := a.index.Blocks[0]
@@ -320,6 +328,11 @@ func (a *App) handleEditorTextEvent(event window.TextEvent) (window.TextState, e
 			return returnState(false)
 
 		case window.TextMoveDocumentEnd, window.TextMoveDocumentEndAndModifySelection:
+			extend := event.Command == window.TextMoveDocumentEndAndModifySelection
+			if !extend && !composing {
+				a.NavigateBlock(1)
+				return returnState(false)
+			}
 			event.Apply(a.doc)
 			return returnState(false)
 
@@ -419,6 +432,63 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 	alt := event.Modifiers&gfx.ModifierAlt != 0
 	lower := strings.ToLower(event.Text)
 
+	// 弹窗打开时：仅响应切出/关闭命令，其余键放行给弹窗内 TextField 输入
+	if a.activeModal != ModalNone {
+		if event.Key == gfx.KeyEscape {
+			a.CloseModal()
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		if primary && shift && !alt && lower == "p" {
+			a.OpenModal(ModalCommandPalette)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		if primary && !shift && !alt && lower == "p" {
+			a.OpenModal(ModalBufferPicker)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		return gfx.EventResult{}
+	}
+
+	// Heynote 全局字符快捷键
+	if primary && shift && !alt && lower == "p" {
+		a.OpenModal(ModalCommandPalette)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !shift && !alt && lower == "p" {
+		a.OpenModal(ModalBufferPicker)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !shift && !alt && lower == "l" {
+		a.OpenModal(ModalLanguagePicker)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !shift && !alt && lower == "n" {
+		a.CreateBuffer("")
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !shift && !alt && lower == "s" {
+		a.OpenModal(ModalMoveBlock)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && shift && !alt && lower == "s" {
+		_ = a.SaveNow()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !shift && !alt && lower == "e" {
+		if a.ToggleMarkdownMode() {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		return gfx.EventResult{}
+	}
+	// Markdown 渲染视图下按 Cmd+V 直接支持剪贴板图片或图文混合粘贴
+	if primary && !shift && !alt && lower == "v" && a.IsActiveBlockMarkdownRendered() && !a.showFind {
+		clipText, _ := a.clipboardRead.Text()
+		if a.PasteImageOrMixed(clipText) {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		return gfx.EventResult{}
+	}
+
 	// 查找与替换（Cmd+F / Cmd+Opt+F / Alt+B 切换范围）
 	if primary && !shift && !alt && lower == "f" {
 		a.openFindBar(false)
@@ -472,11 +542,7 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{}
 	}
 
-	// 保存 / 侧栏 / 诊断 / 格式化
-	if primary && !alt && !shift && lower == "s" {
-		_ = a.SaveNow()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
+	// 侧栏 / 诊断 / 格式化
 	if primary && !alt && !shift && lower == "b" {
 		a.showSidebar = !a.showSidebar
 		a.scheduleAutosave()
@@ -579,6 +645,62 @@ func (a *App) activeBlockByteBounds() (start, end int) {
 	return b.ContentStart, b.ContentEnd
 }
 
+// OnGlobalKey 供 app.Config.OnKey 接入，处理弹窗导航以及完整 Heynote 块创建/拆分/跳转/多光标快捷键。
+func (a *App) OnGlobalKey(event gfx.KeyEvent) gfx.EventResult {
+	if event.Release {
+		return gfx.EventResult{}
+	}
+	if a.activeModal != ModalNone {
+		if a.handleModalKey(event) {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		return gfx.EventResult{}
+	}
+
+	primary := event.Modifiers&(gfx.ModifierMeta|gfx.ModifierControl) != 0
+	meta := event.Modifiers&gfx.ModifierMeta != 0
+	ctrl := event.Modifiers&gfx.ModifierControl != 0
+	shift := event.Modifiers&gfx.ModifierShift != 0
+	alt := event.Modifiers&gfx.ModifierAlt != 0
+
+	// 在编辑区（或 Markdown 渲染态）均有效的 Heynote 块级快捷键
+	switch {
+	case primary && alt && !shift && event.Key == gfx.KeyEnter:
+		a.SplitActiveBlockAtCaret()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	case primary && shift && !alt && event.Key == gfx.KeyEnter:
+		a.CreateBlockAtEnd(blockengine.DefaultLanguage)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	case alt && shift && !primary && event.Key == gfx.KeyEnter:
+		a.CreateBlockAtStart(blockengine.DefaultLanguage)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	case primary && !alt && !shift && event.Key == gfx.KeyEnter:
+		a.CreateBlockAfterActive(blockengine.DefaultLanguage)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	case alt && !primary && !shift && event.Key == gfx.KeyEnter:
+		a.CreateBlockBeforeActive(blockengine.DefaultLanguage)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	case primary && shift && event.Key == gfx.KeyBackspace:
+		a.DeleteActiveBlock()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	case (meta && !alt && !shift && event.Key == gfx.KeyUp) || (ctrl && alt && event.Key == gfx.KeyUp):
+		a.NavigateBlock(-1)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	case (meta && !alt && !shift && event.Key == gfx.KeyDown) || (ctrl && alt && event.Key == gfx.KeyDown):
+		a.NavigateBlock(1)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	case (primary && alt && !shift && event.Key == gfx.KeyUp) || (ctrl && shift && !alt && event.Key == gfx.KeyUp):
+		if a.AddCursorVertical(true) {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	case (primary && alt && !shift && event.Key == gfx.KeyDown) || (ctrl && shift && !alt && event.Key == gfx.KeyDown):
+		if a.AddCursorVertical(false) {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
+	return gfx.EventResult{}
+}
+
 // onEditorKey 统一处理编辑器快捷键、多光标、块导航、查找栏快捷键与移动键。
 func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 	if event.Release {
@@ -608,33 +730,12 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 		}
 	}
 
-	// Heynote 块操作与多光标垂直扩展
-	switch {
-	case primary && !alt && !shift && event.Key == gfx.KeyEnter:
-		a.CreateBlockAfterActive(blockengine.LangText)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case primary && shift && event.Key == gfx.KeyBackspace:
-		a.DeleteActiveBlock()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case event.Modifiers&gfx.ModifierControl != 0 && alt && event.Key == gfx.KeyUp:
-		a.NavigateBlock(-1)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case event.Modifiers&gfx.ModifierControl != 0 && alt && event.Key == gfx.KeyDown:
-		a.NavigateBlock(1)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case (primary && alt && !shift && event.Key == gfx.KeyUp) ||
-		(event.Modifiers&gfx.ModifierControl != 0 && shift && !alt && event.Key == gfx.KeyUp):
-		if editorcore.AddCursorVertical(a.backend, true) {
-			a.syncDocumentState()
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-	case (primary && alt && !shift && event.Key == gfx.KeyDown) ||
-		(event.Modifiers&gfx.ModifierControl != 0 && shift && !alt && event.Key == gfx.KeyDown):
-		if editorcore.AddCursorVertical(a.backend, false) {
-			a.syncDocumentState()
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-	case event.Key == gfx.KeyEscape:
+	// 复用 OnGlobalKey 处理完整 Heynote 块创建/拆分/跳转/多光标快捷键
+	if res := a.OnGlobalKey(event); res.Handled {
+		return res
+	}
+
+	if event.Key == gfx.KeyEscape {
 		if a.doc.ClearSecondarySelections() {
 			a.syncDocumentState()
 			return gfx.EventResult{Handled: true, Repaint: true}
@@ -960,11 +1061,11 @@ func (a *App) highlightLine(_ string, lineIndex int, line string, dst []componen
 		return dst[:0]
 	}
 	if a.index != nil {
-		if _, isDelim := a.index.IsDelimiterLine(lineIndex); isDelim {
+		if b, isDelim := a.index.IsDelimiterLine(lineIndex); isDelim && b != nil {
 			return append(dst[:0], components.CodeEditorRun{
 				Start: 0,
 				End:   len(line),
-				Color: a.theme.Background,
+				Color: blockSurfaceColor(a.darkTheme, b.Index),
 			})
 		}
 	}

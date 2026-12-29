@@ -5,31 +5,34 @@ import (
 	"github.com/vivaui/viva/gfx"
 )
 
-// makeTheme 构造克制的 Heynote 开发者风格暗色/亮色主题。
+// makeTheme 构造干净、通透、无贴膜感的 Heynote 开发者风格暗色/亮色主题。
+// 邻近块采用纯实色交替背景区分，不对非激活块施加任何半透明遮罩膜。
 func makeTheme(dark bool) gfx.Theme {
 	if dark {
 		t := gfx.DarkTheme()
-		t.Background = gfx.RGB(20, 22, 26)
-		t.Card = gfx.RGB(25, 28, 33)
-		t.Popover = gfx.RGB(30, 34, 40)
-		t.Border = gfx.RGB(44, 49, 58)
-		t.Foreground = gfx.RGB(220, 225, 232)
-		t.Muted = gfx.RGB(35, 39, 46)
-		t.MutedForeground = gfx.RGB(132, 141, 155)
+		t.Background = gfx.RGB(22, 24, 29)
+		t.Card = gfx.RGB(27, 30, 36)
+		t.Popover = gfx.RGB(32, 36, 44)
+		t.Border = gfx.RGB(42, 47, 58)
+		t.Input = gfx.RGB(52, 58, 70)
+		t.Foreground = gfx.RGB(230, 234, 240)
+		t.Muted = gfx.RGB(38, 43, 52)
+		t.MutedForeground = gfx.RGB(142, 152, 168)
 		t.Accent = gfx.RGB(56, 139, 253)
 		t.AccentForeground = gfx.RGB(255, 255, 255)
-		t.Selection = gfx.RGBA(56, 139, 253, 0.28)
+		t.Selection = gfx.RGBA(56, 139, 253, 0.30)
 		t.Ring = gfx.RGB(88, 166, 255)
 		return t
 	}
 	t := gfx.LightTheme()
-	t.Background = gfx.RGB(250, 250, 252)
-	t.Card = gfx.RGB(242, 243, 246)
+	t.Background = gfx.RGB(255, 255, 255)
+	t.Card = gfx.RGB(246, 248, 251)
 	t.Popover = gfx.RGB(255, 255, 255)
-	t.Border = gfx.RGB(218, 222, 229)
-	t.Foreground = gfx.RGB(34, 39, 46)
-	t.Muted = gfx.RGB(233, 236, 242)
-	t.MutedForeground = gfx.RGB(108, 117, 129)
+	t.Border = gfx.RGB(226, 230, 238)
+	t.Input = gfx.RGB(210, 216, 226)
+	t.Foreground = gfx.RGB(31, 35, 40)
+	t.Muted = gfx.RGB(238, 241, 246)
+	t.MutedForeground = gfx.RGB(101, 109, 118)
 	t.Accent = gfx.RGB(9, 105, 218)
 	t.AccentForeground = gfx.RGB(255, 255, 255)
 	t.Selection = gfx.RGBA(9, 105, 218, 0.18)
@@ -37,101 +40,105 @@ func makeTheme(dark bool) gfx.Theme {
 	return t
 }
 
+// blockSurfaceColor 返回第 blockIdx 个块的纯实色背景（按奇偶交替，区分邻近块，无激活/非激活遮罩）。
+func blockSurfaceColor(dark bool, blockIdx int) gfx.Color {
+	odd := blockIdx%2 == 1
+	if dark {
+		if odd {
+			return gfx.RGB(29, 32, 40)
+		}
+		return gfx.RGB(22, 24, 29)
+	}
+	if odd {
+		return gfx.RGB(245, 247, 250)
+	}
+	return gfx.RGB(255, 255, 255)
+}
+
+// blockEdgeColor 返回第 blockIdx 个块左侧 4px 装饰色条颜色（按邻近块交替）。
+func blockEdgeColor(dark bool, blockIdx int) gfx.Color {
+	odd := blockIdx%2 == 1
+	if dark {
+		if odd {
+			return gfx.RGB(63, 125, 112)
+		}
+		return gfx.RGB(77, 107, 138)
+	}
+	if odd {
+		return gfx.RGB(100, 166, 150)
+	}
+	return gfx.RGB(124, 152, 182)
+}
+
+// blockHairlineColor 返回邻近块之间 1px 分隔线的柔和实色。
+func blockHairlineColor(dark bool) gfx.Color {
+	if dark {
+		return gfx.RGB(42, 47, 58)
+	}
+	return gfx.RGB(226, 230, 238)
+}
+
 // tokenColor 将通用语言词法类别映射到暗/亮主题下的前景色与是否斜体。
 func tokenColor(kind langservice.TokenKind, dark bool) (gfx.Color, bool) {
 	if dark {
 		switch kind {
 		case langservice.TokenKeyword:
-			return gfx.RGB(198, 120, 221), false
+			return gfx.RGB(205, 130, 228), false
 		case langservice.TokenType:
-			return gfx.RGB(229, 192, 123), false
+			return gfx.RGB(232, 196, 128), false
 		case langservice.TokenString:
-			return gfx.RGB(152, 195, 121), false
+			return gfx.RGB(156, 204, 124), false
 		case langservice.TokenNumber:
-			return gfx.RGB(209, 154, 102), false
+			return gfx.RGB(218, 162, 104), false
 		case langservice.TokenComment:
-			return gfx.RGB(115, 124, 138), true
+			return gfx.RGB(122, 132, 148), true
 		case langservice.TokenProperty:
-			return gfx.RGB(121, 192, 255), false
+			return gfx.RGB(125, 196, 255), false
 		case langservice.TokenFunction:
-			return gfx.RGB(97, 175, 239), false
+			return gfx.RGB(104, 182, 248), false
 		case langservice.TokenDelimiter:
-			return gfx.RGB(86, 182, 194), false
+			return gfx.RGB(88, 188, 200), false
 		case langservice.TokenHeading:
-			return gfx.RGB(121, 192, 255), false
+			return gfx.RGB(125, 196, 255), false
 		case langservice.TokenVariable:
-			return gfx.RGB(224, 108, 117), false
+			return gfx.RGB(232, 114, 122), false
 		case langservice.TokenOperator:
-			return gfx.RGB(86, 182, 194), false
+			return gfx.RGB(88, 188, 200), false
 		default:
-			return gfx.RGB(220, 225, 232), false
+			return gfx.RGB(230, 234, 240), false
 		}
 	}
 
 	switch kind {
 	case langservice.TokenKeyword:
-		return gfx.RGB(166, 38, 164), false
+		return gfx.RGB(162, 34, 160), false
 	case langservice.TokenType:
-		return gfx.RGB(152, 104, 1), false
+		return gfx.RGB(148, 98, 0), false
 	case langservice.TokenString:
-		return gfx.RGB(40, 122, 68), false
+		return gfx.RGB(32, 118, 62), false
 	case langservice.TokenNumber:
-		return gfx.RGB(178, 86, 10), false
+		return gfx.RGB(174, 82, 8), false
 	case langservice.TokenComment:
-		return gfx.RGB(130, 138, 150), true
+		return gfx.RGB(120, 128, 140), true
 	case langservice.TokenProperty:
 		return gfx.RGB(5, 80, 174), false
 	case langservice.TokenFunction:
-		return gfx.RGB(29, 98, 180), false
+		return gfx.RGB(24, 94, 176), false
 	case langservice.TokenDelimiter:
-		return gfx.RGB(15, 118, 138), false
+		return gfx.RGB(14, 116, 136), false
 	case langservice.TokenHeading:
 		return gfx.RGB(5, 80, 174), false
 	case langservice.TokenVariable:
-		return gfx.RGB(190, 44, 52), false
+		return gfx.RGB(186, 40, 48), false
 	case langservice.TokenOperator:
-		return gfx.RGB(15, 118, 138), false
+		return gfx.RGB(14, 116, 136), false
 	default:
-		return gfx.RGB(34, 39, 46), false
+		return gfx.RGB(31, 35, 40), false
 	}
-}
-
-func activeBlockBarColor(dark bool) gfx.Color {
-	if dark {
-		return gfx.RGB(88, 166, 255)
-	}
-	return gfx.RGB(9, 105, 218)
-}
-
-func inactiveBlockBarColor(dark bool) gfx.Color {
-	if dark {
-		return gfx.RGBA(132, 141, 155, 0.14)
-	}
-	return gfx.RGBA(108, 117, 129, 0.14)
-}
-
-func inactiveBlockDimOverlay(dark bool) gfx.Color {
-	if dark {
-		return gfx.RGBA(10, 12, 16, 0.42)
-	}
-	return gfx.RGBA(100, 112, 130, 0.12)
-}
-
-func blockDividerColor(dark bool, activeEdge bool) gfx.Color {
-	if activeEdge {
-		if dark {
-			return gfx.RGBA(88, 166, 255, 0.72)
-		}
-		return gfx.RGBA(9, 105, 218, 0.65)
-	}
-	if dark {
-		return gfx.RGBA(132, 141, 155, 0.24)
-	}
-	return gfx.RGBA(108, 117, 129, 0.24)
 }
 
 // mathPillColors 返回 Math Block 行内可点击结果胶囊的背景色与前景色（参考 Heynote 翠绿按钮风格）。
-func mathPillColors(dark, active, hovered, pressed, copied bool) (bg, fg gfx.Color) {
+func mathPillColors(dark, hovered, pressed, copied bool) (bg, fg gfx.Color) {
 	fg = gfx.RGB(255, 255, 255)
 	switch {
 	case copied:
@@ -144,10 +151,6 @@ func mathPillColors(dark, active, hovered, pressed, copied bool) (bg, fg gfx.Col
 		bg = gfx.RGB(53, 181, 110)
 	default:
 		bg = gfx.RGB(45, 164, 99)
-	}
-	if !active && !hovered && !pressed && !copied {
-		bg.Alpha *= 0.55
-		fg.Alpha *= 0.85
 	}
 	return bg, fg
 }

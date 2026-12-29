@@ -1,6 +1,10 @@
 package vivaadapter
 
 import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 	"testing"
 
@@ -86,7 +90,8 @@ func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
 		t.Fatal("切换亮色主题后背景色应发生变化")
 	}
 
-	// 测试多光标输入
+	// 测试多光标输入（切换到 Go 块或开启源码模式确保显示源码编辑器）
+	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 	a.Doc().SetSelection(text.Range{Start: 0, End: 0})
 	a.Doc().AddSelection(text.Range{Start: 2, End: 2})
 	a.syncDocumentState()
@@ -153,6 +158,7 @@ func TestMousePointerPositioningDragAndCollapseSelection(t *testing.T) {
 		DisableAutosave: true,
 	})
 	a.SetShowSidebar(true)
+	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 	if err := sess.Frame(); err != nil {
 		t.Fatalf("首帧刷新失败: %v", err)
 	}
@@ -292,12 +298,13 @@ func TestFindScopeCurrentBlockAndAllBlocks(t *testing.T) {
 		}
 	}
 
-	// 验证分隔符行高亮被隐藏（颜色等于背景色）
+	// 验证分隔符行高亮被隐藏（颜色等于所在块实色背景）
 	delimLine := goBlock.StartLine
 	var runs []components.CodeEditorRun
 	runs = a.highlightLine(blockengine.LangGo, delimLine, "∞∞∞go", runs[:0])
-	if len(runs) != 1 || runs[0].Color != a.Theme().Background {
-		t.Fatalf("分隔符行应使用背景色隐藏，实际 runs=%+v", runs)
+	wantDelimColor := blockSurfaceColor(a.darkTheme, goBlock.Index)
+	if len(runs) != 1 || runs[0].Color != wantDelimColor {
+		t.Fatalf("分隔符行应使用所在块背景色隐藏，期望 %+v，实际 runs=%+v", wantDelimColor, runs)
 	}
 
 	if err := sess.Frame(); err != nil {
@@ -581,6 +588,10 @@ func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
 	doc := "∞∞∞markdown\nfirst line\n∞∞∞go\npackage main"
 	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, doc)
 	a.syncDocumentState()
+	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("刷新帧失败: %v", err)
+	}
 	if err := sess.ClickLabel("MainEditor"); err != nil {
 		t.Fatalf("点击编辑器失败: %v", err)
 	}
@@ -652,10 +663,14 @@ func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
 
 	// 6. 清空第 1 块后再按真实 Backspace：不删除第 1 块
 	b0 := a.Index().Blocks[0]
+	a.SetMarkdownSourceMode(b0.ID, true)
 	a.Doc().ReplaceRange(text.Range{Start: a.Doc().RuneIndex(b0.ContentStart), End: a.Doc().RuneIndex(b0.ContentEnd)}, "")
 	a.syncDocumentState()
 	if err := sess.Frame(); err != nil {
 		t.Fatalf("刷新帧失败: %v", err)
+	}
+	if err := sess.ClickLabel("MainEditor"); err != nil {
+		t.Fatalf("重新聚焦编辑器失败: %v", err)
 	}
 	if err := sess.Driver().Key(gfx.KeyBackspace, 0); err != nil {
 		t.Fatalf("首块空内容 Backspace 失败: %v", err)
@@ -667,10 +682,14 @@ func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
 	// 7. 真实 KeyUp / KeyDown 跳过隐藏分隔符
 	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "∞∞∞markdown\nline A\n∞∞∞go\nline B")
 	a.syncDocumentState()
+	a.SetMarkdownSourceMode(a.Index().Blocks[0].ID, true)
 	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(a.Index().Blocks[0].ContentStart), End: a.Doc().RuneIndex(a.Index().Blocks[0].ContentStart)})
 	a.syncDocumentState()
 	if err := sess.Frame(); err != nil {
 		t.Fatalf("刷新帧失败: %v", err)
+	}
+	if err := sess.ClickLabel("MainEditor"); err != nil {
+		t.Fatalf("重新聚焦编辑器失败: %v", err)
 	}
 	if err := sess.Driver().Key(gfx.KeyDown, 0); err != nil {
 		t.Fatalf("KeyDown 失败: %v", err)
@@ -678,6 +697,194 @@ func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
 	posDown := editorcore.PositionAt(a.Doc().String(), a.Doc().ByteOffset(a.Doc().Caret()))
 	if _, isDelim := a.Index().IsDelimiterLine(posDown.Line); isDelim {
 		t.Fatalf("KeyDown 不应停留在隐藏分隔符行: line=%d", posDown.Line)
+	}
+}
+
+type fakeTestClipboard struct {
+	pngBytes []byte
+	text     string
+}
+
+func (f fakeTestClipboard) HasImage() bool            { return len(f.pngBytes) > 0 }
+func (f fakeTestClipboard) ImagePNG() ([]byte, error) { return f.pngBytes, nil }
+func (f fakeTestClipboard) Files() ([]string, error)  { return nil, nil }
+func (f fakeTestClipboard) Text() (string, error)     { return f.text, nil }
+
+func TestHeynoteFullShortcutsAndBuffers(t *testing.T) {
+	a, _ := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	baseCount := len(a.Index().Blocks)
+
+	// ⌘+Enter 下方添加块
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Key: gfx.KeyEnter}); !res.Handled {
+		t.Fatal("⌘+Enter 未处理")
+	}
+	if len(a.Index().Blocks) != baseCount+1 {
+		t.Fatalf("⌘+Enter 后块数量异常: %d", len(a.Index().Blocks))
+	}
+
+	// ⌥+Enter 上方添加块
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierAlt, Key: gfx.KeyEnter}); !res.Handled {
+		t.Fatal("⌥+Enter 未处理")
+	}
+	if len(a.Index().Blocks) != baseCount+2 {
+		t.Fatalf("⌥+Enter 后块数量异常: %d", len(a.Index().Blocks))
+	}
+
+	// ⌘+Shift+Enter 末尾添加块
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Key: gfx.KeyEnter}); !res.Handled {
+		t.Fatal("⌘+Shift+Enter 未处理")
+	}
+	// ⌥+Shift+Enter 开头添加块
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierAlt | gfx.ModifierShift, Key: gfx.KeyEnter}); !res.Handled {
+		t.Fatal("⌥+Shift+Enter 未处理")
+	}
+	if len(a.Index().Blocks) != baseCount+4 {
+		t.Fatalf("首尾加块后数量异常: %d", len(a.Index().Blocks))
+	}
+
+	// ⌘+⌥+Enter 拆分当前块
+	a.Doc().Insert("partA\npartB")
+	a.syncDocumentState()
+	splitPos := a.Index().Blocks[0].ContentStart + len("partA\n")
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(splitPos), End: a.Doc().RuneIndex(splitPos)})
+	a.syncDocumentState()
+	beforeSplit := len(a.Index().Blocks)
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierAlt, Key: gfx.KeyEnter}); !res.Handled {
+		t.Fatal("⌘+⌥+Enter 未处理")
+	}
+	if len(a.Index().Blocks) != beforeSplit+1 {
+		t.Fatalf("拆分块后数量异常: got=%d want=%d", len(a.Index().Blocks), beforeSplit+1)
+	}
+
+	// ⌘+L / ⌘+P / ⌘+Shift+P / ⌘+S 弹窗触发
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "l"}); !res.Handled || a.ActiveModal() != ModalLanguagePicker {
+		t.Fatal("⌘+L 应打开语言选择器")
+	}
+	a.CloseModal()
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "p"}); !res.Handled || a.ActiveModal() != ModalBufferPicker {
+		t.Fatal("⌘+P 应打开笔记选择器")
+	}
+	a.CloseModal()
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "p"}); !res.Handled || a.ActiveModal() != ModalCommandPalette {
+		t.Fatal("⌘+Shift+P 应打开命令面板")
+	}
+	a.CloseModal()
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "s"}); !res.Handled || a.ActiveModal() != ModalMoveBlock {
+		t.Fatal("⌘+S 应打开移动当前块弹窗")
+	}
+	a.CloseModal()
+
+	// ⌘+N 创建新缓冲区
+	origBufID := a.Workspace().Index().ActiveBufferID
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "n"}); !res.Handled {
+		t.Fatal("⌘+N 应创建新缓冲区")
+	}
+	if a.Workspace().Index().ActiveBufferID == origBufID {
+		t.Fatal("⌘+N 后应自动切换到新缓冲区")
+	}
+
+	// 将当前块移动到原缓冲区
+	a.Doc().Insert("moved-block-content")
+	a.syncDocumentState()
+	if !a.MoveActiveBlockToBuffer(origBufID) {
+		t.Fatal("MoveActiveBlockToBuffer 失败")
+	}
+	a.SwitchBuffer(origBufID)
+	if !strings.Contains(a.Doc().String(), "moved-block-content") {
+		t.Fatalf("目标缓冲区未包含移动过来的块内容: %q", a.Doc().String())
+	}
+
+	// 文件夹新建与切换
+	a.CreateFolder("测试目录")
+	if len(a.Workspace().Index().Folders) < 2 {
+		t.Fatal("新建文件夹失败")
+	}
+}
+
+func TestClipboardImageAndMixedPaste(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "cjk-ime",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	// 构造真实 4x4 RGBA PNG 图片
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 50, G: 180, B: 110, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("编码测试 PNG 失败: %v", err)
+	}
+	a.SetClipboardProvider(fakeTestClipboard{
+		pngBytes: pngBuf.Bytes(),
+		text:     "图文混合说明",
+	})
+
+	// 原先是 Plain Text 块，粘贴图文混合内容后应自动升级为 Markdown 并保存图片至 assets/
+	if !a.PasteImageOrMixed("图文混合说明") {
+		t.Fatal("PasteImageOrMixed 应返回 true")
+	}
+	curBlk := a.Index().Blocks[a.activeBlock]
+	if curBlk.Language != blockengine.LangMarkdown {
+		t.Fatalf("粘贴图片后应自动升级为 markdown，实际 %q", curBlk.Language)
+	}
+	content := a.Index().BlockContent(curBlk)
+	if !strings.Contains(content, "图文混合说明") || !strings.Contains(content, "![image](assets/") {
+		t.Fatalf("图文混合粘贴内容异常: %q", content)
+	}
+
+	// 渲染帧应成功解码预乘 BGRA Bitmap
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("渲染含图片 Markdown 视图失败: %v", err)
+	}
+	if len(a.imgCache.items) == 0 {
+		t.Fatal("图片解码缓存应包含新粘贴的 PNG 图片")
+	}
+}
+
+func TestMarkdownDefaultRenderAndToggleSource(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	// 首块是 Markdown，默认必须展示渲染结果视图
+	if !a.IsActiveBlockMarkdownRendered() {
+		t.Fatal("Markdown 块默认应展示渲染结果视图")
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("渲染视图首帧失败: %v", err)
+	}
+
+	// 点击任务复选框应直接回写底层文档
+	if !a.ToggleMarkdownCheckboxAtLine(0, 6) {
+		t.Fatal("ToggleMarkdownCheckboxAtLine 未切换待办行")
+	}
+	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[0]), "- [x] ⌘ + E") {
+		t.Fatalf("复选框切换后未回写文档: %q", a.Index().BlockContent(a.Index().Blocks[0]))
+	}
+
+	// ⌘+E 切换到源码模式
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "e"}); !res.Handled {
+		t.Fatal("⌘+E 应切换 Markdown 模式")
+	}
+	if a.IsActiveBlockMarkdownRendered() {
+		t.Fatal("按一次 ⌘+E 后应为源码编辑模式")
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("源码模式渲染失败: %v", err)
+	}
+	// 再按一次 ⌘+E 切回渲染视图
+	a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "e"})
+	if !a.IsActiveBlockMarkdownRendered() {
+		t.Fatal("再次按 ⌘+E 后应回到渲染视图")
 	}
 }
 

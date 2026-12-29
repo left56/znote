@@ -12,6 +12,7 @@ import (
 	"github.com/left56/znote/internal/bench"
 	"github.com/left56/znote/internal/vivaadapter"
 	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
 	"github.com/vivaui/viva/ui/desktop"
 )
@@ -58,7 +59,14 @@ func main() {
 		Height:     720,
 		MinWidth:   760,
 		MinHeight:  480,
+		OnKey:      a.OnGlobalKey,
 		OnShortcut: a.OnShortcut,
+		OnFileDrop: func(event gfx.FileDropEvent) gfx.EventResult {
+			if a.OnFileDrop(event) {
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+			return gfx.EventResult{}
+		},
 		OnClosed: func() {
 			if err := a.Close(); err != nil {
 				log.Printf("退出保存失败: %v", err)

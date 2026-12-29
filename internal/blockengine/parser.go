@@ -52,7 +52,7 @@ func Parse(text string, previous *DocumentIndex) *DocumentIndex {
 			}
 			b := Block{
 				Index:            0,
-				Language:         LangText,
+				Language:         DefaultLanguage,
 				HasDelimiter:     false,
 				ContentStart:     0,
 				ContentEnd:       contentEnd,
@@ -101,7 +101,7 @@ func Parse(text string, previous *DocumentIndex) *DocumentIndex {
 	if !hasAnyDelimiter {
 		idx.Blocks = append(idx.Blocks, Block{
 			Index:            0,
-			Language:         LangText,
+			Language:         DefaultLanguage,
 			HasDelimiter:     false,
 			ContentStart:     0,
 			ContentEnd:       len(text),

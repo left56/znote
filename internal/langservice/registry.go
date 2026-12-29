@@ -52,6 +52,28 @@ var specs = map[string]LanguageSpec{
 			LineComment: "//",
 		},
 	},
+	blockengine.LangHTML: {
+		ID:          blockengine.LangHTML,
+		DisplayName: "HTML",
+		ShortName:   "HTML",
+		CodeOptions: editorcore.CodeOptions{
+			TabWidth:    2,
+			AutoIndent:  true,
+			AutoClose:   true,
+			IndentAfter: ">",
+		},
+	},
+	blockengine.LangCSS: {
+		ID:          blockengine.LangCSS,
+		DisplayName: "CSS",
+		ShortName:   "CSS",
+		CodeOptions: editorcore.CodeOptions{
+			TabWidth:    2,
+			AutoIndent:  true,
+			AutoClose:   true,
+			IndentAfter: "{",
+		},
+	},
 	blockengine.LangJSON: {
 		ID:          blockengine.LangJSON,
 		DisplayName: "JSON",
