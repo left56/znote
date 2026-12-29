@@ -15,7 +15,7 @@ import (
 )
 
 // onEditorText 向 Viva 原生文本服务提供当前文档编辑接口。
-// 多选区模式下通过 CopyOverride 拼接各选区文本，确保 Cmd+C/Cmd+X 可用。
+// 多选区模式下通过 CopyOverride 拼接各选区文本，并通过 Paste 回调支持按行分发粘贴。
 func (a *App) onEditorText(_ window.TextInputContext) *window.TextInput {
 	input := &window.TextInput{
 		Editor:             a.doc,
@@ -32,8 +32,43 @@ func (a *App) onEditorText(_ window.TextInputContext) *window.TextInput {
 			}
 			return false
 		}
+		input.Paste = a.handleMultiCursorPaste
 	}
 	return input
+}
+
+// handleMultiCursorPaste 当剪贴板行数恰好等于光标数量时，按行一一分发粘贴到各个光标处（单步撤销）。
+func (a *App) handleMultiCursorPaste(clipText string) bool {
+	if a.doc.SelectionCount() <= 1 || clipText == "" {
+		return false
+	}
+	lines := strings.Split(strings.ReplaceAll(clipText, "\r\n", "\n"), "\n")
+	sels := a.doc.Selections()
+	if len(lines) != len(sels) {
+		return false
+	}
+	repls := make([]text.Replacement, len(sels))
+	for i, s := range sels {
+		repls[i] = text.Replacement{
+			Range: s,
+			Text:  lines[i],
+		}
+	}
+	if err := a.doc.ReplaceRangesWith(repls, text.ReplaceRangesOptions{}); err != nil {
+		return false
+	}
+	// 计算替换后的多光标位置并恢复。
+	newSels := make([]text.Range, len(sels))
+	shift := 0
+	for i, s := range sels {
+		insRunes := len([]rune(lines[i]))
+		pos := s.Start + shift + insRunes
+		newSels[i] = text.Range{Start: pos, End: pos}
+		shift += insRunes - (s.End - s.Start)
+	}
+	a.doc.SetSelections(newSels, len(newSels)-1)
+	a.markDocumentChanged()
+	return true
 }
 
 func (a *App) copyMultiSelectionText() string {
@@ -53,6 +88,95 @@ func (a *App) copyMultiSelectionText() string {
 	return strings.Join(parts, "\n")
 }
 
+// OnShortcut 供 app.Config.OnShortcut 接入，确保 macOS 下 Cmd+字母 组合键能可靠到达应用层。
+// 仅对本应用明确认领的快捷键返回 Handled=true，其余一律放行给原生文本系统（如 Cmd+C/V/X/Z/A）。
+func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
+	if event.Release {
+		return gfx.EventResult{}
+	}
+	primary := event.Modifiers&(gfx.ModifierMeta|gfx.ModifierControl) != 0
+	shift := event.Modifiers&gfx.ModifierShift != 0
+	alt := event.Modifiers&gfx.ModifierAlt != 0
+	lower := strings.ToLower(event.Text)
+
+	// 查找与替换（Cmd+F / Cmd+Opt+F / Alt+B 切换范围）
+	if primary && !shift && !alt && lower == "f" {
+		a.openFindBar(false)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if event.Modifiers&gfx.ModifierMeta != 0 && alt && !shift && (lower == "f" || event.Text == "ƒ") {
+		a.openFindBar(true)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if alt && !primary && !shift && (lower == "b" || event.Text == "∫") && a.showFind {
+		if a.findScope == FindScopeCurrentBlock {
+			a.SetFindScope(FindScopeAllBlocks)
+		} else {
+			a.SetFindScope(FindScopeCurrentBlock)
+		}
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+
+	// 多行编辑快捷键（Cmd+D / Cmd+Shift+L / Alt+Shift+I）
+	if primary && !alt && !shift && lower == "d" {
+		scopeS, scopeE := a.activeBlockByteBounds()
+		if editorcore.AddNextOccurrenceInRange(a.backend, scopeS, scopeE, true) {
+			a.syncDocumentState()
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		return gfx.EventResult{}
+	}
+	if primary && shift && !alt && lower == "l" {
+		scopeS, scopeE := a.activeBlockByteBounds()
+		if n := editorcore.AddAllOccurrencesInRange(a.backend, scopeS, scopeE); n > 0 {
+			a.syncDocumentState()
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		return gfx.EventResult{}
+	}
+	if alt && shift && !primary && (lower == "i" || event.Text == "ˆ") {
+		if editorcore.SplitSelectionIntoLineCursors(a.backend) {
+			a.syncDocumentState()
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		return gfx.EventResult{}
+	}
+
+	// 保存 / 侧栏 / 诊断 / 格式化
+	if primary && !alt && !shift && lower == "s" {
+		_ = a.SaveNow()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !alt && !shift && lower == "b" {
+		a.showSidebar = !a.showSidebar
+		a.scheduleAutosave()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && shift && !alt && lower == "b" {
+		a.showDiagnostics = !a.showDiagnostics
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && shift && !alt && lower == "f" {
+		a.FormatActiveBlock()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+
+	// 代码编辑字符快捷键（Cmd+/、Cmd+[、Cmd+]、Cmd+Shift+K）
+	if cmd, ok := components.CodeEditorCommandForKey(event); ok && cmd.Apply(a.doc) {
+		a.markDocumentChanged()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	return gfx.EventResult{}
+}
+
+func (a *App) activeBlockByteBounds() (start, end int) {
+	if a.index == nil || len(a.index.Blocks) == 0 || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return 0, len(a.doc.String())
+	}
+	b := a.index.Blocks[a.activeBlock]
+	return b.ContentStart, b.ContentEnd
+}
+
 // onEditorKey 统一处理编辑器快捷键、多光标、块导航、查找栏快捷键与移动键。
 func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 	if event.Release {
@@ -62,17 +186,17 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 	primary := event.Modifiers&(gfx.ModifierMeta|gfx.ModifierControl) != 0
 	shift := event.Modifiers&gfx.ModifierShift != 0
 	alt := event.Modifiers&gfx.ModifierAlt != 0
-	lower := strings.ToLower(event.Text)
 
-	// 查找栏打开/切换命令
+	// 字符类快捷键复用 OnShortcut（兼容无独立 OnShortcut 通道的测试驱动）
+	if event.Text != "" {
+		if res := a.OnShortcut(event); res.Handled {
+			return res
+		}
+	}
+
+	// 查找栏 F3 / Shift+F3 步进
 	if cmd, ok := components.FindBarCommandForKey(event, false); ok {
 		switch cmd {
-		case components.FindBarOpen:
-			a.openFindBar(false)
-			return gfx.EventResult{Handled: true, Repaint: true}
-		case components.FindBarOpenReplace:
-			a.openFindBar(true)
-			return gfx.EventResult{Handled: true, Repaint: true}
 		case components.FindBarNext:
 			a.findStep(true)
 			return gfx.EventResult{Handled: true, Repaint: true}
@@ -82,7 +206,7 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 		}
 	}
 
-	// Heynote 块操作与应用级快捷键
+	// Heynote 块操作与多光标垂直扩展
 	switch {
 	case primary && !alt && !shift && event.Key == gfx.KeyEnter:
 		a.CreateBlockAfterActive(blockengine.LangText)
@@ -96,34 +220,18 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 	case event.Modifiers&gfx.ModifierControl != 0 && alt && event.Key == gfx.KeyDown:
 		a.NavigateBlock(1)
 		return gfx.EventResult{Handled: true, Repaint: true}
-	case primary && !alt && !shift && lower == "d":
-		if editorcore.AddNextOccurrence(a.backend) {
-			a.syncDocumentState()
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-	case primary && alt && !shift && event.Key == gfx.KeyUp:
+	case (primary && alt && !shift && event.Key == gfx.KeyUp) ||
+		(event.Modifiers&gfx.ModifierControl != 0 && shift && !alt && event.Key == gfx.KeyUp):
 		if editorcore.AddCursorVertical(a.backend, true) {
 			a.syncDocumentState()
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-	case primary && alt && !shift && event.Key == gfx.KeyDown:
+	case (primary && alt && !shift && event.Key == gfx.KeyDown) ||
+		(event.Modifiers&gfx.ModifierControl != 0 && shift && !alt && event.Key == gfx.KeyDown):
 		if editorcore.AddCursorVertical(a.backend, false) {
 			a.syncDocumentState()
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-	case primary && !alt && !shift && lower == "s":
-		_ = a.SaveNow()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case primary && !alt && !shift && lower == "b":
-		a.showSidebar = !a.showSidebar
-		a.scheduleAutosave()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case primary && shift && !alt && lower == "b":
-		a.showDiagnostics = !a.showDiagnostics
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case primary && shift && !alt && lower == "f":
-		a.FormatActiveBlock()
-		return gfx.EventResult{Handled: true, Repaint: true}
 	case event.Key == gfx.KeyEscape:
 		if a.doc.ClearSecondarySelections() {
 			a.syncDocumentState()
@@ -133,6 +241,64 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 			a.showFind = false
 			a.syncDocumentState()
 			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
+
+	// 多光标模式下拦截 Enter/Tab/Left/Right/Home/End，避免 text.Editor 退化为单光标
+	if a.doc.SelectionCount() > 1 {
+		if _, composing := a.doc.Composition(); !composing {
+			switch event.Key {
+			case gfx.KeyEnter:
+				a.doc.Insert("\n")
+				a.markDocumentChanged()
+				return gfx.EventResult{Handled: true, Repaint: true}
+			case gfx.KeyTab:
+				if !primary && !alt {
+					opts, _ := a.doc.Code()
+					unit := "\t"
+					if !opts.HardTabs {
+						w := opts.TabWidth
+						if w <= 0 {
+							w = 4
+						}
+						unit = strings.Repeat(" ", w)
+					}
+					a.doc.Insert(unit)
+					a.markDocumentChanged()
+					return gfx.EventResult{Handled: true, Repaint: true}
+				}
+			case gfx.KeyLeft:
+				if !primary && !alt && editorcore.MoveAllSelectionsHorizontal(a.backend, -1, shift) {
+					a.syncDocumentState()
+					return gfx.EventResult{Handled: true, Repaint: true}
+				}
+			case gfx.KeyRight:
+				if !primary && !alt && editorcore.MoveAllSelectionsHorizontal(a.backend, 1, shift) {
+					a.syncDocumentState()
+					return gfx.EventResult{Handled: true, Repaint: true}
+				}
+			case gfx.KeyHome:
+				if editorcore.MoveAllSelectionsLineBoundary(a.backend, false, shift) {
+					a.syncDocumentState()
+					return gfx.EventResult{Handled: true, Repaint: true}
+				}
+			case gfx.KeyEnd:
+				if editorcore.MoveAllSelectionsLineBoundary(a.backend, true, shift) {
+					a.syncDocumentState()
+					return gfx.EventResult{Handled: true, Repaint: true}
+				}
+			}
+		}
+	}
+
+	// 单光标下防止在块正文首字节按 Backspace 误删隐藏的 ∞∞∞<lang> 分隔符行
+	if event.Key == gfx.KeyBackspace && !primary && !alt && !shift && a.doc.SelectionCount() == 1 {
+		sel := a.doc.Selection()
+		if sel.Start == sel.End && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+			b := a.index.Blocks[a.activeBlock]
+			if b.HasDelimiter && a.doc.ByteOffset(sel.Start) == b.ContentStart {
+				return gfx.EventResult{Handled: true, Repaint: false}
+			}
 		}
 	}
 
@@ -149,23 +315,62 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 	}
 	val := a.doc.String()
 	to := a.code.Move(val, a.doc.ByteOffset(a.doc.Caret()), move)
+	dir := 1
+	if move == components.TextareaMoveUp || move == components.TextareaMovePageUp {
+		dir = -1
+	}
+	to = a.snapOffsetOffDelimiter(to, dir)
 	a.doc.MoveTo(a.doc.RuneIndex(to), extend)
 	a.syncDocumentState()
 	return gfx.EventResult{Handled: true, Repaint: true}
 }
 
-// onEditorPointer 处理折叠图标/徽标点击、Alt+Click 添加多光标以及选区内拖拽文本移动。
+// snapOffsetOffDelimiter 防止光标停留在隐藏的 ∞∞∞<lang> 分隔符行上。
+func (a *App) snapOffsetOffDelimiter(byteOffset int, preferDir int) int {
+	if a.index == nil || len(a.index.Blocks) == 0 {
+		return byteOffset
+	}
+	val := a.doc.String()
+	pos := editorcore.PositionAt(val, byteOffset)
+	b, isDelim := a.index.IsDelimiterLine(pos.Line)
+	if !isDelim || b == nil {
+		return byteOffset
+	}
+	if preferDir < 0 && pos.Line > 0 {
+		_, prevEnd := editorcore.LineByteRange(val, pos.Line-1)
+		return prevEnd
+	}
+	if b.ContentStart <= len(val) {
+		return b.ContentStart
+	}
+	return byteOffset
+}
+
+// onEditorPointer 处理折叠图标/徽标点击、Alt+Click 多光标、Alt+Shift+拖动 列选区、以及选区内拖拽移动。
 func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
-	// 1. 优先响应 gutter 折叠按钮与行内 "..." 展开徽标
 	if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonPrimary {
+		// 1. 优先响应 gutter 折叠按钮与行内徽标
 		if line, ok := a.foldLineByID[event.Target]; ok {
 			a.toggleFoldAtLine(line)
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 
-		// 2. Alt+Click 在点击位置添加副光标
+		// 2. Alt+Shift+按下 开启多行矩形/列选区拖拽
+		if event.Modifiers&gfx.ModifierAlt != 0 && event.Modifiers&gfx.ModifierShift != 0 {
+			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+				a.columnDragActive = true
+				a.columnDragAnchor = editorcore.PositionAt(a.doc.String(), off)
+				ri := a.doc.RuneIndex(off)
+				a.doc.SetSelection(text.Range{Start: ri, End: ri})
+				a.syncDocumentState()
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+		}
+
+		// 3. Alt+Click 在点击位置添加副光标
 		if event.Modifiers&gfx.ModifierAlt != 0 {
 			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+				off = a.snapOffsetOffDelimiter(off, 1)
 				ri := a.doc.RuneIndex(off)
 				a.doc.AddSelection(text.Range{Start: ri, End: ri})
 				a.syncDocumentState()
@@ -173,7 +378,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 			}
 		}
 
-		// 3. 检测是否按在已有选区内，开启编辑器内选区文本拖拽移动
+		// 4. 检测是否按在已有选区内，开启编辑器内选区文本拖拽移动
 		sel := a.doc.Selection()
 		if sel.Start != sel.End && a.doc.SelectionCount() == 1 && event.Modifiers == 0 {
 			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
@@ -187,8 +392,39 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 				}
 			}
 		}
+
+		// 5. 普通点击若落在隐藏分隔符行，吸附到正文首行
+		if event.Modifiers == 0 {
+			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+				snapped := a.snapOffsetOffDelimiter(off, 1)
+				if snapped != off {
+					ri := a.doc.RuneIndex(snapped)
+					a.doc.SetSelection(text.Range{Start: ri, End: ri})
+					a.syncDocumentState()
+					return gfx.EventResult{Handled: true, Repaint: true}
+				}
+			}
+		}
 	}
 
+	// Alt+Shift+拖动 列选更新
+	if a.columnDragActive {
+		switch event.Kind {
+		case gfx.PointerMove:
+			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+				curPos := editorcore.PositionAt(a.doc.String(), off)
+				sels, mainIdx := editorcore.BuildColumnSelections(a.backend, a.columnDragAnchor, curPos)
+				a.backend.SetSelections(sels, mainIdx)
+				a.syncDocumentState()
+			}
+			return gfx.EventResult{Handled: true, Repaint: true}
+		case gfx.PointerUp:
+			a.columnDragActive = false
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
+
+	// 选区内文本拖拽移动
 	if a.dragTextActive {
 		switch event.Kind {
 		case gfx.PointerMove:
@@ -203,6 +439,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 			if a.dragTextMoved {
 				a.dragTextMoved = false
 				if targetOff, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+					targetOff = a.snapOffsetOffDelimiter(targetOff, 1)
 					if editorcore.MoveSelectedText(a.backend, targetOff) {
 						a.markDocumentChanged()
 						a.statusNotice = "已移动选中文本"
@@ -210,7 +447,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 					}
 				}
 			} else if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
-				// 选区内单击但未发生拖动：收起选区并将光标落在点击位置。
+				off = a.snapOffsetOffDelimiter(off, 1)
 				ri := a.doc.RuneIndex(off)
 				a.doc.SetSelection(text.Range{Start: ri, End: ri})
 				a.syncDocumentState()
@@ -272,12 +509,9 @@ func (a *App) onFindPointer(event gfx.PointerEvent) gfx.EventResult {
 	case parts.At(codeeditor.PartToggleReplace):
 		a.findReplacing = !a.findReplacing
 	case parts.At(codeeditor.PartReplaceOne):
-		if a.findSession.ReplaceCurrent(a.doc) {
-			a.markDocumentChanged()
-		}
+		a.findReplaceCurrent()
 	case parts.At(codeeditor.PartReplaceAll):
-		if count := a.findSession.ReplaceAll(a.doc); count > 0 {
-			a.markDocumentChanged()
+		if count := a.findReplaceAll(); count > 0 {
 			a.statusNotice = "已替换全部匹配"
 		}
 	default:
@@ -288,9 +522,19 @@ func (a *App) onFindPointer(event gfx.PointerEvent) gfx.EventResult {
 }
 
 // highlightLine 按逻辑行号定位所属块，并使用该块的语言规则生成高亮 Run。
+// 分隔符行（∞∞∞<lang>）返回空 Run，配合 paintBlockOverlays 隐藏原文本并绘制分隔线。
 func (a *App) highlightLine(_ string, lineIndex int, line string, dst []components.CodeEditorRun) []components.CodeEditorRun {
 	if len(line) == 0 {
 		return dst[:0]
+	}
+	if a.index != nil {
+		if _, isDelim := a.index.IsDelimiterLine(lineIndex); isDelim {
+			return append(dst[:0], components.CodeEditorRun{
+				Start: 0,
+				End:   len(line),
+				Color: a.theme.Background,
+			})
+		}
 	}
 	lang := blockengine.LangText
 	if a.index != nil {
@@ -311,7 +555,6 @@ func (a *App) highlightLine(_ string, lineIndex int, line string, dst []componen
 			Italic: italic,
 		})
 	}
-	// 保证返回有序（词法器已按升序输出，此处兜底校验）。
 	if len(dst) > 1 {
 		sort.SliceStable(dst, func(i, j int) bool {
 			return dst[i].Start < dst[j].Start

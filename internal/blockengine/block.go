@@ -18,6 +18,7 @@ const (
 	LangYAML       = "yaml"
 	LangMarkdown   = "markdown"
 	LangShell      = "shell"
+	LangMath       = "math"
 )
 
 // SupportedLanguages 返回按界面展示顺序排列的支持语言列表。
@@ -31,6 +32,7 @@ var SupportedLanguages = []string{
 	LangYAML,
 	LangMarkdown,
 	LangShell,
+	LangMath,
 }
 
 // Block 表示单文档中的一个逻辑内容块。
@@ -83,6 +85,8 @@ func NormalizeLanguage(raw string) string {
 		return LangMarkdown
 	case "sh", "bash", "zsh", "shell":
 		return LangShell
+	case "math", "calc", "calculator":
+		return LangMath
 	default:
 		return LangText
 	}

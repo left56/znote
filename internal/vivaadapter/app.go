@@ -10,6 +10,7 @@ import (
 	"github.com/left56/znote/internal/blockengine"
 	"github.com/left56/znote/internal/editorcore"
 	"github.com/left56/znote/internal/langservice"
+	"github.com/left56/znote/internal/mathblock"
 	"github.com/left56/znote/internal/persistence"
 	"github.com/left56/znote/internal/samples"
 	"github.com/vivaui/viva/components"
@@ -26,6 +27,22 @@ type Options struct {
 	InitialSampleID string
 	DarkTheme       bool
 	DisableAutosave bool
+}
+
+// FindScope 表示查找与替换的作用范围。
+type FindScope uint8
+
+const (
+	// FindScopeCurrentBlock 仅在当前激活块正文内查询（默认模式）。
+	FindScopeCurrentBlock FindScope = iota
+	// FindScopeAllBlocks 跨全部块查询（自动跳过隐藏的分隔符行）。
+	FindScopeAllBlocks
+)
+
+// mathCacheEntry 缓存单个 Math Block 的逐行计算结果。
+type mathCacheEntry struct {
+	content string
+	results []mathblock.LineResult
 }
 
 // App 持有 znote 编辑器的完整应用状态与 Viva UI 适配器。
@@ -45,11 +62,19 @@ type App struct {
 	selectedLang string
 	lastText     string
 
-	// 查找与替换
+	// 查找与替换（默认当前块查询）
 	findBar       *codeeditor.FindBar
 	findSession   find.Session
+	findScope     FindScope
+	findMatches   []text.Span
+	findTruncated bool
+	findErr       error
+	findCompiled  *find.Query
 	showFind      bool
 	findReplacing bool
+
+	// Math Block 求值缓存（按块 ID 索引）
+	mathCache map[string]mathCacheEntry
 
 	// 折叠与装饰
 	foldState    components.CodeEditorFoldState
@@ -63,10 +88,12 @@ type App struct {
 	extraCarets  []components.CodeEditorCaret
 	tokenScratch []langservice.Token
 
-	// 选区内拖拽状态
-	dragTextActive bool
-	dragTextMoved  bool
-	dragStartPoint gfx.Point
+	// 选区内拖拽与 Alt+Shift 列选状态
+	dragTextActive   bool
+	dragTextMoved    bool
+	dragStartPoint   gfx.Point
+	columnDragActive bool
+	columnDragAnchor editorcore.Position
 
 	// UI 面板开关
 	showSidebar     bool
@@ -137,6 +164,8 @@ func NewApp(opts Options) (*App, error) {
 		backend:        backend,
 		cursorMem:      blockengine.NewBlockCursorMemory(),
 		findBar:        &codeeditor.FindBar{},
+		findScope:      FindScopeCurrentBlock,
+		mathCache:      make(map[string]mathCacheEntry),
 		foldLineByID:   make(map[gfx.ID]int),
 		showSidebar:    viewState.ShowSidebar,
 		wrap:           viewState.Wrap,
@@ -251,6 +280,221 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 		snapshot.HorizontalScrollbarID = parts.At(1)
 	}
 	a.code.Paint(d.Canvas, *d.Theme, d.Rect, snapshot)
+	a.paintBlockOverlays(d, snapshot)
+}
+
+// paintBlockOverlays 在编辑器画布之上绘制：
+// 1. 非激活块的整宽柔和降对比度遮罩，使激活块与非激活块边界一目了然；
+// 2. 隐藏 ∞∞∞<lang> 分隔符原文本，仅绘制横贯水平分隔线（不展示块类型）；
+// 3. 为 Math Block 的每行在右侧实时绘制 "= 计算结果"。
+func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
+	if a.index == nil || len(a.index.Blocks) == 0 || d.Canvas == nil {
+		return
+	}
+	canvas := d.Canvas
+	theme := *d.Theme
+	bounds := d.Rect
+	size := snapshot.FontSize
+	if size <= 0 {
+		size = theme.Metrics.FontSizeM
+	}
+	cellWidth, cellHeight := canvas.MonoCellSize(size, snapshot.MonoFace)
+	if cellWidth <= 0 || cellHeight <= 0 {
+		return
+	}
+	lineHeight := max(cellHeight, float32(int(size*1.5+0.5)))
+	contentY := bounds.Y + 8
+	contentH := max(0, bounds.Height-16)
+	scrollY := a.code.ScrollY()
+	barWidth := float32(0)
+	if !snapshot.ScrollbarID.IsZero() {
+		barWidth = 12
+	}
+	decorWidth := a.decorations.GutterWidth
+	foldLane := float32(16)
+	inset := theme.Metrics.TextInsetX()
+	maskStartX := bounds.X + inset + decorWidth + foldLane + 1
+	maskWidth := max(0, bounds.X+bounds.Width-barWidth-1-maskStartX)
+	if maskWidth <= 0 || contentH <= 0 {
+		return
+	}
+
+	firstVisLine, lastVisLine := a.code.VisibleLines()
+	lineTopY := func(line int) (float32, bool) {
+		if line < 0 || line >= len(a.index.LineStarts) {
+			return 0, false
+		}
+		yDoc, ok := a.code.YAtOffset(a.index.LineStarts[line])
+		if !ok {
+			return 0, false
+		}
+		return contentY + yDoc - scrollY, true
+	}
+
+	// 裁剪至编辑器主体内容区，避免覆盖工具栏/状态栏与滚动条。
+	clipRect := gfx.Rect{
+		X:      bounds.X + decorWidth + 1,
+		Y:      contentY,
+		Width:  max(0, bounds.Width-decorWidth-barWidth-2),
+		Height: contentH,
+	}
+	canvas.Clip(clipRect)
+	defer canvas.Unclip()
+
+	dimColor := inactiveBlockDimOverlay(a.darkTheme)
+	activeDivider := blockDividerColor(a.darkTheme, true)
+	inactiveDivider := blockDividerColor(a.darkTheme, false)
+	hideBg := theme.Background
+
+	for i, b := range a.index.Blocks {
+		if b.EndLine < firstVisLine || b.StartLine > lastVisLine {
+			continue
+		}
+		isActive := i == a.activeBlock
+
+		// 1. 非激活块整宽降对比度遮罩（保留左侧折叠箭头清晰可点）
+		if !isActive {
+			startLine := b.StartLine
+			if b.HasDelimiter {
+				startLine = b.ContentStartLine
+			}
+			if b.ContentStart <= b.ContentEnd && startLine <= b.EndLine && !b.Collapsed {
+				visStart := max(startLine, firstVisLine)
+				visEnd := min(b.EndLine, lastVisLine)
+				if y0, ok0 := lineTopY(visStart); ok0 {
+					y1 := y0 + lineHeight
+					if yLast, ok1 := lineTopY(visEnd); ok1 {
+						y1 = yLast + lineHeight
+					}
+					top := max(contentY, y0)
+					bottom := min(contentY+contentH, y1)
+					if bottom > top {
+						canvas.Fill(gfx.Rect{
+							X:      bounds.X + decorWidth + 1,
+							Y:      top,
+							Width:  max(0, bounds.Width-decorWidth-barWidth-2),
+							Height: bottom - top,
+						}, dimColor)
+					}
+				}
+			}
+		}
+
+		// 2. 隐藏 ∞∞∞<lang> 分隔符行原文本，绘制横贯水平分隔线（不展示块类型）
+		if b.HasDelimiter && b.StartLine >= firstVisLine && b.StartLine <= lastVisLine {
+			if yDelim, ok := lineTopY(b.StartLine); ok {
+				if yDelim+lineHeight > contentY && yDelim < contentY+contentH {
+					// 覆盖行号与分隔符文本区域，确保 ∞∞∞<lang> 完全不可见
+					canvas.Fill(gfx.Rect{
+						X:      maskStartX,
+						Y:      yDelim,
+						Width:  maskWidth,
+						Height: lineHeight,
+					}, hideBg)
+					// 非激活分隔行同样叠加轻度遮罩以保持块层次统一
+					if !isActive {
+						canvas.Fill(gfx.Rect{
+							X:      maskStartX,
+							Y:      yDelim,
+							Width:  maskWidth,
+							Height: lineHeight,
+						}, gfx.Color{Red: dimColor.Red, Green: dimColor.Green, Blue: dimColor.Blue, Alpha: dimColor.Alpha * 0.5})
+					}
+
+					lineColor := inactiveDivider
+					lineH := float32(1)
+					if isActive || (i > 0 && i-1 == a.activeBlock) {
+						lineColor = activeDivider
+						lineH = 1.5
+					}
+					lineY := yDelim + (lineHeight-lineH)/2
+
+					if b.Collapsed {
+						// 已折叠块只显示精简行数提示，不暴露块类型；分隔线从徽章右侧起画，避免穿过文字
+						hiddenLines := max(0, b.EndLine-b.StartLine)
+						badgeText := fmt.Sprintf("⋯ 已折叠 %d 行", hiddenLines)
+						badgeW := max(96, float32(len([]rune(badgeText)))*cellWidth*1.2)
+						badgeH := max(14, cellHeight-2)
+						badgeX := maskStartX + 4
+						badgeY := yDelim + (lineHeight-badgeH)/2
+						canvas.Fill(gfx.Rect{X: badgeX, Y: badgeY, Width: badgeW, Height: badgeH}, theme.Muted)
+						canvas.LabelCenter(badgeText, gfx.Rect{X: badgeX, Y: badgeY, Width: badgeW, Height: badgeH}, gfx.TextStyle{
+							Size:     max(10, size-2),
+							Color:    theme.MutedForeground,
+							Mono:     true,
+							MonoFace: snapshot.MonoFace,
+						})
+						lineStart := badgeX + badgeW + 8
+						canvas.Fill(gfx.Rect{
+							X:      lineStart,
+							Y:      lineY,
+							Width:  max(0, maskStartX+maskWidth-lineStart-8),
+							Height: lineH,
+						}, lineColor)
+					} else {
+						canvas.Fill(gfx.Rect{
+							X:      maskStartX + 4,
+							Y:      lineY,
+							Width:  max(0, maskWidth-12),
+							Height: lineH,
+						}, lineColor)
+					}
+				}
+			}
+		}
+
+		// 3. Math Block 右侧实时计算结果渲染
+		if b.Language == blockengine.LangMath && !b.Collapsed && b.ContentStart < b.ContentEnd {
+			results := a.evalMathBlock(b)
+			resultColor := mathResultColor(a.darkTheme, isActive)
+			rightEdge := bounds.X + bounds.Width - barWidth - 16
+			for _, res := range results {
+				if !res.HasValue {
+					continue
+				}
+				docLine := b.ContentStartLine + res.LineIndex
+				if docLine < firstVisLine || docLine > lastVisLine {
+					continue
+				}
+				yRow, ok := lineTopY(docLine)
+				if !ok || yRow+lineHeight <= contentY || yRow >= contentY+contentH {
+					continue
+				}
+				label := "= " + res.Formatted
+				labelW := canvas.TextWidthWeight(label, size*0.92, gfx.WeightMedium) + 12
+				labelH := max(16, cellHeight)
+				labelX := rightEdge - labelW
+				labelY := yRow + (lineHeight-labelH)/2
+				if labelX > maskStartX+60 {
+					pillBg := theme.Card
+					if !isActive {
+						pillBg.Alpha *= 0.6
+					}
+					canvas.Rounded(gfx.Rect{X: labelX, Y: labelY, Width: labelW, Height: labelH}, 3, pillBg)
+					canvas.LabelCenter(label, gfx.Rect{X: labelX, Y: labelY, Width: labelW, Height: labelH}, gfx.TextStyle{
+						Size:     size * 0.92,
+						Weight:   gfx.WeightMedium,
+						Color:    resultColor,
+						Mono:     true,
+						MonoFace: snapshot.MonoFace,
+					})
+				}
+			}
+		}
+	}
+}
+
+func (a *App) evalMathBlock(b blockengine.Block) []mathblock.LineResult {
+	content := a.index.BlockContent(b)
+	if entry, ok := a.mathCache[b.ID]; ok && entry.content == content {
+		return entry.results
+	}
+	res := mathblock.EvaluateBlock(content)
+	if a.mathCache == nil {
+		a.mathCache = make(map[string]mathCacheEntry)
+	}
+	a.mathCache[b.ID] = mathCacheEntry{content: content, results: res}
+	return res
 }
 
 func (a *App) routeEditorPointer(event gfx.PointerEvent) gfx.EventResult {
@@ -295,6 +539,18 @@ func (a *App) SetWrap(wrap bool) {
 // OpenFindBar 打开查找栏。
 func (a *App) OpenFindBar(replacing bool) { a.openFindBar(replacing) }
 
+// FindScope 返回当前查询作用范围（默认当前块）。
+func (a *App) FindScope() FindScope { return a.findScope }
+
+// SetFindScope 切换当前块查询 / 跨块查询模式并立即刷新匹配结果。
+func (a *App) SetFindScope(scope FindScope) {
+	a.findScope = scope
+	a.syncFindState()
+}
+
+// FindMatches 返回当前作用域下的全部有效匹配字节区间（已排除隐藏分隔符行）。
+func (a *App) FindMatches() []text.Span { return a.findMatches }
+
 // SetFindQuery 设置查找词与替换词并刷新匹配高亮。
 func (a *App) SetFindQuery(query, replacement string) {
 	a.findSession.Query.SetSelection(text.Range{Start: 0, End: a.findSession.Query.RuneCount()})
@@ -302,8 +558,22 @@ func (a *App) SetFindQuery(query, replacement string) {
 	a.findSession.Replacement.SetSelection(text.Range{Start: 0, End: a.findSession.Replacement.RuneCount()})
 	a.findSession.Replacement.Insert(replacement)
 	a.syncFindState()
-	a.findSession.Seek(a.doc)
+	a.findSeek()
 	a.syncFindState()
+}
+
+func (a *App) findSeek() bool {
+	if len(a.findMatches) == 0 {
+		return false
+	}
+	curStart := a.doc.ByteOffset(a.doc.Selection().Start)
+	idx := find.Next(a.findMatches, curStart)
+	if idx < 0 {
+		return false
+	}
+	m := a.findMatches[idx]
+	a.doc.SetSelection(text.Range{Start: a.doc.RuneIndex(m.Start), End: a.doc.RuneIndex(m.End)})
+	return true
 }
 
 func (a *App) openFindBar(replacing bool) {
@@ -323,9 +593,72 @@ func (a *App) openFindBar(replacing bool) {
 }
 
 func (a *App) findStep(forward bool) {
-	a.findSession.Update(a.doc.String())
-	a.findSession.Step(a.doc, forward)
-	a.syncDocumentState()
+	a.syncFindState()
+	if len(a.findMatches) == 0 {
+		return
+	}
+	sel := a.doc.Selection()
+	var idx int
+	if forward {
+		idx = find.Next(a.findMatches, a.doc.ByteOffset(sel.End))
+	} else {
+		idx = find.Previous(a.findMatches, a.doc.ByteOffset(sel.Start))
+	}
+	if idx >= 0 {
+		m := a.findMatches[idx]
+		a.doc.SetSelection(text.Range{Start: a.doc.RuneIndex(m.Start), End: a.doc.RuneIndex(m.End)})
+		a.syncDocumentState()
+	}
+}
+
+func (a *App) findReplaceCurrent() bool {
+	a.syncFindState()
+	if a.findCompiled == nil || len(a.findMatches) == 0 {
+		return false
+	}
+	sel := a.doc.Selection()
+	sb, eb := a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)
+	idx := find.Index(a.findMatches, sb, eb)
+	if idx < 0 {
+		a.findStep(true)
+		return false
+	}
+	val := a.doc.String()
+	repl := a.findCompiled.Replacement(val, a.findMatches[idx], a.findSession.Replacement.String())
+	a.doc.ReplaceRange(sel, repl)
+	a.markDocumentChanged()
+	a.syncFindState()
+	if next := find.Next(a.findMatches, a.doc.ByteOffset(a.doc.Caret())); next >= 0 {
+		m := a.findMatches[next]
+		a.doc.SetSelection(text.Range{Start: a.doc.RuneIndex(m.Start), End: a.doc.RuneIndex(m.End)})
+	}
+	a.syncFindState()
+	return true
+}
+
+func (a *App) findReplaceAll() int {
+	a.syncFindState()
+	if a.findCompiled == nil || len(a.findMatches) == 0 {
+		return 0
+	}
+	val := a.doc.String()
+	tmpl := a.findSession.Replacement.String()
+	repls := make([]text.Replacement, 0, len(a.findMatches))
+	for _, m := range a.findMatches {
+		rText := a.findCompiled.Replacement(val, m, tmpl)
+		repls = append(repls, text.Replacement{
+			Range: text.Range{Start: a.doc.RuneIndex(m.Start), End: a.doc.RuneIndex(m.End)},
+			Text:  rText,
+		})
+	}
+	if err := a.doc.ReplaceRangesWith(repls, text.ReplaceRangesOptions{}); err != nil {
+		for i := len(repls) - 1; i >= 0; i-- {
+			a.doc.ReplaceRange(repls[i].Range, repls[i].Text)
+		}
+	}
+	a.markDocumentChanged()
+	a.syncFindState()
+	return len(repls)
 }
 
 // LoadSample 加载指定 ID 的内置示例。
@@ -638,15 +971,15 @@ func (a *App) syncFoldState() {
 	a.snapshot.FoldMarkers = markers
 }
 
-// syncDecorations 在 gutter 最左侧绘制块边界指示条：
-// 当前活动块使用高对比度强调色，非活动块使用低对比度灰条，块间留白断开。
+// syncDecorations 在 gutter 最左侧绘制块指示条：
+// 激活块使用 8px 醒目强调色竖条，非激活块保持极低对比度，突出当前激活块。
 func (a *App) syncDecorations() {
 	if a.index == nil || len(a.index.LineStarts) == 0 {
 		a.decorations.GutterWidth = 0
 		a.decorations.GutterBars = nil
 		return
 	}
-	a.decorations.GutterWidth = 6
+	a.decorations.GutterWidth = 8
 	a.decorations.GutterBackground = a.theme.Background
 	activeColor := activeBlockBarColor(a.darkTheme)
 	inactiveColor := inactiveBlockBarColor(a.darkTheme)
@@ -693,27 +1026,68 @@ func (a *App) syncFindState() {
 	if !a.showFind {
 		a.snapshot.Marks = nil
 		a.snapshot.CurrentMark = text.Span{}
+		a.findMatches = nil
+		a.findTruncated = false
+		a.findErr = nil
 		return
 	}
-	a.findSession.Update(a.doc.String())
-	matches := a.findSession.Matches()
-	a.snapshot.Marks = matches
-	cur, total := a.findSession.Position(a.doc)
-	if cur > 0 && cur <= len(matches) {
-		a.snapshot.CurrentMark = matches[cur-1]
+	pattern := a.findSession.Query.String()
+	compiled, err := find.Compile(pattern, a.findSession.Options)
+	a.findCompiled = compiled
+	a.findErr = err
+	a.findMatches = a.findMatches[:0]
+	a.findTruncated = false
+
+	val := a.doc.String()
+	if err == nil && compiled != nil && !compiled.Empty() {
+		if a.findScope == FindScopeCurrentBlock && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+			b := a.index.Blocks[a.activeBlock]
+			if b.ContentStart < b.ContentEnd && b.ContentEnd <= len(val) {
+				sub := val[b.ContentStart:b.ContentEnd]
+				raw, trunc := compiled.Matches(nil, sub, 0)
+				a.findTruncated = trunc
+				for _, m := range raw {
+					a.findMatches = append(a.findMatches, text.Span{
+						Start: m.Start + b.ContentStart,
+						End:   m.End + b.ContentStart,
+					})
+				}
+			}
+		} else {
+			raw, trunc := compiled.Matches(nil, val, 0)
+			a.findTruncated = trunc
+			for _, m := range raw {
+				if a.overlapsDelimiterLine(m.Start, m.End) {
+					continue
+				}
+				a.findMatches = append(a.findMatches, m)
+			}
+		}
+	}
+
+	a.snapshot.Marks = a.findMatches
+	sel := a.doc.Selection()
+	cur := find.Index(a.findMatches, a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)) + 1
+	total := len(a.findMatches)
+	if cur > 0 && cur <= len(a.findMatches) {
+		a.snapshot.CurrentMark = a.findMatches[cur-1]
 	} else {
 		a.snapshot.CurrentMark = text.Span{}
 	}
 
-	status := ""
+	scopeLabel := "当前块"
+	if a.findScope == FindScopeAllBlocks {
+		scopeLabel = "跨块"
+	}
+	status := scopeLabel
 	if !a.findSession.Empty() {
-		if a.findSession.Err() != nil {
-			status = "正则错误"
+		if a.findErr != nil {
+			status = scopeLabel + " · 正则错误"
 		} else if total == 0 {
-			status = "无匹配"
+			status = scopeLabel + " · 无匹配"
 		} else {
-			status = fmt.Sprintf("%d / %d", cur, total)
-			if a.findSession.Truncated() {
+			status = fmt.Sprintf("%s · %d/%d", scopeLabel, cur, total)
+			if a.findTruncated {
 				status += "+"
 			}
 		}
@@ -723,8 +1097,8 @@ func (a *App) syncFindState() {
 		Find: components.InputSnapshot{
 			ID:          codeeditor.Shown,
 			Label:       "查找",
-			Value:       a.findSession.Query.String(),
-			Placeholder: "查找…",
+			Value:       pattern,
+			Placeholder: "在" + scopeLabel + "中查找…",
 		},
 		Replacement: components.InputSnapshot{
 			ID:          codeeditor.Shown,
@@ -746,7 +1120,7 @@ func (a *App) syncFindState() {
 		WholeWord:       a.findSession.Options.WholeWord,
 		Regexp:          a.findSession.Options.Regexp,
 		Status:          status,
-		NoResults:       !a.findSession.Empty() && (total == 0 || a.findSession.Err() != nil),
+		NoResults:       !a.findSession.Empty() && (total == 0 || a.findErr != nil),
 		Disabled:        total == 0,
 		ReplaceOneText:  "替换",
 		ReplaceAllText:  "全部",
@@ -762,6 +1136,24 @@ func (a *App) syncFindState() {
 			ReplaceAll:    "全部替换",
 		},
 	}
+}
+
+func (a *App) overlapsDelimiterLine(startB, endB int) bool {
+	if a.index == nil {
+		return false
+	}
+	for _, b := range a.index.Blocks {
+		if !b.HasDelimiter {
+			continue
+		}
+		if startB < b.DelimiterEnd && endB > b.DelimiterStart {
+			return true
+		}
+		if b.DelimiterStart > endB {
+			break
+		}
+	}
+	return false
 }
 
 // RunInlineBenchmark 执行一次同步性能基准测试并将结果展示在诊断面板中。
@@ -796,7 +1188,29 @@ func (a *App) View() {
 			// 主编辑器区（占据窗口绝大部分空间）
 			ui.Column().Fill().Children(func() {
 				if a.showFind {
-					ui.Row().FillWidth().PadX(8).PadY(4).Background(a.theme.Card).Children(func() {
+					ui.Row().FillWidth().PadX(8).PadY(4).Gap(6).Items(ui.Center).Background(a.theme.Card).Children(func() {
+						ui.Row().Gap(2).Items(ui.Center).Children(func() {
+							curBtn := ui.Button("当前块").XSmall()
+							if a.findScope == FindScopeCurrentBlock {
+								if curBtn.Secondary().Clicked() {
+									a.SetFindScope(FindScopeCurrentBlock)
+								}
+							} else {
+								if curBtn.Ghost().Clicked() {
+									a.SetFindScope(FindScopeCurrentBlock)
+								}
+							}
+							allBtn := ui.Button("跨块").XSmall()
+							if a.findScope == FindScopeAllBlocks {
+								if allBtn.Secondary().Clicked() {
+									a.SetFindScope(FindScopeAllBlocks)
+								}
+							} else {
+								if allBtn.Ghost().Clicked() {
+									a.SetFindScope(FindScopeAllBlocks)
+								}
+							}
+						})
 						codeeditor.FindBarView("FindBar", a.findBar).FillWidth()
 					})
 					ui.Divider()
@@ -930,14 +1344,13 @@ func (a *App) renderSidebar() {
 						textColor = a.theme.Foreground
 						badgeColor = activeBlockBarColor(a.darkTheme)
 					}
-					shortLang := langservice.ShortName(b.Language)
 					foldIcon := "▾"
 					if b.Collapsed {
 						foldIcon = "▸"
 					}
 					preview := b.Preview
-					if len([]rune(preview)) > 14 {
-						preview = string([]rune(preview)[:13]) + "…"
+					if len([]rune(preview)) > 20 {
+						preview = string([]rune(preview)[:19]) + "…"
 					}
 					ui.KeyInt(idx)
 					ui.Row().FillWidth().Height(26).PadX(4).Gap(4).Radius(4).Items(ui.Center).
@@ -950,12 +1363,12 @@ func (a *App) renderSidebar() {
 							ui.Spacer().Width(18)
 						}
 						itemRow := ui.Row().FillWidth().Height(24).PadX(2).Gap(5).Items(ui.Center).
-							Clip().Hit(ui.ID(), fmt.Sprintf("%s %s", shortLang, b.Preview))
+							Clip().Hit(ui.ID(), fmt.Sprintf("块 %d %s", idx+1, b.Preview))
 						if itemRow.Clicked() {
 							a.JumpToBlock(idx)
 						}
 						itemRow.Children(func() {
-							ui.Text(shortLang).FontSize(10).Mono().Weight(gfx.WeightSemibold).Color(badgeColor)
+							ui.Textf("%d", idx+1).FontSize(10).Mono().Weight(gfx.WeightSemibold).Color(badgeColor)
 							ui.Text(preview).FontSize(11).Color(textColor)
 						})
 					})

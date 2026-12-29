@@ -7,6 +7,7 @@ import (
 	"github.com/left56/znote/internal/blockengine"
 	"github.com/left56/znote/internal/editorcore"
 	"github.com/vivaui/viva/components"
+	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
 )
 
@@ -58,16 +59,17 @@ func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
 		t.Fatal("块 0 应已折叠")
 	}
 
-	// 测试查找与全部替换
+	// 测试跨块查找与全部替换（当前块是新建空块，需切换到跨块模式）
 	a.OpenFindBar(true)
+	a.SetFindScope(FindScopeAllBlocks)
 	a.findSession.Query.Insert("znote")
 	a.findSession.Replacement.Insert("ZNOTE")
 	a.syncFindState()
-	if len(a.findSession.Matches()) == 0 {
-		t.Fatal("查找 'znote' 应至少命中 1 处")
+	if len(a.FindMatches()) == 0 {
+		t.Fatal("跨块查找 'znote' 应至少命中 1 处")
 	}
-	if n := a.findSession.ReplaceAll(a.Doc()); n == 0 {
-		t.Fatal("ReplaceAll 应至少替换 1 处")
+	if n := a.findReplaceAll(); n == 0 {
+		t.Fatal("findReplaceAll 应至少替换 1 处")
 	}
 	if !strings.Contains(a.Doc().String(), "ZNOTE") {
 		t.Fatal("替换后文档中应包含 'ZNOTE'")
@@ -245,6 +247,109 @@ func TestMousePointerPositioningDragAndCollapseSelection(t *testing.T) {
 		if after.Start != after.End || after.Start != midRune {
 			t.Fatalf("选区内单击未正确收起并定位光标: got=[%d:%d] want=%d", after.Start, after.End, midRune)
 		}
+	}
+}
+
+func TestFindScopeCurrentBlockAndAllBlocks(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	// 默认必须为当前块查询模式
+	if a.FindScope() != FindScopeCurrentBlock {
+		t.Fatalf("默认查找范围应为 FindScopeCurrentBlock，实际: %v", a.FindScope())
+	}
+
+	// 跳转到 Go 块（块 1）
+	a.JumpToBlock(1)
+	a.OpenFindBar(true)
+	a.SetFindQuery("name", "item")
+
+	// 当前块内匹配应全部位于 Go 块正文区间内
+	curMatches := append([]text.Span(nil), a.FindMatches()...)
+	if len(curMatches) == 0 {
+		t.Fatal("Go 块内应至少匹配到 'name'")
+	}
+	goBlock := a.Index().Blocks[1]
+	for _, m := range curMatches {
+		if m.Start < goBlock.ContentStart || m.End > goBlock.ContentEnd {
+			t.Fatalf("当前块查找越界: match=%+v block=[%d:%d]", m, goBlock.ContentStart, goBlock.ContentEnd)
+		}
+	}
+
+	// 切换到跨块查询后匹配数应严格大于仅 Go 块（SQL 块中也含 name）
+	a.SetFindScope(FindScopeAllBlocks)
+	allMatches := append([]text.Span(nil), a.FindMatches()...)
+	if len(allMatches) <= len(curMatches) {
+		t.Fatalf("跨块匹配数(%d)应大于当前块匹配数(%d)", len(allMatches), len(curMatches))
+	}
+
+	// 跨块搜索关键词 "json" 不应命中隐藏的 ∞∞∞json 分隔符行
+	a.SetFindQuery("json", "JSON")
+	for _, m := range a.FindMatches() {
+		if a.overlapsDelimiterLine(m.Start, m.End) {
+			t.Fatalf("跨块匹配不应包含隐藏分隔符行: %+v", m)
+		}
+	}
+
+	// 验证分隔符行高亮被隐藏（颜色等于背景色）
+	delimLine := goBlock.StartLine
+	var runs []components.CodeEditorRun
+	runs = a.highlightLine(blockengine.LangGo, delimLine, "∞∞∞go", runs[:0])
+	if len(runs) != 1 || runs[0].Color != a.Theme().Background {
+		t.Fatalf("分隔符行应使用背景色隐藏，实际 runs=%+v", runs)
+	}
+
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("刷新帧失败: %v", err)
+	}
+}
+
+func TestMultiLineEditingAndMathBlock(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "math",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧刷新失败: %v", err)
+	}
+
+	// 1. 验证 Math Block 求值缓存产生正确结果
+	mathBlk := a.Index().Blocks[0]
+	results := a.evalMathBlock(mathBlk)
+	foundSum := false
+	for _, r := range results {
+		if r.HasValue && strings.Contains(r.Formatted, "km") || r.Formatted == "4 gb" {
+			foundSum = true
+		}
+	}
+	if !foundSum {
+		t.Fatalf("Math Block 应算出单位换算结果，实际 results=%+v", results)
+	}
+
+	// 2. 验证 OnShortcut 触发 Cmd+D 与 Cmd+Shift+L
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "∞∞∞text\nalpha beta\nalpha gamma\nalpha delta\n")
+	a.syncDocumentState()
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(len("∞∞∞text\n")), End: a.Doc().RuneIndex(len("∞∞∞text\nalpha"))})
+	res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "l"})
+	if !res.Handled || a.Doc().SelectionCount() != 3 {
+		t.Fatalf("Cmd+Shift+L 应选中 3 处 alpha: handled=%v count=%d", res.Handled, a.Doc().SelectionCount())
+	}
+
+	// 3. 验证多光标下 Left / Right / Enter / Tab 均不丢失副光标
+	if r := a.onEditorKey(gfx.KeyEvent{Key: gfx.KeyRight}); !r.Handled || a.Doc().SelectionCount() != 3 {
+		t.Fatalf("多光标 KeyRight 后丢失副光标: count=%d", a.Doc().SelectionCount())
+	}
+	if r := a.onEditorKey(gfx.KeyEvent{Key: gfx.KeyTab}); !r.Handled || a.Doc().SelectionCount() != 3 {
+		t.Fatalf("多光标 KeyTab 后丢失副光标: count=%d", a.Doc().SelectionCount())
+	}
+	if !a.handleMultiCursorPaste("1\n2\n3") {
+		t.Fatal("多光标等行粘贴应返回 true")
+	}
+	if !strings.Contains(a.Doc().String(), "alpha    1") && !strings.Contains(a.Doc().String(), "alpha\t1") {
+		t.Fatalf("多光标按行分发粘贴结果异常: %q", a.Doc().String())
 	}
 }
 

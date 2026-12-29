@@ -4,21 +4,25 @@
 
 - 纯 Go 原生桌面应用（macOS Cocoa + Metal，无 Electron / 无 WebView / 无 JS 前端框架）
 - 单文档模型 + 单编辑表面（通过 `∞∞∞<lang>` 分隔多语言块）
-- 核心逻辑（`editorcore` / `blockengine` / `langservice` / `persistence` / `samples`）**零 Viva 依赖**
+- 核心逻辑（`editorcore` / `blockengine` / `langservice` / `mathblock` / `persistence` / `samples`）**零 Viva 依赖**
 
 ## 运行截图预览
 
-| 暗色主题多语言工作区 | 亮色主题多语言工作区 |
+| 暗色主题多语言工作区（隐藏分隔符与块类型） | 亮色主题多语言工作区（活动块高亮对比） |
 | --- | --- |
 | ![暗色主题](docs/screenshots/01-dark-workspace.png) | ![亮色主题](docs/screenshots/02-light-workspace.png) |
 
-| 查找与替换（跨块高亮） | 块折叠（`...` 徽标） |
+| 查找与替换（默认当前块 / 可切跨块） | 块折叠（无类型 `⋯ 已折叠 N 行` 徽标） |
 | --- | --- |
 | ![查找替换](docs/screenshots/03-find-replace.png) | ![块折叠](docs/screenshots/04-block-folding.png) |
 
-| 中文 IME / Emoji / 代理对（含实测发现的覆盖层 Bug） | 性能诊断面板与实时基准数据 |
+| 中文 IME / Emoji / 代理对（已修复覆盖层与定位） | 性能诊断面板与实时基准数据 |
 | --- | --- |
 | ![IME 与 Unicode](docs/screenshots/05-cjk-unicode-ime.png) | ![性能诊断](docs/screenshots/06-diagnostics-panel.png) |
+
+| Math Block 实时右侧计算结果 |
+| --- |
+| ![Math Block](docs/screenshots/07-math-and-multiline.png) |
 
 ## 环境要求
 
@@ -48,12 +52,19 @@ go build -o bin/phase1-probe ./cmd/phase1-probe
 # 4. 运行全部自动化测试
 go test -v ./...
 
-# 5. 重新生成 6 张 Metal 离屏渲染截图
+# 5. 重新生成 7 张 Metal 离屏渲染截图
 go build -tags vivahead -o bin/screenshot-gen ./cmd/screenshot-gen
 ./bin/screenshot-gen
 ```
 
 > 说明：如遇部分受限环境无法写入系统 Go 缓存目录，可在命令前加 `GOCACHE=/tmp/go-build`。
+
+## 核心特性说明
+
+- **块视觉隔离与无类型画布**：编辑区隐藏原始 `∞∞∞<lang>` 分隔符行与块类型文字，改以横贯分隔线区隔；非激活块自动降对比度遮罩，左侧块导航栏仅显示序号与内容摘要（当前块类型仅在顶部工具栏下拉与底部状态栏展示）。
+- **双模式查找与替换**：支持「当前块」（默认）和「跨块」两种范围，自动跳过隐藏的分隔符行；全部替换支持单步撤销。
+- **多光标 / 多行编辑**：支持 `Cmd+D`、`Cmd+Shift+L`、`Alt+Shift+I`、`Alt+Click`、`Cmd+Alt+↑/↓` / `Ctrl+Shift+↑/↓`、`Alt+Shift+拖动` 列选区，以及多光标 `Enter`/`Tab`/方向键/行首行尾与等行粘贴分发。
+- **Math Block 实时计算块**：支持 `math` 语言块（独立纯 Go 包 `internal/mathblock`），实时在行末右侧渲染 `= <结果>`，支持中文变量、`prev`/`ans`、百分比（`20% of 150` / `150 - 15%`）、空行分段的 `sum`/`avg`、常用数学函数及长度/重量/数据/时间/温度单位换算。
 
 ## 常用快捷键（macOS）
 
@@ -62,11 +73,15 @@ go build -tags vivahead -o bin/screenshot-gen ./cmd/screenshot-gen
 | `Cmd+Enter` | 在当前块后新建块 |
 | `Cmd+Shift+Backspace` | 删除当前块 |
 | `Ctrl+Alt+↑ / ↓` | 跳转到上一块 / 下一块（保留光标记忆） |
-| `Cmd+D` | 选中当前词 / 添加下一处匹配光标 |
-| `Cmd+Alt+↑ / ↓` | 在上一行 / 下一行添加副光标 |
+| `Cmd+D` | 选中当前词 / 添加下一处匹配光标（尊重查找作用域） |
+| `Cmd+Shift+L` | 选中全部匹配并添加多光标 |
+| `Alt+Shift+I` | 将当前选区拆分为每行一个光标 |
+| `Cmd+Alt+↑ / ↓` 或 `Ctrl+Shift+↑ / ↓` | 在上一行 / 下一行添加副光标 |
 | `Alt+Click` | 在点击位置添加副光标 |
+| `Alt+Shift+拖动` | 列选区（矩形多光标选择） |
 | `Esc` | 退出多光标 / 关闭查找栏 |
-| `Cmd+F` / `Cmd+Opt+F` | 打开查找 / 查找替换栏 |
+| `Cmd+F` / `Cmd+Opt+F` | 打开查找 / 查找替换栏（默认「当前块」） |
+| `Alt+B` | 切换查找作用域（当前块 / 跨块） |
 | `F3` / `Shift+F3` | 下一个 / 上一个匹配 |
 | `Cmd+/` | 切换当前行注释 |
 | `Cmd+Shift+F` | 格式化当前块 |

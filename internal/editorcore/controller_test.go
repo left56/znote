@@ -88,3 +88,49 @@ func TestMoveSelectedTextInsideSelectionIsNoop(t *testing.T) {
 		t.Fatalf("文本不应发生变化: %q", b.String())
 	}
 }
+
+func TestMultilineEditingPrimitives(t *testing.T) {
+	// 测试 AddAllOccurrencesInRange（限定范围）
+	b := NewMemoryBackend("foo a foo | foo b foo")
+	b.SetSelection(Range{Start: 0, End: 3})
+	sep := 11 // 仅前半段 "foo a foo "
+	if n := AddAllOccurrencesInRange(b, 0, sep); n != 2 {
+		t.Fatalf("限定范围匹配数 = %d, 期望 2", n)
+	}
+	b.Insert("BAR")
+	if got := b.String(); got != "BAR a BAR | foo b foo" {
+		t.Fatalf("限定范围批量替换结果异常: %q", got)
+	}
+
+	// 测试 SplitSelectionIntoLineCursors
+	b2 := NewMemoryBackend("one\ntwo\nthree")
+	b2.SetSelection(Range{Start: 0, End: b2.RuneCount()})
+	if !SplitSelectionIntoLineCursors(b2) || b2.SelectionCount() != 3 {
+		t.Fatalf("拆分行尾光标失败: count=%d", b2.SelectionCount())
+	}
+	b2.Insert(";")
+	if got := b2.String(); got != "one;\ntwo;\nthree;" {
+		t.Fatalf("行尾批量追加结果 = %q", got)
+	}
+
+	// 测试 MoveAllSelectionsHorizontal 保持副光标
+	if !MoveAllSelectionsHorizontal(b2, -1, false) || b2.SelectionCount() != 3 {
+		t.Fatalf("多光标左移丢失副光标: count=%d", b2.SelectionCount())
+	}
+	b2.Insert("!")
+	if got := b2.String(); got != "one!;\ntwo!;\nthree!;" {
+		t.Fatalf("多光标左移后插入结果 = %q", got)
+	}
+
+	// 测试 BuildColumnSelections 列选
+	b3 := NewMemoryBackend("aaaa\nbbbb\ncccc")
+	sels, mainIdx := BuildColumnSelections(b3, Position{Line: 0, Column: 1}, Position{Line: 2, Column: 3})
+	if len(sels) != 3 || mainIdx != 2 {
+		t.Fatalf("列选区数量或主索引异常: sels=%+v mainIdx=%d", sels, mainIdx)
+	}
+	b3.SetSelections(sels, mainIdx)
+	b3.Insert("X")
+	if got := b3.String(); got != "aXa\nbXb\ncXc" {
+		t.Fatalf("列选区替换结果 = %q", got)
+	}
+}

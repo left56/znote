@@ -42,6 +42,7 @@ func Detect(content string) string {
 		blockengine.LangYAML:       0,
 		blockengine.LangMarkdown:   0,
 		blockengine.LangShell:      0,
+		blockengine.LangMath:       0,
 	}
 
 	lines := strings.Split(trimmed, "\n")
@@ -107,6 +108,20 @@ func Detect(content string) string {
 			strings.HasPrefix(line, "set -") || strings.Contains(line, "$(") {
 			scores[blockengine.LangShell] += 3
 		}
+
+		// Math 特征
+		lower := strings.ToLower(line)
+		if lower == "sum" || lower == "total" || lower == "avg" ||
+			strings.Contains(lower, "% of ") ||
+			strings.Contains(lower, " in km") || strings.Contains(lower, " in m") ||
+			strings.Contains(lower, " in gb") || strings.Contains(lower, " in mb") ||
+			strings.Contains(lower, " in f") || strings.Contains(lower, " in c") {
+			scores[blockengine.LangMath] += 3
+		}
+		if strings.ContainsAny(line, "+-*/^") && strings.ContainsAny(line, "0123456789") &&
+			!strings.ContainsAny(line, ";{}[]") && !strings.HasPrefix(line, "//") && !strings.HasPrefix(line, "#") {
+			scores[blockengine.LangMath] += 1
+		}
 	}
 
 	bestLang := blockengine.LangText
@@ -119,6 +134,7 @@ func Detect(content string) string {
 		blockengine.LangYAML,
 		blockengine.LangMarkdown,
 		blockengine.LangShell,
+		blockengine.LangMath,
 	} {
 		if scores[lang] > bestScore {
 			bestScore = scores[lang]

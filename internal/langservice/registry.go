@@ -109,6 +109,17 @@ var specs = map[string]LanguageSpec{
 			LineComment: "#",
 		},
 	},
+	blockengine.LangMath: {
+		ID:          blockengine.LangMath,
+		DisplayName: "Math",
+		ShortName:   "MATH",
+		CodeOptions: editorcore.CodeOptions{
+			TabWidth:    2,
+			AutoIndent:  true,
+			AutoClose:   true,
+			LineComment: "//",
+		},
+	},
 }
 
 // Spec 返回指定语言的元信息，未知语言自动回退到 Plain Text。

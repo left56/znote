@@ -77,6 +77,18 @@ export ZNOTE_ENV="poc"
 # 构建并运行性能基准测试
 go build -o bin/znote ./cmd/znote
 ./bin/znote --bench
+∞∞∞math
+// 云端月度成本估算（支持变量、百分比、分段汇总与单位换算）
+servers = 3
+unit_price = 128
+subtotal = servers * unit_price
+discount = 15% of subtotal
+monthly = subtotal - discount
+sum
+
+2.5 km in m
+2048 mb in gb
+100 c in f
 `
 
 const sampleGo = `∞∞∞go
@@ -221,10 +233,35 @@ func hello() string {
 }
 `
 
+const sampleMath = `∞∞∞math
+// 实时数学计算块（Heynote Math Block 复刻）
+单价 = 199
+数量 = 4
+总价 = 单价 * 数量
+折后 = 总价 - 15%
+税费 = 6% of 折后
+sum
+
+// 第二段（空行开启新的 sum / avg 分段）
+120
+180
+240
+avg
+sum
+
+// 常用函数与单位换算
+sqrt(144) + pow(2, 4)
+5 km in mi
+4096 mb in gb
+37 c in f
+prev + 10
+`
+
 // All 返回内置示例列表（不含动态生成的 1MB 大文档以外的高开销项；1MB 文档按需缓存）。
 func All() []Sample {
 	return []Sample{
-		{ID: "workspace", Title: "多语言工作区", Description: "包含 Markdown/Go/JSON/SQL/YAML/Shell 的综合示例", Content: sampleMixedWorkspace},
+		{ID: "workspace", Title: "多语言工作区", Description: "包含 Markdown/Go/JSON/SQL/YAML/Shell/Math 的综合示例", Content: sampleMixedWorkspace},
+		{ID: "math", Title: "Math 计算块", Description: "实时表达式、中文变量、百分比、分段汇总与单位换算", Content: sampleMath},
 		{ID: "cjk-ime", Title: "中英混排 / IME", Description: "中文、Emoji、ZWJ 簇与 UTF-16 代理对专项样本", Content: sampleCJKIME},
 		{ID: "go", Title: "Go 代码", Description: "泛型并发安全缓存示例", Content: sampleGo},
 		{ID: "javascript", Title: "JavaScript", Description: "防抖函数与箭头函数", Content: sampleJS},

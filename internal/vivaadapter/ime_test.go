@@ -25,9 +25,10 @@ func openTestSession(t *testing.T, opts Options) (*App, *headless.Session) {
 	t.Cleanup(page.Close)
 
 	cfg := desktop.Configure(page, app.Config{
-		Title:  "znote test",
-		Width:  1120,
-		Height: 720,
+		Title:      "znote test",
+		Width:      1120,
+		Height:     720,
+		OnShortcut: a.OnShortcut,
 	})
 	sess, err := headless.Open(cfg, nil, headless.Options{Scale: 2})
 	if err != nil {

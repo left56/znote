@@ -40,6 +40,8 @@ func HighlightLine(language, line string, dst []Token) []Token {
 		return highlightMarkdown(line, dst)
 	case blockengine.LangShell:
 		return highlightShell(line, dst)
+	case blockengine.LangMath:
+		return highlightMath(line, dst)
 	default:
 		return dst
 	}
@@ -420,6 +422,78 @@ func highlightShell(line string, dst []Token) []Token {
 				stop++
 			}
 			if shellKeywords[line[i:stop]] {
+				dst = append(dst, Token{Start: i, End: stop, Kind: TokenKeyword})
+			}
+			i = stop
+			continue
+		}
+		i++
+	}
+	return dst
+}
+
+var mathKeywords = map[string]bool{
+	"sum": true, "total": true, "avg": true, "average": true,
+	"prev": true, "ans": true, "of": true, "in": true, "to": true,
+	"mod": true, "pi": true, "e": true,
+}
+
+var mathFuncs = map[string]bool{
+	"sqrt": true, "abs": true, "round": true, "floor": true, "ceil": true,
+	"sin": true, "cos": true, "tan": true, "ln": true, "log": true,
+	"pow": true, "min": true, "max": true,
+}
+
+func highlightMath(line string, dst []Token) []Token {
+	n := len(line)
+	trimmed := strings.TrimLeft(line, " \t")
+	indent := n - len(trimmed)
+	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
+		return append(dst, Token{Start: indent, End: n, Kind: TokenComment})
+	}
+	i := 0
+	// 变量赋值左值高亮
+	if eq := strings.IndexByte(line, '='); eq > 0 && !(eq+1 < n && line[eq+1] == '=') {
+		leftTrim := strings.TrimSpace(line[:eq])
+		if leftTrim != "" && !strings.ContainsAny(leftTrim, " +-*/^%()") {
+			ls := indent
+			le := eq
+			for le > ls && (line[le-1] == ' ' || line[le-1] == '\t') {
+				le--
+			}
+			if le > ls {
+				dst = append(dst, Token{Start: ls, End: le, Kind: TokenVariable})
+			}
+			dst = append(dst, Token{Start: eq, End: eq + 1, Kind: TokenOperator})
+			i = eq + 1
+		}
+	}
+	for i < n {
+		if strings.HasPrefix(line[i:], "//") || line[i] == '#' {
+			return append(dst, Token{Start: i, End: n, Kind: TokenComment})
+		}
+		c := line[i]
+		if c == '+' || c == '-' || c == '*' || c == '/' || c == '^' || c == '%' {
+			dst = append(dst, Token{Start: i, End: i + 1, Kind: TokenOperator})
+			i++
+			continue
+		}
+		if isASCIIByteDigit(c) {
+			stop := scanNumber(line, i)
+			dst = append(dst, Token{Start: i, End: stop, Kind: TokenNumber})
+			i = stop
+			continue
+		}
+		if isIdentStart(c) {
+			stop := i + 1
+			for stop < n && isIdentPart(line[stop]) {
+				stop++
+			}
+			word := strings.ToLower(line[i:stop])
+			switch {
+			case mathFuncs[word]:
+				dst = append(dst, Token{Start: i, End: stop, Kind: TokenFunction})
+			case mathKeywords[word]:
 				dst = append(dst, Token{Start: i, End: stop, Kind: TokenKeyword})
 			}
 			i = stop

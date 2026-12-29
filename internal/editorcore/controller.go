@@ -223,3 +223,291 @@ func MoveSelectedText(b TextBackend, targetByteOffset int) bool {
 	b.SetSelection(Range{Start: newStart, End: newStart + movedRunes})
 	return true
 }
+
+// AddNextOccurrenceInRange 优先在 [scopeStartB, scopeEndB) 范围内查找下一个匹配项并加入多选区。
+// 若无选区则先选中光标所在单词；若限定范围内已无未选匹配且 allowWrapGlobal 为 true，则回退全文查找。
+func AddNextOccurrenceInRange(b TextBackend, scopeStartB, scopeEndB int, allowWrapGlobal bool) bool {
+	if b == nil {
+		return false
+	}
+	if _, composing := b.Composition(); composing {
+		return false
+	}
+	primary := b.Selection()
+	if primary.Start == primary.End {
+		word := WordRangeAt(b, primary.Start)
+		if word.Start == word.End {
+			return false
+		}
+		b.SetSelection(word)
+		return true
+	}
+
+	val := b.String()
+	startB := b.ByteOffset(primary.Start)
+	endB := b.ByteOffset(primary.End)
+	if endB <= startB || endB > len(val) {
+		return false
+	}
+	needle := val[startB:endB]
+	if needle == "" {
+		return false
+	}
+
+	existing := b.Selections()
+	existingSet := make(map[Range]struct{}, len(existing))
+	for _, s := range existing {
+		existingSet[s] = struct{}{}
+	}
+
+	sStart := clamp(scopeStartB, 0, len(val))
+	sEnd := clamp(scopeEndB, sStart, len(val))
+	searchFrom := max(sStart, b.ByteOffset(existing[len(existing)-1].End))
+	if searchFrom < sEnd {
+		if idx := findNextUnusedInBounds(b, val, needle, searchFrom, sEnd, existingSet); idx.Start != idx.End {
+			return b.AddSelection(idx)
+		}
+	}
+	if sEnd > sStart {
+		if idx := findNextUnusedInBounds(b, val, needle, sStart, sEnd, existingSet); idx.Start != idx.End {
+			return b.AddSelection(idx)
+		}
+	}
+	if allowWrapGlobal {
+		if idx := findNextUnusedOccurrence(b, val, needle, 0, existingSet); idx.Start != idx.End {
+			return b.AddSelection(idx)
+		}
+	}
+	return false
+}
+
+func findNextUnusedInBounds(b TextBackend, val, needle string, from, limit int, existing map[Range]struct{}) Range {
+	sub := val[:limit]
+	pos := clamp(from, 0, len(sub))
+	for pos <= len(sub)-len(needle) {
+		found := strings.Index(sub[pos:], needle)
+		if found < 0 {
+			return Range{}
+		}
+		sb := pos + found
+		eb := sb + len(needle)
+		cand := Range{Start: b.RuneIndex(sb), End: b.RuneIndex(eb)}
+		if _, dup := existing[cand]; !dup {
+			return cand
+		}
+		pos = eb
+	}
+	return Range{}
+}
+
+// AddAllOccurrencesInRange 实现 Cmd+Shift+L：一次性选中 [scopeStartB, scopeEndB) 内的全部相同文本。
+func AddAllOccurrencesInRange(b TextBackend, scopeStartB, scopeEndB int) int {
+	if b == nil {
+		return 0
+	}
+	if _, composing := b.Composition(); composing {
+		return 0
+	}
+	primary := b.Selection()
+	if primary.Start == primary.End {
+		word := WordRangeAt(b, primary.Start)
+		if word.Start == word.End {
+			return 0
+		}
+		primary = word
+	}
+	val := b.String()
+	sb := b.ByteOffset(primary.Start)
+	eb := b.ByteOffset(primary.End)
+	if eb <= sb || eb > len(val) {
+		return 0
+	}
+	needle := val[sb:eb]
+	if needle == "" {
+		return 0
+	}
+
+	sStart := clamp(scopeStartB, 0, len(val))
+	sEnd := clamp(scopeEndB, sStart, len(val))
+	var sels []Range
+	mainIdx := 0
+	pos := sStart
+	for pos <= sEnd-len(needle) {
+		found := strings.Index(val[pos:sEnd], needle)
+		if found < 0 {
+			break
+		}
+		ms := pos + found
+		me := ms + len(needle)
+		r := Range{Start: b.RuneIndex(ms), End: b.RuneIndex(me)}
+		if r == primary {
+			mainIdx = len(sels)
+		}
+		sels = append(sels, r)
+		pos = me
+	}
+	if len(sels) == 0 {
+		return 0
+	}
+	b.SetSelections(sels, mainIdx)
+	return len(sels)
+}
+
+// SplitSelectionIntoLineCursors 实现 Alt+Shift+I：将当前多行选区拆分为每一行行尾一个光标。
+func SplitSelectionIntoLineCursors(b TextBackend) bool {
+	if b == nil {
+		return false
+	}
+	if _, composing := b.Composition(); composing {
+		return false
+	}
+	sel := b.Selection()
+	if sel.Start == sel.End {
+		return false
+	}
+	val := b.String()
+	startPos := PositionAt(val, b.ByteOffset(sel.Start))
+	endByte := b.ByteOffset(sel.End)
+	// 若选区正好在行首结束（即上一行末尾换行之后），不把下一空行包含进来。
+	if endByte > 0 && endByte <= len(val) && val[endByte-1] == '\n' {
+		endByte--
+	}
+	endPos := PositionAt(val, endByte)
+	if endPos.Line < startPos.Line {
+		return false
+	}
+
+	sels := make([]Range, 0, endPos.Line-startPos.Line+1)
+	for line := startPos.Line; line <= endPos.Line; line++ {
+		_, le := LineByteRange(val, line)
+		ri := b.RuneIndex(le)
+		sels = append(sels, Range{Start: ri, End: ri})
+	}
+	if len(sels) == 0 {
+		return false
+	}
+	return b.SetSelections(sels, len(sels)-1)
+}
+
+// BuildColumnSelections 根据起止行列计算矩形/列选区集合（用于 Alt+Shift+拖动）。
+func BuildColumnSelections(b TextBackend, startPos, endPos Position) ([]Range, int) {
+	val := b.String()
+	minLine, maxLine := startPos.Line, endPos.Line
+	if minLine > maxLine {
+		minLine, maxLine = maxLine, minLine
+	}
+	minCol, maxCol := startPos.Column, endPos.Column
+	if minCol > maxCol {
+		minCol, maxCol = maxCol, minCol
+	}
+
+	totalLines := LineCount(val)
+	if minLine < 0 {
+		minLine = 0
+	}
+	if maxLine >= totalLines {
+		maxLine = totalLines - 1
+	}
+
+	sels := make([]Range, 0, maxLine-minLine+1)
+	mainIdx := 0
+	for line := minLine; line <= maxLine; line++ {
+		ls, le := LineByteRange(val, line)
+		lineText := val[ls:le]
+		sb := byteOffsetAtColumn(lineText, minCol)
+		eb := byteOffsetAtColumn(lineText, maxCol)
+		r := Range{
+			Start: b.RuneIndex(ls + sb),
+			End:   b.RuneIndex(ls + eb),
+		}
+		if line == endPos.Line {
+			mainIdx = len(sels)
+		}
+		sels = append(sels, r)
+	}
+	return sels, mainIdx
+}
+
+func byteOffsetAtColumn(line string, col int) int {
+	if col <= 0 {
+		return 0
+	}
+	at := 0
+	for c := 0; c < col && at < len(line); c++ {
+		_, size := utf8.DecodeRuneInString(line[at:])
+		at += size
+	}
+	return at
+}
+
+// MoveAllSelectionsHorizontal 在保持所有副光标不丢失的前提下，同步左/右移动所有光标或扩展选区。
+func MoveAllSelectionsHorizontal(b TextBackend, dir int, extend bool) bool {
+	if b == nil || dir == 0 {
+		return false
+	}
+	if _, composing := b.Composition(); composing {
+		return false
+	}
+	sels := b.Selections()
+	if len(sels) == 0 {
+		return false
+	}
+	primary := b.Selection()
+	maxRune := b.RuneCount()
+	next := make([]Range, len(sels))
+	mainIdx := 0
+	for i, s := range sels {
+		if s == primary {
+			mainIdx = i
+		}
+		if extend {
+			caret := clamp(s.End+dir, 0, maxRune)
+			next[i] = Range{Start: s.Start, End: caret}
+			continue
+		}
+		if s.Start != s.End {
+			pos := s.Start
+			if dir > 0 {
+				pos = s.End
+			}
+			next[i] = Range{Start: pos, End: pos}
+		} else {
+			pos := clamp(s.Start+dir, 0, maxRune)
+			next[i] = Range{Start: pos, End: pos}
+		}
+	}
+	return b.SetSelections(next, mainIdx)
+}
+
+// MoveAllSelectionsLineBoundary 在保持所有副光标的前提下，同步移动到各自行首或行尾。
+func MoveAllSelectionsLineBoundary(b TextBackend, toEnd bool, extend bool) bool {
+	if b == nil {
+		return false
+	}
+	if _, composing := b.Composition(); composing {
+		return false
+	}
+	val := b.String()
+	sels := b.Selections()
+	primary := b.Selection()
+	next := make([]Range, len(sels))
+	mainIdx := 0
+	for i, s := range sels {
+		if s == primary {
+			mainIdx = i
+		}
+		pos := PositionAt(val, b.ByteOffset(s.End))
+		ls, le := LineByteRange(val, pos.Line)
+		target := ls
+		if toEnd {
+			target = le
+		}
+		tr := b.RuneIndex(target)
+		if extend {
+			next[i] = Range{Start: s.Start, End: tr}
+		} else {
+			next[i] = Range{Start: tr, End: tr}
+		}
+	}
+	return b.SetSelections(next, mainIdx)
+}

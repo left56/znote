@@ -53,11 +53,12 @@ func main() {
 	}
 
 	cfg := app.Config{
-		Title:     "znote — Heynote Editor POC (Viva UI)",
-		Width:     1120,
-		Height:    720,
-		MinWidth:  760,
-		MinHeight: 480,
+		Title:      "znote — Heynote Editor POC (Viva UI)",
+		Width:      1120,
+		Height:     720,
+		MinWidth:   760,
+		MinHeight:  480,
+		OnShortcut: a.OnShortcut,
 		OnClosed: func() {
 			if err := a.Close(); err != nil {
 				log.Printf("退出保存失败: %v", err)

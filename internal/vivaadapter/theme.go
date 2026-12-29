@@ -105,7 +105,40 @@ func activeBlockBarColor(dark bool) gfx.Color {
 
 func inactiveBlockBarColor(dark bool) gfx.Color {
 	if dark {
-		return gfx.RGBA(132, 141, 155, 0.28)
+		return gfx.RGBA(132, 141, 155, 0.14)
 	}
-	return gfx.RGBA(108, 117, 129, 0.25)
+	return gfx.RGBA(108, 117, 129, 0.14)
+}
+
+func inactiveBlockDimOverlay(dark bool) gfx.Color {
+	if dark {
+		return gfx.RGBA(10, 12, 16, 0.42)
+	}
+	return gfx.RGBA(100, 112, 130, 0.12)
+}
+
+func blockDividerColor(dark bool, activeEdge bool) gfx.Color {
+	if activeEdge {
+		if dark {
+			return gfx.RGBA(88, 166, 255, 0.72)
+		}
+		return gfx.RGBA(9, 105, 218, 0.65)
+	}
+	if dark {
+		return gfx.RGBA(132, 141, 155, 0.24)
+	}
+	return gfx.RGBA(108, 117, 129, 0.24)
+}
+
+func mathResultColor(dark bool, active bool) gfx.Color {
+	if dark {
+		if active {
+			return gfx.RGB(110, 215, 165)
+		}
+		return gfx.RGBA(110, 215, 165, 0.55)
+	}
+	if active {
+		return gfx.RGB(13, 138, 98)
+	}
+	return gfx.RGBA(13, 138, 98, 0.55)
 }

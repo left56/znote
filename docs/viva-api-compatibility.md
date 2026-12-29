@@ -31,3 +31,4 @@
 5. `components.CodeEditor` 在存在任意折叠范围时跳过增量 `refit`，每次按键触发全量行重排。
 6. `components.CodeEditorDecorations` 在每帧会完整校验 `GutterBars` 切片（非仅可见行），因此超大文档（>5000 行）需只传入活动块附近的指示条以维持 60fps。
 7. **严重上游缺陷（`ui/codeeditor.View` + `interaction.TextInputHit`）**：`ui/codeeditor.View` 外层 `Slot` 的 `Role` 被设为 `gfx.RoleTextField`（无 `Placement`、不透明 `TextColor`、`HideNativeOverlays=false`），而 `internal/interaction/text.go` 的 `TextInputHit` 从前向后遍历 `canvas.hits`，抢先返回了外层命中，同时引发**鼠标点击/拖动定位错位**与**IME 组合态白色单行文字覆盖层重叠**两大故障。改用 `codeeditor.CanvasView`（保持外层 `Role: gfx.RoleGroup`）即可零侵入彻底绕过。
+8. **全局快捷键分流（`app.Config.OnShortcut`）**：`Cmd+F` / `Cmd+D` / `Cmd+Shift+L` / `Alt+B` / `Cmd+S` 等应用级组合键需通过 `app.Config.OnShortcut` 前置路由，且仅对应用接管的组合键返回 `Handled: true`，以确保 `Cmd+C/V/X/Z/A` 继续由原生文本系统处理。

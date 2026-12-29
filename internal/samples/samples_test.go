@@ -8,8 +8,8 @@ import (
 
 func TestAllSamplesValidAndLargeSize(t *testing.T) {
 	all := All()
-	if len(all) != 9 {
-		t.Fatalf("示例数量 = %d, 期望 9", len(all))
+	if len(all) != 10 {
+		t.Fatalf("示例数量 = %d, 期望 10", len(all))
 	}
 	for _, s := range all {
 		idx := blockengine.Parse(s.Content, nil)

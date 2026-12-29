@@ -32,9 +32,10 @@ func capture(outPath string, opts vivaadapter.Options, setup func(*vivaadapter.A
 	defer page.Close()
 
 	cfg := desktop.Configure(page, app.Config{
-		Title:  "znote — Heynote Editor POC (Viva UI)",
-		Width:  1120,
-		Height: 720,
+		Title:      "znote — Heynote Editor POC (Viva UI)",
+		Width:      1120,
+		Height:     720,
+		OnShortcut: a.OnShortcut,
 	})
 	sess, err := headless.Open(cfg, nil, headless.Options{Scale: 2})
 	if err != nil {
@@ -89,7 +90,7 @@ func main() {
 		a.Code().SetScrollY(0)
 	})
 
-	// 3. 查找与替换浮动栏 + 高亮匹配
+	// 3. 查找与替换浮动栏 + 默认当前块高亮匹配（跨块匹配保持未选中）
 	capture(filepath.Join(outDir, "03-find-replace.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       true,
@@ -97,7 +98,9 @@ func main() {
 	}, func(a *vivaadapter.App, sess *headless.Session) {
 		a.SetShowSidebar(false)
 		_ = sess.ClickLabel("MainEditor")
-		a.Doc().SetSelection(text.Range{Start: 0, End: 0})
+		a.JumpToBlock(1) // 定位到 Go 块，展示当前块模式仅匹配 Go 块中的 "name"
+		_ = sess.Frame()
+		a.Code().SetScrollY(0)
 		a.OpenFindBar(true)
 		a.SetFindQuery("name", "user_name")
 	})
@@ -135,5 +138,16 @@ func main() {
 		a.SetShowSidebar(false)
 		a.SetShowDiagnostics(true)
 		a.RunInlineBenchmark()
+	})
+
+	// 7. Math Block 实时右侧计算结果 + 多光标多行编辑展示
+	capture(filepath.Join(outDir, "07-math-and-multiline.png"), vivaadapter.Options{
+		InitialSampleID: "math",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	}, func(a *vivaadapter.App, sess *headless.Session) {
+		a.SetShowSidebar(false)
+		_ = sess.ClickLabel("MainEditor")
+		a.JumpToBlock(0)
 	})
 }
