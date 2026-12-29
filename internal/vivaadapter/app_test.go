@@ -888,6 +888,49 @@ func TestMarkdownDefaultRenderAndToggleSource(t *testing.T) {
 	}
 }
 
+func TestCmdEnterViaOnShortcutCreatesAndFocusesNewBlock(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧失败: %v", err)
+	}
+	// 默认处于第 0 块（Markdown 渲染视图）
+	if !a.IsActiveBlockMarkdownRendered() {
+		t.Fatal("初始应处于 Markdown 渲染视图")
+	}
+	beforeCount := len(a.Index().Blocks)
+
+	// 模拟 macOS native.m 实际派发给 OnShortcut 的 Command+Enter（Text 为空，Key=KeyEnter）
+	res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Key: gfx.KeyEnter})
+	if !res.Handled {
+		t.Fatal("OnShortcut 应拦截并处理 Command+Enter")
+	}
+	if len(a.Index().Blocks) != beforeCount+1 {
+		t.Fatalf("Command+Enter 后块数量 = %d, 期望 %d", len(a.Index().Blocks), beforeCount+1)
+	}
+	if a.activeBlock != 1 {
+		t.Fatalf("Command+Enter 后活动块应切入新建块 1，实际 %d", a.activeBlock)
+	}
+	if a.IsActiveBlockMarkdownRendered() {
+		t.Fatal("新建空 Markdown 块应直接进入源码可输入态")
+	}
+
+	// 刷新帧后无需手动点击，直接键入文本应落入新建块正文
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("新建块帧刷新失败: %v", err)
+	}
+	if err := sess.Type("new block text"); err != nil {
+		t.Fatalf("未获得焦点，直接输入失败: %v", err)
+	}
+	newBlk := a.Index().Blocks[1]
+	if got := a.Index().BlockContent(newBlk); !strings.Contains(got, "new block text") {
+		t.Fatalf("新块内容 = %q, 期望包含 \"new block text\"", got)
+	}
+}
+
 func lineIndexContaining(doc, substr string) int {
 	for i, line := range strings.Split(doc, "\n") {
 		if strings.Contains(line, substr) {

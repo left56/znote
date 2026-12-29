@@ -449,6 +449,14 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{}
 	}
 
+	// macOS 原生桥（native.m）会把 Command+Enter / Command+Shift+Enter / Command+Option+Enter
+	// 等命名键组合直接派发给 OnShortcut（Key=gfx.KeyEnter, Text=""），优先委托给 OnGlobalKey。
+	if event.Key != gfx.KeyUnknown {
+		if res := a.OnGlobalKey(event); res.Handled {
+			return res
+		}
+	}
+
 	// Heynote 全局字符快捷键
 	if primary && shift && !alt && lower == "p" {
 		a.OpenModal(ModalCommandPalette)

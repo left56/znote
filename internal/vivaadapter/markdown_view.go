@@ -48,6 +48,7 @@ func (a *App) ToggleMarkdownMode() bool {
 	nextSource := !a.mdSourceMode[b.ID]
 	a.mdSourceMode[b.ID] = nextSource
 	if nextSource {
+		a.focusEditorPending = true
 		a.statusNotice = "已切换到 Markdown 源码模式"
 	} else {
 		a.statusNotice = "已切换到 Markdown 渲染视图"

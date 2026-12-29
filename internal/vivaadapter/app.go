@@ -111,6 +111,7 @@ type App struct {
 
 	// 焦点与空块两阶段全选状态
 	editorFocused         bool
+	focusEditorPending    bool
 	emptyBlockSelectArmed string
 
 	// 装饰（已按需求彻底关闭块折叠与代码折叠）
@@ -325,6 +326,10 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 	editorTheme.Ring = gfx.Color{}
 	a.code.Paint(d.Canvas, editorTheme, d.Rect, snapshot)
 	a.paintBlockOverlays(d, snapshot)
+	if a.focusEditorPending && d.Canvas != nil && !d.Node.ID.IsZero() {
+		a.focusEditorPending = false
+		d.Canvas.RequestFocusOnce(d.Node.ID)
+	}
 }
 
 // paintBlockBackgrounds 按块奇偶绘制干净的纯实色邻近块背景（无激活/非激活明暗遮罩）。
@@ -870,6 +875,8 @@ func (a *App) CreateBlockAfterActive(lang string) {
 		a.SetMarkdownSourceMode(a.index.Blocks[a.activeBlock+1].ID, true)
 	}
 	a.markDocumentChanged()
+	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.focusEditorPending = true
 	a.statusNotice = "已在下方创建新块"
 }
 
@@ -883,6 +890,8 @@ func (a *App) CreateBlockBeforeActive(lang string) {
 		a.SetMarkdownSourceMode(a.index.Blocks[a.activeBlock].ID, true)
 	}
 	a.markDocumentChanged()
+	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.focusEditorPending = true
 	a.statusNotice = "已在上方创建新块"
 }
 
@@ -896,6 +905,8 @@ func (a *App) CreateBlockAtEnd(lang string) {
 		a.SetMarkdownSourceMode(a.index.Blocks[len(a.index.Blocks)-1].ID, true)
 	}
 	a.markDocumentChanged()
+	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.focusEditorPending = true
 	a.statusNotice = "已在末尾创建新块"
 }
 
@@ -909,6 +920,8 @@ func (a *App) CreateBlockAtStart(lang string) {
 		a.SetMarkdownSourceMode(a.index.Blocks[0].ID, true)
 	}
 	a.markDocumentChanged()
+	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.focusEditorPending = true
 	a.statusNotice = "已在开头创建新块"
 }
 
@@ -916,6 +929,14 @@ func (a *App) CreateBlockAtStart(lang string) {
 func (a *App) SplitActiveBlockAtCaret() {
 	a.index = blockengine.SplitBlockAtCaret(a.backend, a.index, a.activeBlock, a.cursorMem)
 	a.markDocumentChanged()
+	if a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+		b := a.index.Blocks[a.activeBlock]
+		if b.Language == blockengine.LangMarkdown {
+			a.SetMarkdownSourceMode(b.ID, true)
+		}
+	}
+	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.focusEditorPending = true
 	a.statusNotice = "已拆分当前块"
 }
 
@@ -983,6 +1004,8 @@ func (a *App) CreateBuffer(title string) string {
 	if a.index != nil && len(a.index.Blocks) > 0 {
 		a.SetMarkdownSourceMode(a.index.Blocks[0].ID, true)
 	}
+	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.focusEditorPending = true
 	a.statusNotice = "已创建新缓冲区: " + meta.Title
 	return meta.ID
 }
@@ -1229,6 +1252,7 @@ func (a *App) NavigateBlock(delta int) {
 	if target, ok := blockengine.NavigateBlock(a.backend, a.index, a.activeBlock, delta, a.cursorMem); ok {
 		a.activeBlock = target
 		a.syncDocumentState()
+		a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 	}
 }
 
@@ -1237,6 +1261,7 @@ func (a *App) JumpToBlock(targetIdx int) {
 	if blockengine.JumpToBlock(a.backend, a.index, a.activeBlock, targetIdx, a.cursorMem) {
 		a.activeBlock = targetIdx
 		a.syncDocumentState()
+		a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
 	}
 }
 
