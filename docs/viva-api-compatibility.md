@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | 窗口与平台集成 | `ui/desktop.Run`、`app.Config`、`runtime.LockOSThread()` | 完整支持 | macOS 使用 Cocoa + Metal；Windows/Linux 为 Win32+D3D11 / X11/Wayland+Vulkan（**本 POC 仅在 macOS 验证，未在 Windows/Linux 实测**）。 |
 | 文本编辑与文档状态 | `text.Editor`、`NewEditor`、`String`、`CommittedString`、`Insert`、`Type`、`Paste`、`ReplaceRange`、`SetCode` | 完整支持 | 单文档模型由 `*text.Editor` 持有；内部缓存 UTF-8 字符串，提供 `ByteOffset`/`RuneIndex` 与 `RuneIndexToUTF16`/`UTF16ToRuneIndex`。 |
-| 光标与选区 | `Caret`、`Selection`、`SetSelection`、`MoveTo`、`MatchBracket`、`PositionAt` | 完整支持 | 支持正反向选区；移动与删除按 UAX #29 扩展字素簇（grapheme cluster）执行，ZWJ 家庭 Emoji 可整簇删除。 |
+| 光标与选区 | `Caret`、`Selection`、`SetSelection`、`MoveTo`、`MatchBracket`、`PositionAt`、`CodeEditor.OffsetAt` | 完整支持（需绕过上游 Bug） | 支持正反向选区及 UAX #29 字素簇。**关键 Bug**：直接使用 `ui/codeeditor.View` 时，外层 `RoleTextField` 命中会抢占 `interaction.TextInputHit`，丢失 `Placement` 导致鼠标定位退化为单行比例计算；本 POC 已改用 `codeeditor.CanvasView`（`Role: gfx.RoleGroup`）零侵入修复。 |
 | 多光标 / 多选区 | `text.Editor`: `AddSelection`、`SetSelections`、`SelectionSpansInto`；`components.CodeEditorSnapshot`: `SelectionRanges`、`ExtraCarets` | 部分支持 | 可通过 `Cmd+D`、`Alt+Click`、`Cmd+Alt+↑/↓` 添加多光标，并同步批量输入/删除（单步撤销）。**重要限制**：`ui/codeeditor.Editor.draw()` 不自动同步 `SelectionRanges` / `ExtraCarets`，需应用层手动复制；`ExtraCarets` 仅视觉绘制，`Undo`/`Redo` 仅恢复主选区。 |
 | 撤销 / 重做 | `Undo`、`Redo`、`CanUndo`、`CanRedo`、`BreakUndoGroup`、`SetSavePoint`、`AtSavePoint` | 完整支持 | 注意保存点方法名为 `SetSavePoint()`（非 `MarkSavePoint`）。支持历史合并与多选区单步撤销；上限 `maxHistoryEntries=256`、`maxHistoryRunes=256K`（单次大编辑上限 `4M`）。 |
 | 键盘输入与快捷键 | `ui.Handlers.Key`、`components.CodeEditorCommandForKey`、`components.TextareaMovementForKey` | 完整支持 | 内置 Tab/Shift+Tab 缩进、注释切换、行上下移动/复制/删除与智能 Home；应用级块快捷键在 `onEditorKey` 中前置拦截。 |
@@ -30,3 +30,4 @@
 4. `text.Editor` 的保存点方法为 `SetSavePoint()` / `AtSavePoint()`。
 5. `components.CodeEditor` 在存在任意折叠范围时跳过增量 `refit`，每次按键触发全量行重排。
 6. `components.CodeEditorDecorations` 在每帧会完整校验 `GutterBars` 切片（非仅可见行），因此超大文档（>5000 行）需只传入活动块附近的指示条以维持 60fps。
+7. **严重上游缺陷（`ui/codeeditor.View` + `interaction.TextInputHit`）**：`ui/codeeditor.View` 外层 `Slot` 的 `Role` 被设为 `gfx.RoleTextField`（无 `Placement`、不透明 `TextColor`、`HideNativeOverlays=false`），而 `internal/interaction/text.go` 的 `TextInputHit` 从前向后遍历 `canvas.hits`，抢先返回了外层命中，同时引发**鼠标点击/拖动定位错位**与**IME 组合态白色单行文字覆盖层重叠**两大故障。改用 `codeeditor.CanvasView`（保持外层 `Role: gfx.RoleGroup`）即可零侵入彻底绕过。

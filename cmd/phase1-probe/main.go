@@ -35,11 +35,13 @@ func main() {
 
 // probeApp 持有最小验证探针的全部状态。
 type probeApp struct {
-	theme       gfx.Theme
-	doc         *text.Editor
-	editor      *codeeditor.Editor
-	statusText  string
-	clipboardOK string
+	theme        gfx.Theme
+	doc          *text.Editor
+	code         components.CodeEditor
+	snapshot     components.CodeEditorSnapshot
+	editorCanvas codeeditor.Canvas
+	statusText   string
+	clipboardOK  string
 }
 
 func newProbeApp() *probeApp {
@@ -54,25 +56,53 @@ func newProbeApp() *probeApp {
 	})
 	doc.SetSelection(text.Range{Start: 0, End: 0})
 
-	ed := codeeditor.New(doc)
-	ed.Snapshot.LineNumbers = true
-	ed.Snapshot.CurrentLine = true
-	ed.Snapshot.MatchBrackets = true
-	ed.Snapshot.ShowCaret = true
-	ed.Snapshot.ScrollbarID = codeeditor.Shown
-	ed.Snapshot.HorizontalScrollbarID = codeeditor.Shown
-	ed.Snapshot.TabWidth = 4
-
 	p := &probeApp{
 		theme:       gfx.DarkTheme(),
 		doc:         doc,
-		editor:      ed,
 		statusText:  "就绪",
 		clipboardOK: "未测试",
+		snapshot: components.CodeEditorSnapshot{
+			LineNumbers:           true,
+			CurrentLine:           true,
+			MatchBrackets:         true,
+			ShowCaret:             true,
+			ScrollbarID:           codeeditor.Shown,
+			HorizontalScrollbarID: codeeditor.Shown,
+			TabWidth:              4,
+		},
 	}
-	ed.Key = p.onKey
-	ed.Text = p.onText
+	// 外层 Role 保持 RoleGroup，避免被 interaction.TextInputHit 抢先命中而丢失 Placement。
+	p.editorCanvas.Role = gfx.RoleGroup
+	p.editorCanvas.Draw = p.drawEditor
+	p.editorCanvas.Key = p.onKey
+	p.editorCanvas.Pointer = func(ev gfx.PointerEvent) gfx.EventResult { return p.code.Pointer(ev) }
+	p.editorCanvas.Scroll = func(ev gfx.ScrollEvent) gfx.EventResult { return p.code.Scroll(ev) }
+	p.editorCanvas.Text = p.onText
 	return p
+}
+
+func (p *probeApp) drawEditor(d *ui.DrawContext) {
+	snap := p.snapshot
+	snap.Value = p.doc.String()
+	snap.Caret = p.doc.ByteOffset(p.doc.Caret())
+	sel := p.doc.Selection()
+	snap.SelectionStart = p.doc.ByteOffset(sel.Start)
+	snap.SelectionEnd = p.doc.ByteOffset(sel.End)
+	snap.CompositionStart, snap.CompositionEnd = 0, 0
+	if comp, ok := p.doc.Composition(); ok {
+		snap.CompositionStart = p.doc.ByteOffset(comp.Start)
+		snap.CompositionEnd = p.doc.ByteOffset(comp.End)
+	}
+	snap.ID = d.Node.ID
+	snap.Label = d.Label
+	parts := p.editorCanvas.Parts()
+	if !snap.ScrollbarID.IsZero() {
+		snap.ScrollbarID = parts.At(0)
+	}
+	if !snap.HorizontalScrollbarID.IsZero() {
+		snap.HorizontalScrollbarID = parts.At(1)
+	}
+	p.code.Paint(d.Canvas, *d.Theme, d.Rect, snap)
 }
 
 func (p *probeApp) onText(ctx window.TextInputContext) *window.TextInput {
@@ -91,7 +121,7 @@ func (p *probeApp) onKey(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{}
 	}
 	val := p.doc.String()
-	to := p.editor.Code.Move(val, p.doc.ByteOffset(p.doc.Caret()), move)
+	to := p.code.Move(val, p.doc.ByteOffset(p.doc.Caret()), move)
 	p.doc.MoveTo(p.doc.RuneIndex(to), extend)
 	return gfx.EventResult{Handled: true, Repaint: true}
 }
@@ -99,7 +129,7 @@ func (p *probeApp) onKey(event gfx.KeyEvent) gfx.EventResult {
 func (p *probeApp) view() {
 	sel := p.doc.Selection()
 	comp, composing := p.doc.Composition()
-	caretRect, caretOK := p.editor.Code.CaretBounds()
+	caretRect, caretOK := p.code.CaretBounds()
 
 	compInfo := "无"
 	if composing {
@@ -147,9 +177,9 @@ func (p *probeApp) view() {
 		ui.Divider()
 
 		// 单个原生 CodeEditor 视图
-		p.editor.Snapshot.Focused = true
-		p.editor.Snapshot.ShowCaret = true
-		codeeditor.View("ProbeEditor", p.editor).Fill()
+		p.snapshot.Focused = true
+		p.snapshot.ShowCaret = true
+		codeeditor.CanvasView("ProbeEditor", &p.editorCanvas).Fill()
 
 		ui.Divider()
 

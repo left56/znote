@@ -73,7 +73,7 @@ func main() {
 		_ = sess.ClickLabel("MainEditor")
 		a.JumpToBlock(1) // 定位到 Go 块，凸显活动块指示条
 		_ = sess.Frame()
-		a.Editor().Code.SetScrollY(0)
+		a.Code().SetScrollY(0)
 	})
 
 	// 2. 亮色主题主工作区
@@ -86,7 +86,7 @@ func main() {
 		_ = sess.ClickLabel("MainEditor")
 		a.JumpToBlock(2) // 定位到 JSON 块
 		_ = sess.Frame()
-		a.Editor().Code.SetScrollY(0)
+		a.Code().SetScrollY(0)
 	})
 
 	// 3. 查找与替换浮动栏 + 高亮匹配

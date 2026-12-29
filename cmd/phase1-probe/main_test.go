@@ -64,7 +64,7 @@ func TestPhase1ProbeBasicEditingAndIME(t *testing.T) {
 	if err := session.Frame(); err != nil {
 		t.Fatalf("刷新帧失败: %v", err)
 	}
-	rect, ok := p.editor.Code.CaretBounds()
+	rect, ok := p.code.CaretBounds()
 	if !ok || rect.Height <= 0 {
 		t.Fatalf("期望 CaretBounds 可见且高度 > 0，实际 ok=%v rect=%+v", ok, rect)
 	}

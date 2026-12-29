@@ -88,8 +88,8 @@ func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
 	a.Doc().SetSelection(text.Range{Start: 0, End: 0})
 	a.Doc().AddSelection(text.Range{Start: 2, End: 2})
 	a.syncDocumentState()
-	if a.Doc().SelectionCount() != 2 || len(a.Editor().Snapshot.ExtraCarets) != 1 {
-		t.Fatalf("多光标同步异常: count=%d extra=%d", a.Doc().SelectionCount(), len(a.Editor().Snapshot.ExtraCarets))
+	if a.Doc().SelectionCount() != 2 || len(a.Snapshot().ExtraCarets) != 1 {
+		t.Fatalf("多光标同步异常: count=%d extra=%d", a.Doc().SelectionCount(), len(a.Snapshot().ExtraCarets))
 	}
 
 	// 测试选区文本拖拽移动
@@ -142,6 +142,109 @@ func TestPersistenceSurvivesRestart(t *testing.T) {
 	}
 	if !a2.Index().Blocks[0].Collapsed {
 		t.Fatal("重启后未恢复块 0 的折叠状态")
+	}
+}
+
+func TestMousePointerPositioningDragAndCollapseSelection(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	a.SetShowSidebar(true)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧刷新失败: %v", err)
+	}
+
+	// 计算多行目标位置（包含英文行与中英混排行）的真实窗口坐标
+	val := a.Doc().String()
+	lines := strings.Split(val, "\n")
+	if len(lines) < 10 {
+		t.Fatalf("示例行数不足: %d", len(lines))
+	}
+
+	rectFor := func(runePos int) (float32, float32) {
+		a.Doc().SetSelection(text.Range{Start: runePos, End: runePos})
+		a.syncDocumentState()
+		if err := sess.Frame(); err != nil {
+			t.Fatalf("刷新帧失败: %v", err)
+		}
+		rect, ok := a.Code().CaretBounds()
+		if !ok {
+			t.Fatalf("位置 %d 的 CaretBounds 不可见", runePos)
+		}
+		return rect.X + 1, rect.Y + rect.Height/2
+	}
+
+	// 目标 1：第 10 行（"import \"fmt\""）中间位置
+	line10Start := strings.Index(val, "import \"fmt\"")
+	if line10Start < 0 {
+		t.Fatal("未找到 import \"fmt\"")
+	}
+	target1Rune := a.Doc().RuneIndex(line10Start + len("import "))
+	x1, y1 := rectFor(target1Rune)
+
+	// 目标 2：第 3 行中文行内某位置（验证多字节中文字符点击列定位准确）
+	cjkAnchor := strings.Index(val, "原")
+	if cjkAnchor < 0 {
+		t.Fatal("未找到中文测试锚点")
+	}
+	target2Rune := a.Doc().RuneIndex(cjkAnchor)
+	x2, y2 := rectFor(target2Rune)
+
+	// 先把光标移回开头，再真实点击目标 1（走完整 Viva painter.placeCaret 链路）
+	a.Doc().SetSelection(text.Range{Start: 0, End: 0})
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("重置光标帧刷新失败: %v", err)
+	}
+	if err := sess.Click(x1, y1); err != nil {
+		t.Fatalf("点击目标 1 失败: %v", err)
+	}
+	if got := a.Doc().Caret(); got != target1Rune {
+		t.Fatalf("点击英文行定位错误: got=%d want=%d", got, target1Rune)
+	}
+
+	// 真实点击中文混排行目标 2
+	if err := sess.Click(x2, y2); err != nil {
+		t.Fatalf("点击目标 2 失败: %v", err)
+	}
+	if got := a.Doc().Caret(); got != target2Rune {
+		t.Fatalf("点击中文混排行定位错误: got=%d want=%d", got, target2Rune)
+	}
+
+	// 跨行拖动选区（从 target2 到 target1）
+	if err := sess.Press(x2, y2); err != nil {
+		t.Fatalf("Press 失败: %v", err)
+	}
+	if err := sess.Move(x1, y1); err != nil {
+		t.Fatalf("Move 失败: %v", err)
+	}
+	if err := sess.Release(x1, y1); err != nil {
+		t.Fatalf("Release 失败: %v", err)
+	}
+	sel := a.Doc().Selection()
+	if sel.Start != target2Rune || sel.End != target1Rune {
+		t.Fatalf("跨行拖动选区异常: got=[%d:%d] want=[%d:%d]", sel.Start, sel.End, target2Rune, target1Rune)
+	}
+
+	// 在已有选区内单击（不拖动）：应取消选区并将光标落在点击位置
+	midRune := a.Doc().RuneIndex(strings.Index(val, "func greet"))
+	xm, ym := rectFor(midRune)
+	// 先重新恢复跨行选区，但保持编辑器在相同滚动位置
+	a.Doc().SetSelection(text.Range{Start: target2Rune, End: target1Rune})
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("恢复选区帧失败: %v", err)
+	}
+	if midRune > target2Rune && midRune < target1Rune {
+		if err := sess.Click(xm, ym); err != nil {
+			t.Fatalf("选区内单击失败: %v", err)
+		}
+		after := a.Doc().Selection()
+		if after.Start != after.End || after.Start != midRune {
+			t.Fatalf("选区内单击未正确收起并定位光标: got=[%d:%d] want=%d", after.Start, after.End, midRune)
+		}
 	}
 }
 

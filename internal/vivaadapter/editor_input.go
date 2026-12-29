@@ -148,7 +148,7 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{}
 	}
 	val := a.doc.String()
-	to := a.editor.Code.Move(val, a.doc.ByteOffset(a.doc.Caret()), move)
+	to := a.code.Move(val, a.doc.ByteOffset(a.doc.Caret()), move)
 	a.doc.MoveTo(a.doc.RuneIndex(to), extend)
 	a.syncDocumentState()
 	return gfx.EventResult{Handled: true, Repaint: true}
@@ -165,7 +165,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 
 		// 2. Alt+Click 在点击位置添加副光标
 		if event.Modifiers&gfx.ModifierAlt != 0 {
-			if off, ok := a.editor.Code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				ri := a.doc.RuneIndex(off)
 				a.doc.AddSelection(text.Range{Start: ri, End: ri})
 				a.syncDocumentState()
@@ -176,7 +176,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 		// 3. 检测是否按在已有选区内，开启编辑器内选区文本拖拽移动
 		sel := a.doc.Selection()
 		if sel.Start != sel.End && a.doc.SelectionCount() == 1 && event.Modifiers == 0 {
-			if off, ok := a.editor.Code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				sb := a.doc.ByteOffset(sel.Start)
 				eb := a.doc.ByteOffset(sel.End)
 				if off >= sb && off < eb {
@@ -202,13 +202,18 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 			a.dragTextActive = false
 			if a.dragTextMoved {
 				a.dragTextMoved = false
-				if targetOff, ok := a.editor.Code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+				if targetOff, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 					if editorcore.MoveSelectedText(a.backend, targetOff) {
 						a.markDocumentChanged()
 						a.statusNotice = "已移动选中文本"
 						return gfx.EventResult{Handled: true, Repaint: true}
 					}
 				}
+			} else if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+				// 选区内单击但未发生拖动：收起选区并将光标落在点击位置。
+				ri := a.doc.RuneIndex(off)
+				a.doc.SetSelection(text.Range{Start: ri, End: ri})
+				a.syncDocumentState()
 			}
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}

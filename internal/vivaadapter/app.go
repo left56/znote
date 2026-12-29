@@ -33,9 +33,11 @@ type App struct {
 	theme     gfx.Theme
 	darkTheme bool
 
-	doc     *text.Editor
-	backend *VivaTextBackend
-	editor  *codeeditor.Editor
+	doc          *text.Editor
+	backend      *VivaTextBackend
+	code         components.CodeEditor
+	snapshot     components.CodeEditorSnapshot
+	editorCanvas codeeditor.Canvas
 
 	index        *blockengine.DocumentIndex
 	activeBlock  int
@@ -128,23 +130,11 @@ func NewApp(opts Options) (*App, error) {
 	doc.SetSavePoint()
 	backend := NewVivaTextBackend(doc)
 
-	ed := codeeditor.New(doc)
-	ed.Snapshot.LineNumbers = true
-	ed.Snapshot.CurrentLine = true
-	ed.Snapshot.MatchBrackets = true
-	ed.Snapshot.FoldGutter = true
-	ed.Snapshot.ShowCaret = true
-	ed.Snapshot.ScrollbarID = codeeditor.Shown
-	ed.Snapshot.HorizontalScrollbarID = codeeditor.Shown
-	ed.Snapshot.Wrap = viewState.Wrap
-	ed.Snapshot.TabWidth = 4
-
 	a := &App{
 		theme:          makeTheme(viewState.DarkTheme),
 		darkTheme:      viewState.DarkTheme,
 		doc:            doc,
 		backend:        backend,
-		editor:         ed,
 		cursorMem:      blockengine.NewBlockCursorMemory(),
 		findBar:        &codeeditor.FindBar{},
 		foldLineByID:   make(map[gfx.ID]int),
@@ -155,6 +145,17 @@ func NewApp(opts Options) (*App, error) {
 		lastSample:     selectedSample,
 		store:          store,
 		saveState:      "已保存",
+		snapshot: components.CodeEditorSnapshot{
+			LineNumbers:           true,
+			CurrentLine:           true,
+			MatchBrackets:         true,
+			FoldGutter:            true,
+			ShowCaret:             true,
+			ScrollbarID:           codeeditor.Shown,
+			HorizontalScrollbarID: codeeditor.Shown,
+			Wrap:                  viewState.Wrap,
+			TabWidth:              4,
+		},
 	}
 
 	if loaded.Recovered {
@@ -162,11 +163,17 @@ func NewApp(opts Options) (*App, error) {
 		a.statusNotice = "检测到上次异常退出，已自动恢复未保存内容"
 	}
 
-	ed.Key = a.onEditorKey
-	ed.Pointer = a.onEditorPointer
-	ed.Text = a.onEditorText
-	ed.Snapshot.HighlightLine = a.highlightLine
-	ed.Snapshot.Decorations = &a.decorations
+	// 绕过 Viva ui/codeeditor.View 命中顺序缺陷：
+	// 外层 Canvas Role 保持 RoleGroup，使 interaction.TextInputHit 跳过外层 Slot 命中，
+	// 精确命中 components.CodeEditor.Paint 内部发出的带 Placement、Multiline 与透明 TextColor 的 Hit。
+	a.editorCanvas.Role = gfx.RoleGroup
+	a.editorCanvas.Draw = a.drawEditor
+	a.editorCanvas.Key = a.onEditorKey
+	a.editorCanvas.Pointer = a.routeEditorPointer
+	a.editorCanvas.Scroll = a.routeEditorScroll
+	a.editorCanvas.Text = a.onEditorText
+	a.snapshot.HighlightLine = a.highlightLine
+	a.snapshot.Decorations = &a.decorations
 
 	a.findBar.Key = a.onFindKey
 	a.findBar.Pointer = a.onFindPointer
@@ -215,8 +222,47 @@ func (a *App) Theme() *gfx.Theme { return &a.theme }
 // Doc 返回底层 *text.Editor（供测试与探针读取状态）。
 func (a *App) Doc() *text.Editor { return a.doc }
 
-// Editor 返回 Viva codeeditor.Editor 控件引用。
-func (a *App) Editor() *codeeditor.Editor { return a.editor }
+// Code 返回底层 components.CodeEditor 视图组件（供测试与滚动控制）。
+func (a *App) Code() *components.CodeEditor { return &a.code }
+
+// Snapshot 返回当前编辑器展示快照指针（供测试核查同步状态）。
+func (a *App) Snapshot() *components.CodeEditorSnapshot { return &a.snapshot }
+
+// drawEditor 将 text.Editor 的最新状态同步到快照后交由 components.CodeEditor 绘制。
+func (a *App) drawEditor(d *ui.DrawContext) {
+	snapshot := a.snapshot
+	snapshot.Value = a.doc.String()
+	snapshot.Caret = a.doc.ByteOffset(a.doc.Caret())
+	selection := a.doc.Selection()
+	snapshot.SelectionStart = a.doc.ByteOffset(selection.Start)
+	snapshot.SelectionEnd = a.doc.ByteOffset(selection.End)
+	snapshot.CompositionStart, snapshot.CompositionEnd = 0, 0
+	if composition, ok := a.doc.Composition(); ok {
+		snapshot.CompositionStart = a.doc.ByteOffset(composition.Start)
+		snapshot.CompositionEnd = a.doc.ByteOffset(composition.End)
+	}
+	snapshot.ID = d.Node.ID
+	snapshot.Label = d.Label
+	parts := a.editorCanvas.Parts()
+	if !snapshot.ScrollbarID.IsZero() {
+		snapshot.ScrollbarID = parts.At(0)
+	}
+	if !snapshot.HorizontalScrollbarID.IsZero() {
+		snapshot.HorizontalScrollbarID = parts.At(1)
+	}
+	a.code.Paint(d.Canvas, *d.Theme, d.Rect, snapshot)
+}
+
+func (a *App) routeEditorPointer(event gfx.PointerEvent) gfx.EventResult {
+	if result := a.code.Pointer(event); result.Handled {
+		return result
+	}
+	return a.onEditorPointer(event)
+}
+
+func (a *App) routeEditorScroll(event gfx.ScrollEvent) gfx.EventResult {
+	return a.code.Scroll(event)
+}
 
 // Index 返回当前文档的块索引。
 func (a *App) Index() *blockengine.DocumentIndex { return a.index }
@@ -242,7 +288,7 @@ func (a *App) SetShowDiagnostics(show bool) {
 // SetWrap 设置是否启用自动折行。
 func (a *App) SetWrap(wrap bool) {
 	a.wrap = wrap
-	a.editor.Snapshot.Wrap = wrap
+	a.snapshot.Wrap = wrap
 	a.scheduleAutosave()
 }
 
@@ -454,7 +500,7 @@ func (a *App) exportViewState() persistence.ViewState {
 	}
 	return persistence.ViewState{
 		CursorByteOffset: a.doc.ByteOffset(a.doc.Caret()),
-		ScrollY:          a.editor.Code.ScrollY(),
+		ScrollY:          a.code.ScrollY(),
 		FoldedBlockIDs:   a.index.FoldedBlockIDs(),
 		FoldedLines:      foldedLines,
 		BlockCursors:     a.cursorMem.Export(),
@@ -512,17 +558,17 @@ func (a *App) syncDocumentState() {
 				Offset: a.doc.ByteOffset(sel.End),
 			})
 		}
-		a.editor.Snapshot.SelectionRanges = a.selSpanBuf
-		a.editor.Snapshot.ExtraCarets = a.extraCarets
+		a.snapshot.SelectionRanges = a.selSpanBuf
+		a.snapshot.ExtraCarets = a.extraCarets
 	} else {
-		a.editor.Snapshot.SelectionRanges = nil
-		a.editor.Snapshot.ExtraCarets = nil
+		a.snapshot.SelectionRanges = nil
+		a.snapshot.ExtraCarets = nil
 	}
 
 	a.syncFoldState()
 	a.syncDecorations()
 	a.syncFindState()
-	a.editor.Snapshot.Wrap = a.wrap
+	a.snapshot.Wrap = a.wrap
 }
 
 func (a *App) syncFoldState() {
@@ -571,7 +617,7 @@ func (a *App) syncFoldState() {
 	}
 
 	clear(a.foldLineByID)
-	parts := a.editor.Parts()
+	parts := a.editorCanvas.Parts()
 	folded, markers := a.foldState.Snapshot("折叠", "展开", func(line int) gfx.ID {
 		if parts.IsZero() {
 			return gfx.ID{}
@@ -588,8 +634,8 @@ func (a *App) syncFoldState() {
 		a.foldLineByID[id] = line
 		return id
 	})
-	a.editor.Snapshot.FoldedLines = folded
-	a.editor.Snapshot.FoldMarkers = markers
+	a.snapshot.FoldedLines = folded
+	a.snapshot.FoldMarkers = markers
 }
 
 // syncDecorations 在 gutter 最左侧绘制块边界指示条：
@@ -645,18 +691,18 @@ func (a *App) syncDecorations() {
 
 func (a *App) syncFindState() {
 	if !a.showFind {
-		a.editor.Snapshot.Marks = nil
-		a.editor.Snapshot.CurrentMark = text.Span{}
+		a.snapshot.Marks = nil
+		a.snapshot.CurrentMark = text.Span{}
 		return
 	}
 	a.findSession.Update(a.doc.String())
 	matches := a.findSession.Matches()
-	a.editor.Snapshot.Marks = matches
+	a.snapshot.Marks = matches
 	cur, total := a.findSession.Position(a.doc)
 	if cur > 0 && cur <= len(matches) {
-		a.editor.Snapshot.CurrentMark = matches[cur-1]
+		a.snapshot.CurrentMark = matches[cur-1]
 	} else {
-		a.editor.Snapshot.CurrentMark = text.Span{}
+		a.snapshot.CurrentMark = text.Span{}
 	}
 
 	status := ""
@@ -755,8 +801,8 @@ func (a *App) View() {
 					})
 					ui.Divider()
 				}
-				a.editor.Snapshot.ShowCaret = true
-				codeeditor.View("MainEditor", a.editor).Fill()
+				a.snapshot.ShowCaret = true
+				codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
 			})
 
 			if a.showDiagnostics {

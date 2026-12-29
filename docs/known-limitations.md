@@ -17,8 +17,8 @@
 3. **macOS IME 候选窗定位、组合态覆盖层与子句下划线缺陷**
    - 位置：`internal/platform/darwin/native.m` 的 `firstRectForCharacterRange:` 在 `_textPlaced` 模式下直接返回整个光标矩形 `_textCaretFrame`，未按传入 `range` 计算组合文本内具体子句的精确坐标。
    - `validAttributesForMarkedText` 返回空数组 `@[]`，不支持区分“已选候选子句 / 未转化子句”的多段粗细或颜色下划线（`CodeEditor` 仅绘制统一 1px 底部细线）。
-   - **实测视觉 Bug（见 `docs/screenshots/05-cjk-unicode-ime.png`）**：即使 `CodeEditor` 设置了 `HideNativeOverlays: true` 且 `TextColor` 为透明，在 macOS Metal 离屏渲染的 IME 组合态下，原生单行 `TextInput` 覆盖层仍将整段文本以白色叠加绘制在第 16 行位置上（覆盖了下方 `zhongwen_shuru` 组合态文本）。
-   - **Emoji 与罕见汉字字形渲染局限（同图实测可见）**：ZWJ 家庭序列 `👨‍👩‍👧‍👦` 被拆分为 4 个独立头像渲染；国旗 `🇨🇳` 渲染为黑白方框 `CN`；Ext-B 汉字 `𠀀` 缺少字形回退显示为缺字框（`𠮷` 与 `𪚥` 正常显示）。
+   - **已定位并绕过的上游 Bug（`ui/codeeditor.View` + `interaction.TextInputHit`）**：`ui/codeeditor.View` 将外层 `Slot` 的 `Role` 设为 `gfx.RoleTextField`（`Placement=nil`、不透明 `TextColor`、`HideNativeOverlays=false`），而 `internal/interaction/text.go` 从前向后遍历 `canvas.hits`，抢先返回了外层 Hit #1，导致鼠标定位错位、IME 候选窗丢失 `CaretBounds`、以及组合态出现白色单行覆盖层。**本 POC 已改用 `codeeditor.CanvasView`（`Role: gfx.RoleGroup`）零侵入绕过**，重新生成的 `05-cjk-unicode-ime.png` 已确认白色覆盖层彻底消失。
+   - **Emoji 与罕见汉字字形渲染局限（`05-cjk-unicode-ime.png` 实测可见）**：ZWJ 家庭序列 `👨‍👩‍👧‍👦` 被拆分为 4 个独立头像渲染；国旗 `🇨🇳` 渲染为黑白方框 `CN`；Ext-B 汉字 `𠀀` 缺少字形回退显示为缺字框（`𠮷` 与 `𪚥` 正常显示）。
 
 4. **缺乏原生文本拖拽（编辑器内与跨应用）**
    - Viva 仅内置文件拖拽（`OnFileDrop`），`CodeEditor` 未内置选中文本拖拽。

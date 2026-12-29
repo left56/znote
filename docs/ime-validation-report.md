@@ -22,12 +22,11 @@
 | 9 | 中英混排定位与点击 | 通过 | `CaretBounds()` -> `OffsetAt()` 往返坐标反算有效；等宽双格对齐正确。 | 鼠标拖动选中混排文本时的视觉流畅度。 |
 | 10 | 多光标下 IME 行为 | **不支持（已证实限制）** | `TestIMEMultiCursorLimitationDocumented` 证实：`text.Editor.SetMarkedText()` 在进入组合态时会显式调用 `clearSecondary()`，3 个光标退化为 1 个光标。 | 确认此限制是否满足产品预期，或需要上游改进。 |
 
-## 2. 实测发现的重大视觉问题（截图证据）
+## 2. 已定位并修复的上游组合态覆盖层 Bug（截图验证）
 
-在 [05-cjk-unicode-ime.png](file:///Users/zln/Projects/left56/znote/docs/screenshots/05-cjk-unicode-ime.png) 中直接观察到：
-
-- 当多行 `CodeEditor` 处于 IME 组合态时，尽管已配置 `HideNativeOverlays: true` 且 `TextColor` 为透明，Viva 的原生单行 `TextInput` 渲染层仍将文档开头内容以**白色单行文字叠加绘制在当前组合行位置**，严重遮挡了 `zhongwen_shuru` 组合态下划线。
-- 根因定位方向：`headless/convert.go` / `internal/platform/darwin/native.m` 在绘制 `TextInput` 覆盖层时未在 `hide_native_overlays` + `alpha==0` 组合下完全跳过文字纹理叠加。建议在**真机桌面窗口** (`./bin/znote --sample cjk-ime`) 中同步复核该现象是否仅限于 `vivahead` 离屏渲染还是同样影响真实 Metal 窗口！
+- **初版问题**：使用 Viva 官方 `ui/codeeditor.View` 时，[05-cjk-unicode-ime.png](file:///Users/zln/Projects/left56/znote/docs/screenshots/05-cjk-unicode-ime.png) 曾出现白色单行文本覆盖层严重遮挡第 16 行 `zhongwen_shuru` 组合下划线，同时鼠标点击/拖动定位也退化为单行比例字体计算。
+- **真实根因**：`ui/codeeditor.View` 在 `base/paint.go` 中先发出外层 `RoleTextField` 的 Hit #1（`Placement=nil`、`TextColor=theme.Foreground`、`HideNativeOverlays=false`），而 `internal/interaction/text.go` 的 `TextInputHit` 从前向后遍历 `canvas.hits`，抢先返回了 Hit #1，跳过 `CodeEditor.Paint` 发出的真正 Hit #2（带 `Placement`、`Multiline=true`、透明 `TextColor` 与 `HideNativeOverlays=true`）。
+- **修复与验证**：改用 `codeeditor.CanvasView` 并保持外层 `Role: gfx.RoleGroup`，零侵入绕过该缺陷。重新运行 `TestMousePointerPositioningDragAndCollapseSelection`（验证英文行点击、中文混排行点击、跨行拖动选区、选区内单击收起光标）全部通过；重新生成的 [05-cjk-unicode-ime.png](file:///Users/zln/Projects/left56/znote/docs/screenshots/05-cjk-unicode-ime.png) 已确认白色覆盖层彻底消失，组合态下划线显示清晰。
 
 ## 3. macOS `NSTextInputClient` 源码审查摘要
 

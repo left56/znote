@@ -68,12 +68,12 @@ func TestIMECompositionPositioningAndCommit(t *testing.T) {
 	if err := sess.Frame(); err != nil {
 		t.Fatalf("组合态帧刷新失败: %v", err)
 	}
-	rect, visible := a.Editor().Code.CaretBounds()
+	rect, visible := a.Code().CaretBounds()
 	if !visible || rect.Height <= 0 {
 		t.Fatalf("组合态 CaretBounds 不可见: visible=%v rect=%+v", visible, rect)
 	}
-	if a.Editor().Snapshot.CompositionEnd <= a.Editor().Snapshot.CompositionStart {
-		// ui/codeeditor.Editor.draw() 在绘制时从 Document 复制组合区间，这里验证底层状态与快照一致
+	if a.Snapshot().CompositionEnd <= a.Snapshot().CompositionStart {
+		// drawEditor 在绘制时从 Doc 复制组合区间，这里验证底层状态与快照一致
 		if _, composing := a.Doc().Composition(); !composing {
 			t.Fatal("期望文档处于组合态")
 		}
@@ -174,11 +174,11 @@ func TestIMEMultilineSupplementaryUnicodeAndMixedMetrics(t *testing.T) {
 	if err := sess.Frame(); err != nil {
 		t.Fatalf("帧刷新失败: %v", err)
 	}
-	caretRect, ok := a.Editor().Code.CaretBounds()
+	caretRect, ok := a.Code().CaretBounds()
 	if !ok {
 		t.Fatal("期望初始 CaretBounds 可见")
 	}
-	if _, hitOK := a.Editor().Code.OffsetAt(gfx.Point{X: caretRect.X, Y: caretRect.Y}); !hitOK {
+	if _, hitOK := a.Code().OffsetAt(gfx.Point{X: caretRect.X, Y: caretRect.Y}); !hitOK {
 		t.Fatal("OffsetAt 无法根据 CaretBounds 坐标反算偏移")
 	}
 }

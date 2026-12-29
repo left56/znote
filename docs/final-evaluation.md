@@ -27,7 +27,7 @@ Viva UI 的**架构质量、原生渲染性能、启动速度、轻量级资源�
 
 ### C. 必须由 Viva 上游修改（应用层无法彻底绕过）
 1. **折叠态增量重排（`refit`）**：`components/code_editor_layout.go` 在 `len(editor.folds) > 0` 时直接放弃增量重排，实测导致输入延迟劣化 **2.2x ~ 3.5x**（1 MB 含折叠 `18.01 ms`，10 MB 含折叠 `180.43 ms`）。
-2. **IME 组合态原生覆盖层 Bug**：在 `05-cjk-unicode-ime.png` 中已捕获到 `HideNativeOverlays: true` 下仍叠绘白色单行文本的视觉 Bug，需在真机复核并由上游修复。
+2. **`ui/codeeditor.View` + `interaction.TextInputHit` 命中顺序 Bug（POC 已零侵入绕过，仍应提报上游）**：官方 `ui/codeeditor.View` 会使外层 `RoleTextField` 命中抢占内层带 `Placement` 的真实编辑器命中，导致鼠标定位偏差、IME 候选窗失位以及组合态白色覆盖层重叠。POC 已通过 `codeeditor.CanvasView(Role: gfx.RoleGroup)` 彻底绕过并通过截图与点击回归测试验证，但上游仍应修复 `TextInputHit` 或 `ui/codeeditor.View`。
 3. **IME 子句级定位、多段下划线与多光标兼容**：`firstRectForCharacterRange` 精确逐子句定位、`validAttributesForMarkedText` 下划线样式、以及 `SetMarkedText` 保留副光标能力。
 4. **Emoji ZWJ / 国旗 / Ext-B 字形回退**：确保等宽网格渲染器对复合 Emoji 与补充平面汉字的正确字形选择。
 5. **10 MB 级大文档架构**：当前基于线性切片的 `runeStore` 与 `rows` 在 10 MB 下内存放大 5.4 倍（`53.75 MB`）且无折叠按键需 `51.67 ms`，若目标支持超大日志/文件，需上游演进为 Piece Table / Rope 或由产品限定单缓冲区合理上限。
