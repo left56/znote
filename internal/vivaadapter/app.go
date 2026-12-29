@@ -2,9 +2,11 @@ package vivaadapter
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/left56/znote/internal/bench"
 	"github.com/left56/znote/internal/blockengine"
@@ -13,6 +15,7 @@ import (
 	"github.com/left56/znote/internal/mathblock"
 	"github.com/left56/znote/internal/persistence"
 	"github.com/left56/znote/internal/samples"
+	vivaapp "github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
@@ -45,6 +48,20 @@ type mathCacheEntry struct {
 	results []mathblock.LineResult
 }
 
+// MathPillInfo 描述单个已渲染的 Math Block 行内可点击结果胶囊（供测试与交互检查）。
+type MathPillInfo struct {
+	DocLine  int
+	Rect     gfx.Rect
+	CopyText string
+}
+
+type mathPillHit struct {
+	id       gfx.ID
+	docLine  int
+	rect     gfx.Rect
+	copyText string
+}
+
 // App 持有 znote 编辑器的完整应用状态与 Viva UI 适配器。
 type App struct {
 	theme     gfx.Theme
@@ -73,8 +90,17 @@ type App struct {
 	showFind      bool
 	findReplacing bool
 
-	// Math Block 求值缓存（按块 ID 索引）
-	mathCache map[string]mathCacheEntry
+	// Math Block 求值缓存与行内可点击结果按钮热区
+	mathCache      map[string]mathCacheEntry
+	mathPills      []mathPillHit
+	mathPillByID   map[gfx.ID]mathPillHit
+	copiedMathLine int
+	copiedMathAt   time.Time
+	clipboardWrite func(string) error
+
+	// 焦点与空块两阶段全选状态
+	editorFocused         bool
+	emptyBlockSelectArmed string
 
 	// 折叠与装饰
 	foldState    components.CodeEditorFoldState
@@ -166,6 +192,9 @@ func NewApp(opts Options) (*App, error) {
 		findBar:        &codeeditor.FindBar{},
 		findScope:      FindScopeCurrentBlock,
 		mathCache:      make(map[string]mathCacheEntry),
+		mathPillByID:   make(map[gfx.ID]mathPillHit),
+		copiedMathLine: -1,
+		clipboardWrite: vivaapp.SetClipboardText,
 		foldLineByID:   make(map[gfx.ID]int),
 		showSidebar:    viewState.ShowSidebar,
 		wrap:           viewState.Wrap,
@@ -279,6 +308,7 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 	if !snapshot.HorizontalScrollbarID.IsZero() {
 		snapshot.HorizontalScrollbarID = parts.At(1)
 	}
+	a.editorFocused = d.Canvas != nil && d.Canvas.Focused() == d.Node.ID
 	a.code.Paint(d.Canvas, *d.Theme, d.Rect, snapshot)
 	a.paintBlockOverlays(d, snapshot)
 }
@@ -286,8 +316,10 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 // paintBlockOverlays 在编辑器画布之上绘制：
 // 1. 非激活块的整宽柔和降对比度遮罩，使激活块与非激活块边界一目了然；
 // 2. 隐藏 ∞∞∞<lang> 分隔符原文本，仅绘制横贯水平分隔线（不展示块类型）；
-// 3. 为 Math Block 的每行在右侧实时绘制 "= 计算结果"。
+// 3. 为 Math Block 的每行紧跟文本末尾绘制可点击快速复制的翠绿结果胶囊按钮。
 func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
+	a.mathPills = a.mathPills[:0]
+	clear(a.mathPillByID)
 	if a.index == nil || len(a.index.Blocks) == 0 || d.Canvas == nil {
 		return
 	}
@@ -312,9 +344,21 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	}
 	decorWidth := a.decorations.GutterWidth
 	foldLane := float32(16)
+	numberLane := float32(0)
+	if snapshot.LineNumbers {
+		lines := max(a.code.LineCount(), len(a.index.LineStarts))
+		numberLane = float32(max(countDecimalDigits(lines), 2)+2) * cellWidth
+	}
 	inset := theme.Metrics.TextInsetX()
 	maskStartX := bounds.X + inset + decorWidth + foldLane + 1
 	maskWidth := max(0, bounds.X+bounds.Width-barWidth-1-maskStartX)
+	contentX := bounds.X + inset + decorWidth + foldLane + numberLane
+	textOriginX := contentX - a.code.ScrollX()
+	tabWidth := snapshot.TabWidth
+	if tabWidth <= 0 {
+		tabWidth = 4
+	}
+	parts := a.editorCanvas.Parts()
 	if maskWidth <= 0 || contentH <= 0 {
 		return
 	}
@@ -443,45 +487,165 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			}
 		}
 
-		// 3. Math Block 右侧实时计算结果渲染
+		// 3. Math Block 行内跟随文本的可点击快速复制结果胶囊按钮
 		if b.Language == blockengine.LangMath && !b.Collapsed && b.ContentStart < b.ContentEnd {
 			results := a.evalMathBlock(b)
-			resultColor := mathResultColor(a.darkTheme, isActive)
-			rightEdge := bounds.X + bounds.Width - barWidth - 16
+			val := a.index.Text
+			rightEdge := bounds.X + bounds.Width - barWidth - 12
+			now := time.Now()
 			for _, res := range results {
 				if !res.HasValue {
 					continue
 				}
 				docLine := b.ContentStartLine + res.LineIndex
-				if docLine < firstVisLine || docLine > lastVisLine {
+				if docLine < firstVisLine || docLine > lastVisLine || docLine < 0 || docLine >= len(a.index.LineStarts) {
 					continue
 				}
-				yRow, ok := lineTopY(docLine)
-				if !ok || yRow+lineHeight <= contentY || yRow >= contentY+contentH {
+				lineStartB := a.index.LineStarts[docLine]
+				lineEndB := len(val)
+				if docLine+1 < len(a.index.LineStarts) {
+					lineEndB = max(lineStartB, a.index.LineStarts[docLine+1]-1)
+				}
+				if lineEndB > lineStartB && val[lineEndB-1] == '\r' {
+					lineEndB--
+				}
+				yStartDoc, okS := a.code.YAtOffset(lineStartB)
+				if !okS {
 					continue
 				}
-				label := "= " + res.Formatted
-				labelW := canvas.TextWidthWeight(label, size*0.92, gfx.WeightMedium) + 12
-				labelH := max(16, cellHeight)
-				labelX := rightEdge - labelW
-				labelY := yRow + (lineHeight-labelH)/2
-				if labelX > maskStartX+60 {
-					pillBg := theme.Card
-					if !isActive {
-						pillBg.Alpha *= 0.6
+				// Viva 的 YAtOffset 在行尾字节处按 fraction=1 会返回下一行顶部，
+				// 因此使用行内最后一个 rune 起始偏移并向下取整到行高，精确取得末折行顶部 Y。
+				yEndRowDoc := yStartDoc
+				if lineEndB > lineStartB {
+					_, lastSize := utf8.DecodeLastRuneInString(val[lineStartB:lineEndB])
+					lastRuneB := max(lineStartB, lineEndB-lastSize)
+					if ye, okE := a.code.YAtOffset(lastRuneB); okE {
+						yEndRowDoc = float32(math.Floor(float64(ye/lineHeight+1e-4))) * lineHeight
 					}
-					canvas.Rounded(gfx.Rect{X: labelX, Y: labelY, Width: labelW, Height: labelH}, 3, pillBg)
-					canvas.LabelCenter(label, gfx.Rect{X: labelX, Y: labelY, Width: labelW, Height: labelH}, gfx.TextStyle{
-						Size:     size * 0.92,
-						Weight:   gfx.WeightMedium,
-						Color:    resultColor,
-						Mono:     true,
-						MonoFace: snapshot.MonoFace,
+				}
+				yRow := contentY + yEndRowDoc - scrollY
+				if yRow+lineHeight <= contentY || yRow >= contentY+contentH {
+					continue
+				}
+
+				// 计算末行视觉宽度（自动折行时仅测量最后一个折行片段）
+				segStartB := lineStartB
+				if yEndRowDoc > yStartDoc+lineHeight*0.5 {
+					if off, okOff := a.code.OffsetAt(gfx.Point{X: contentX + 1, Y: yRow + lineHeight/2}); okOff && off > lineStartB && off <= lineEndB {
+						segStartB = off
+					}
+				}
+				cells := lineDisplayCells(val[segStartB:lineEndB], tabWidth)
+				lineEndX := textOriginX + float32(cells)*cellWidth
+
+				copied := a.copiedMathLine == docLine && now.Sub(a.copiedMathAt) < 1200*time.Millisecond
+				label := res.Formatted
+				if copied {
+					label = "✓ " + res.Formatted
+				}
+				pillStyle := gfx.TextStyle{
+					Size:     max(10, size*0.9),
+					Weight:   gfx.WeightMedium,
+					Mono:     true,
+					MonoFace: snapshot.MonoFace,
+				}
+				pillH := max(16, cellHeight)
+				pillW := max(canvas.TextWidthStyle(label, pillStyle)+14, 24)
+				pillX := lineEndX + 10
+				if pillX+pillW > rightEdge {
+					pillX = max(contentX, rightEdge-pillW)
+				}
+				pillY := yRow + (lineHeight-pillH)/2
+				pillRect := gfx.Rect{X: pillX, Y: pillY, Width: pillW, Height: pillH}
+
+				var pillID gfx.ID
+				if !parts.IsZero() {
+					pillID = parts.At(1_000_000 + docLine)
+				}
+				st := canvas.StateOf(pillID)
+				bg, fg := mathPillColors(a.darkTheme, isActive, st.Hovered, st.Pressed, copied)
+				pillStyle.Color = fg
+
+				canvas.Rounded(pillRect, 4, bg)
+				canvas.LabelCenter(label, pillRect, pillStyle)
+				if !pillID.IsZero() {
+					canvas.HitWithOptions(pillID, pillRect, "复制计算结果 "+res.Formatted, gfx.HitOptions{
+						Role:      gfx.RoleButton,
+						Cursor:    gfx.PointerCursorHand,
+						SkipFocus: true,
 					})
+				}
+				hit := mathPillHit{
+					id:       pillID,
+					docLine:  docLine,
+					rect:     pillRect,
+					copyText: res.Formatted,
+				}
+				a.mathPills = append(a.mathPills, hit)
+				if !pillID.IsZero() {
+					a.mathPillByID[pillID] = hit
 				}
 			}
 		}
 	}
+}
+
+func countDecimalDigits(n int) int {
+	if n < 10 {
+		return 1
+	}
+	d := 0
+	for n > 0 {
+		n /= 10
+		d++
+	}
+	return d
+}
+
+// lineDisplayCells 使用与 Viva CodeEditor 一致的 text.CellWidth 计算字符串占用的等宽格数。
+func lineDisplayCells(s string, tabWidth int) int {
+	if tabWidth <= 0 {
+		tabWidth = 4
+	}
+	col := 0
+	for _, r := range s {
+		if r == '\t' {
+			col += tabWidth - (col % tabWidth)
+			continue
+		}
+		col += text.CellWidth(r)
+	}
+	return col
+}
+
+// SetClipboardWriter 注入自定义剪贴板写入回调（供单元测试断言复制结果）。
+func (a *App) SetClipboardWriter(fn func(string) error) {
+	a.clipboardWrite = fn
+}
+
+// MathPills 返回最近一帧渲染出的 Math Block 可点击结果胶囊列表。
+func (a *App) MathPills() []MathPillInfo {
+	out := make([]MathPillInfo, len(a.mathPills))
+	for i, p := range a.mathPills {
+		out[i] = MathPillInfo{
+			DocLine:  p.docLine,
+			Rect:     p.rect,
+			CopyText: p.copyText,
+		}
+	}
+	return out
+}
+
+func (a *App) copyMathPill(pill mathPillHit) {
+	if a.clipboardWrite != nil {
+		if err := a.clipboardWrite(pill.copyText); err != nil {
+			a.statusNotice = "复制失败: " + err.Error()
+			return
+		}
+	}
+	a.copiedMathLine = pill.docLine
+	a.copiedMathAt = time.Now()
+	a.statusNotice = "已复制计算结果: " + pill.copyText
 }
 
 func (a *App) evalMathBlock(b blockengine.Block) []mathblock.LineResult {
@@ -718,7 +882,62 @@ func (a *App) DetectActiveBlockLanguage() string {
 	return detected
 }
 
-// FormatActiveBlock 格式化当前活动块正文。
+// SelectAll 执行两阶段全选：
+// 首次全选仅选中当前激活块正文；若当前块已全选（或空块连按两次），再次全选则选中全文。
+func (a *App) SelectAll() bool {
+	fullEndR := a.doc.RuneCount()
+	if a.index == nil || len(a.index.Blocks) == 0 || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		a.doc.SetSelection(text.Range{Start: 0, End: fullEndR})
+		a.emptyBlockSelectArmed = ""
+		a.syncDocumentState()
+		return true
+	}
+
+	b := a.index.Blocks[a.activeBlock]
+	blockStartR := a.doc.RuneIndex(b.ContentStart)
+	blockEndR := a.doc.RuneIndex(b.ContentEnd)
+	sel := a.doc.Selection()
+	single := a.doc.SelectionCount() == 1
+
+	// 已全文选中则保持全文选中。
+	if single && sel.Start == 0 && sel.End == fullEndR && fullEndR > 0 {
+		a.emptyBlockSelectArmed = ""
+		return true
+	}
+
+	// 非空块已全选当前块 -> 第二次升级为全文选中。
+	if single && blockStartR < blockEndR && sel.Start == blockStartR && sel.End == blockEndR {
+		a.doc.SetSelection(text.Range{Start: 0, End: fullEndR})
+		a.emptyBlockSelectArmed = ""
+		a.statusNotice = "已全选全文"
+		a.syncDocumentState()
+		return true
+	}
+
+	// 空块第一次全选记录 armed 状态，第二次再升级为全文选中。
+	if single && blockStartR == blockEndR {
+		if a.emptyBlockSelectArmed == b.ID && sel.Start == blockStartR && sel.End == blockEndR {
+			a.doc.SetSelection(text.Range{Start: 0, End: fullEndR})
+			a.emptyBlockSelectArmed = ""
+			a.statusNotice = "已全选全文"
+		} else {
+			a.doc.SetSelection(text.Range{Start: blockStartR, End: blockEndR})
+			a.emptyBlockSelectArmed = b.ID
+			a.statusNotice = "当前块为空（再按一次全选全文）"
+		}
+		a.syncDocumentState()
+		return true
+	}
+
+	// 首次全选：仅选中当前激活块正文。
+	a.doc.SetSelection(text.Range{Start: blockStartR, End: blockEndR})
+	a.emptyBlockSelectArmed = ""
+	a.statusNotice = "已全选当前块（再按一次全选全文）"
+	a.syncDocumentState()
+	return true
+}
+
+// FormatActiveBlock 格式化当前活动块正文（仅影响当前块，绝不改动其他块或分隔符）。
 func (a *App) FormatActiveBlock() {
 	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
 		return
@@ -734,9 +953,17 @@ func (a *App) FormatActiveBlock() {
 		a.statusNotice = "无需格式化"
 		return
 	}
+	relCaret := a.doc.ByteOffset(a.doc.Caret()) - b.ContentStart
+	if relCaret < 0 {
+		relCaret = 0
+	}
+	a.doc.ClearSecondarySelections()
 	sr := a.doc.RuneIndex(b.ContentStart)
 	er := a.doc.RuneIndex(b.ContentEnd)
 	a.doc.ReplaceRange(text.Range{Start: sr, End: er}, formatted)
+	newCaretB := b.ContentStart + min(relCaret, len(formatted))
+	newCaretR := a.doc.RuneIndex(newCaretB)
+	a.doc.SetSelection(text.Range{Start: newCaretR, End: newCaretR})
 	a.markDocumentChanged()
 	a.statusNotice = "已格式化当前块"
 }
@@ -853,6 +1080,7 @@ func (a *App) scheduleAutosave() {
 func (a *App) markDocumentChanged() {
 	start := time.Now()
 	a.saveState = "未保存"
+	a.emptyBlockSelectArmed = ""
 	a.syncDocumentState()
 	a.lastEditMs = float64(time.Since(start).Microseconds()) / 1000.0
 	a.scheduleAutosave()
@@ -870,6 +1098,9 @@ func (a *App) syncDocumentState() {
 
 	caretByte := a.doc.ByteOffset(a.doc.Caret())
 	if b, idx := a.index.BlockAtOffset(caretByte); b != nil {
+		if a.emptyBlockSelectArmed != "" && a.emptyBlockSelectArmed != b.ID {
+			a.emptyBlockSelectArmed = ""
+		}
 		a.activeBlock = idx
 		a.selectedLang = b.Language
 		a.cursorMem.Save(b, caretByte)

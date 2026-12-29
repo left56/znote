@@ -15,11 +15,14 @@ import (
 )
 
 // onEditorText 向 Viva 原生文本服务提供当前文档编辑接口。
-// 多选区模式下通过 CopyOverride 拼接各选区文本，并通过 Paste 回调支持按行分发粘贴。
+// - 多选区模式：通过 CopyOverride 拼接各选区文本，并通过 Paste 支持等行分发粘贴；
+// - 跨块单选区：通过 CopyOverride 调用 blockengine.ExtractCopyText 补齐起始块语言头；
+// - 跨块粘贴：通过 Paste 调用 blockengine.PlanCrossBlockPaste 保留多块结构。
 func (a *App) onEditorText(_ window.TextInputContext) *window.TextInput {
 	input := &window.TextInput{
 		Editor:             a.doc,
 		HideNativeOverlays: true,
+		Paste:              a.handleEditorPaste,
 	}
 	if a.doc.SelectionCount() > 1 {
 		input.CopyOverride = true
@@ -32,9 +35,78 @@ func (a *App) onEditorText(_ window.TextInputContext) *window.TextInput {
 			}
 			return false
 		}
-		input.Paste = a.handleMultiCursorPaste
+		return input
+	}
+	sel := a.doc.Selection()
+	if sel.Start != sel.End && a.index != nil {
+		sb := a.doc.ByteOffset(sel.Start)
+		eb := a.doc.ByteOffset(sel.End)
+		if _, cross := blockengine.ExtractCopyText(a.index, sb, eb); cross {
+			input.CopyOverride = true
+			input.CopyText = a.copySingleOrCrossBlockText
+			input.CanCut = func() bool {
+				s := a.doc.Selection()
+				return s.Start != s.End
+			}
+		}
 	}
 	return input
+}
+
+// CopyText 返回当前选区（多选区拼接 / 单选区跨块补齐起始块语言头 / 单块原文）的复制文本。
+func (a *App) CopyText() string {
+	if a.doc.SelectionCount() > 1 {
+		return a.copyMultiSelectionText()
+	}
+	return a.copySingleOrCrossBlockText()
+}
+
+func (a *App) copySingleOrCrossBlockText() string {
+	sel := a.doc.Selection()
+	if sel.Start == sel.End {
+		return ""
+	}
+	sb := a.doc.ByteOffset(sel.Start)
+	eb := a.doc.ByteOffset(sel.End)
+	if a.index != nil {
+		copied, _ := blockengine.ExtractCopyText(a.index, sb, eb)
+		return copied
+	}
+	val := a.doc.String()
+	if sb >= 0 && eb <= len(val) && eb > sb {
+		return val[sb:eb]
+	}
+	return ""
+}
+
+// PasteText 尝试按多光标等行分发或跨块粘贴处理剪贴板文本；返回 false 表示交由普通粘贴。
+func (a *App) PasteText(clipText string) bool {
+	return a.handleEditorPaste(clipText)
+}
+
+func (a *App) handleEditorPaste(clipText string) bool {
+	if clipText == "" {
+		return false
+	}
+	if a.doc.SelectionCount() > 1 {
+		return a.handleMultiCursorPaste(clipText)
+	}
+	if a.index == nil {
+		return false
+	}
+	sel := a.doc.Selection()
+	sb := a.doc.ByteOffset(sel.Start)
+	eb := a.doc.ByteOffset(sel.End)
+	rs, re, insertText, caretRel, ok := blockengine.PlanCrossBlockPaste(a.index, sb, eb, clipText)
+	if !ok {
+		return false
+	}
+	a.doc.ReplaceRange(text.Range{Start: a.doc.RuneIndex(rs), End: a.doc.RuneIndex(re)}, insertText)
+	caretR := a.doc.RuneIndex(rs + caretRel)
+	a.doc.SetSelection(text.Range{Start: caretR, End: caretR})
+	a.markDocumentChanged()
+	a.statusNotice = "已跨块粘贴"
+	return true
 }
 
 // handleMultiCursorPaste 当剪贴板行数恰好等于光标数量时，按行一一分发粘贴到各个光标处（单步撤销）。
@@ -142,6 +214,16 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{}
 	}
 
+	// 两阶段全选（Cmd+A / Ctrl+A）：仅在编辑器焦点（或查找栏关闭）时生效，避免拦截查找框全选
+	if primary && !alt && !shift && lower == "a" {
+		if !a.showFind || a.editorFocused {
+			if a.SelectAll() {
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+		}
+		return gfx.EventResult{}
+	}
+
 	// 保存 / 侧栏 / 诊断 / 格式化
 	if primary && !alt && !shift && lower == "s" {
 		_ = a.SaveNow()
@@ -161,12 +243,84 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 
-	// 代码编辑字符快捷键（Cmd+/、Cmd+[、Cmd+]、Cmd+Shift+K）
-	if cmd, ok := components.CodeEditorCommandForKey(event); ok && cmd.Apply(a.doc) {
-		a.markDocumentChanged()
+	// 代码编辑字符快捷键（Cmd+/、Cmd+[、Cmd+]、Cmd+Shift+K），限制在当前激活块内
+	if cmd, ok := components.CodeEditorCommandForKey(event); ok && a.applyBlockScopedCodeCommand(cmd) {
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	return gfx.EventResult{}
+}
+
+// applyBlockScopedCodeCommand 执行 Viva 内置代码编辑命令，并确保不会越过或破坏块分隔符行。
+func (a *App) applyBlockScopedCodeCommand(cmd components.CodeEditorCommand) bool {
+	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		if cmd.Apply(a.doc) {
+			a.markDocumentChanged()
+			return true
+		}
+		return false
+	}
+	b := a.index.Blocks[a.activeBlock]
+	val := a.doc.String()
+	sel := a.doc.Selection()
+	sb, eb := a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)
+	if eb < sb {
+		sb, eb = eb, sb
+	}
+	startLine := editorcore.PositionAt(val, sb).Line
+	endCheckB := eb
+	if eb > sb && eb <= len(val) && val[eb-1] == '\n' {
+		endCheckB = eb - 1
+	}
+	endLine := editorcore.PositionAt(val, endCheckB).Line
+
+	switch cmd {
+	case components.CodeEditorMoveLinesUp:
+		if startLine <= b.ContentStartLine {
+			return true
+		}
+	case components.CodeEditorMoveLinesDown:
+		if endLine >= b.EndLine {
+			return true
+		}
+	case components.CodeEditorDeleteLines:
+		// 若选区覆盖分隔符行或当前块仅有一行，改为清空该行正文，不删除分隔符与块边界。
+		if a.doc.SelectionCount() == 1 && (startLine < b.ContentStartLine || endLine > b.EndLine || b.ContentStartLine == b.EndLine) {
+			ls, le := editorcore.LineByteRange(val, max(startLine, b.ContentStartLine))
+			if ls < b.ContentStart {
+				ls = b.ContentStart
+			}
+			if le > b.ContentEnd {
+				le = b.ContentEnd
+			}
+			if le > ls {
+				sr, er := a.doc.RuneIndex(ls), a.doc.RuneIndex(le)
+				a.doc.ReplaceRange(text.Range{Start: sr, End: er}, "")
+				a.doc.SetSelection(text.Range{Start: sr, End: sr})
+				a.markDocumentChanged()
+			}
+			return true
+		}
+	case components.CodeEditorToggleComment,
+		components.CodeEditorIndent,
+		components.CodeEditorOutdent,
+		components.CodeEditorInsertTab,
+		components.CodeEditorDuplicateLinesUp,
+		components.CodeEditorDuplicateLinesDown:
+		if a.doc.SelectionCount() == 1 && (sb < b.ContentStart || eb > b.ContentEnd) {
+			cs := max(sb, b.ContentStart)
+			ce := min(eb, b.ContentEnd)
+			if ce < cs {
+				cs, ce = b.ContentStart, b.ContentStart
+			}
+			a.doc.SetSelection(text.Range{Start: a.doc.RuneIndex(cs), End: a.doc.RuneIndex(ce)})
+		}
+	}
+
+	if cmd.Apply(a.doc) {
+		a.markDocumentChanged()
+		return true
+	}
+	return false
 }
 
 func (a *App) activeBlockByteBounds() (start, end int) {
@@ -291,20 +445,35 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 		}
 	}
 
-	// 单光标下防止在块正文首字节按 Backspace 误删隐藏的 ∞∞∞<lang> 分隔符行
-	if event.Key == gfx.KeyBackspace && !primary && !alt && !shift && a.doc.SelectionCount() == 1 {
-		sel := a.doc.Selection()
-		if sel.Start == sel.End && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
-			b := a.index.Blocks[a.activeBlock]
-			if b.HasDelimiter && a.doc.ByteOffset(sel.Start) == b.ContentStart {
-				return gfx.EventResult{Handled: true, Repaint: false}
+	// 单光标下：
+	// - 在块正文首字节按 Backspace 时，若当前非首块且正文已清空，则删除当前块并将光标移到上一块末尾；
+	//   否则拦截防止误删隐藏的 ∞∞∞<lang> 分隔符行。
+	// - 在块正文末字节按 Delete 时，若后面仍有下一块，则拦截防止吃掉分隔符前换行符。
+	if !primary && !alt && !shift && a.doc.SelectionCount() == 1 {
+		if _, composing := a.doc.Composition(); !composing {
+			sel := a.doc.Selection()
+			if sel.Start == sel.End && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+				b := a.index.Blocks[a.activeBlock]
+				caretB := a.doc.ByteOffset(sel.Start)
+				if event.Key == gfx.KeyBackspace && caretB == b.ContentStart {
+					if a.activeBlock > 0 && b.ContentStart == b.ContentEnd {
+						a.DeleteActiveBlock()
+						a.statusNotice = "已删除空块并返回上一块"
+						return gfx.EventResult{Handled: true, Repaint: true}
+					}
+					if b.HasDelimiter {
+						return gfx.EventResult{Handled: true, Repaint: false}
+					}
+				}
+				if event.Key == gfx.KeyDelete && caretB == b.ContentEnd && a.activeBlock+1 < len(a.index.Blocks) {
+					return gfx.EventResult{Handled: true, Repaint: false}
+				}
 			}
 		}
 	}
 
-	// 复用 Viva 内置代码编辑命令（Tab 缩进、注释、行移动/复制/删除）
-	if cmd, ok := components.CodeEditorCommandForKey(event); ok && cmd.Apply(a.doc) {
-		a.markDocumentChanged()
+	// 复用 Viva 内置代码编辑命令（Tab 缩进、注释、行移动/复制/删除），并限制在当前块内
+	if cmd, ok := components.CodeEditorCommandForKey(event); ok && a.applyBlockScopedCodeCommand(cmd) {
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 
@@ -346,9 +515,30 @@ func (a *App) snapOffsetOffDelimiter(byteOffset int, preferDir int) int {
 	return byteOffset
 }
 
-// onEditorPointer 处理折叠图标/徽标点击、Alt+Click 多光标、Alt+Shift+拖动 列选区、以及选区内拖拽移动。
+func rectContains(r gfx.Rect, x, y float32) bool {
+	return x >= r.X && x <= r.X+r.Width && y >= r.Y && y <= r.Y+r.Height
+}
+
+// onEditorPointer 处理 Math 结果按钮点击、折叠图标/徽标点击、Alt+Click 多光标、Alt+Shift+拖动 列选区、以及选区内拖拽移动。
 func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
+	if event.Kind == gfx.PointerUp && event.Button == gfx.PointerButtonPrimary {
+		if _, ok := a.mathPillByID[event.Target]; ok {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
 	if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonPrimary {
+		// 0. 最优先响应 Math Block 行内可点击结果胶囊按钮（不移动光标、不触发选区）
+		if pill, ok := a.mathPillByID[event.Target]; ok {
+			a.copyMathPill(pill)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		for _, pill := range a.mathPills {
+			if rectContains(pill.rect, event.X, event.Y) {
+				a.copyMathPill(pill)
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+		}
+
 		// 1. 优先响应 gutter 折叠按钮与行内徽标
 		if line, ok := a.foldLineByID[event.Target]; ok {
 			a.toggleFoldAtLine(line)

@@ -89,3 +89,116 @@ func TestNormalizeAndFoldRanges(t *testing.T) {
 		t.Fatalf("首个块折叠范围异常: %+v", folds[0])
 	}
 }
+
+func TestDeleteBlockMovesCaretToPreviousContentEnd(t *testing.T) {
+	// 删除中间块（下标 1）应落到块 0 的 ContentEnd，而非块 2 的分隔符。
+	initial := "∞∞∞markdown\nfirst line\n∞∞∞go\n\n∞∞∞json\n{\"a\":1}"
+	backend := editorcore.NewMemoryBackend(initial)
+	idx := Parse(initial, nil)
+	idx = DeleteBlock(backend, idx, 1)
+	if len(idx.Blocks) != 2 {
+		t.Fatalf("删除中间块后数量 = %d, 期望 2", len(idx.Blocks))
+	}
+	gotB := backend.ByteOffset(backend.Caret())
+	wantB := idx.Blocks[0].ContentEnd
+	if gotB != wantB {
+		t.Fatalf("删除中间块后光标字节偏移 = %d, 期望上一块末尾 %d (text=%q)", gotB, wantB, backend.String())
+	}
+
+	// 删除最后一个块（下标 1）同样应落到块 0 的 ContentEnd。
+	idx = DeleteBlock(backend, idx, 1)
+	if len(idx.Blocks) != 1 {
+		t.Fatalf("删除末尾块后数量 = %d, 期望 1", len(idx.Blocks))
+	}
+	gotB = backend.ByteOffset(backend.Caret())
+	wantB = idx.Blocks[0].ContentEnd
+	if gotB != wantB {
+		t.Fatalf("删除末尾块后光标字节偏移 = %d, 期望上一块末尾 %d", gotB, wantB)
+	}
+}
+
+func TestExtractCopyTextAndPlanCrossBlockPaste(t *testing.T) {
+	doc := "∞∞∞go\npackage main\nvar x = 1\n∞∞∞json\n{\"ok\": true}\n∞∞∞markdown\n# tail"
+	idx := Parse(doc, nil)
+
+	// 单块复制不补头、crossBlock=false
+	singleStart := idx.Blocks[0].ContentStart
+	singleEnd := idx.Blocks[0].ContentStart + len("package main")
+	copied, cross := ExtractCopyText(idx, singleStart, singleEnd)
+	if cross || copied != "package main" {
+		t.Fatalf("单块复制异常: cross=%v copied=%q", cross, copied)
+	}
+
+	// 跨块复制（从 Go 正文中间开始到 JSON 末尾）应自动补齐 ∞∞∞go 头
+	crossStart := idx.Blocks[0].ContentStart + len("package main\n")
+	crossEnd := idx.Blocks[1].ContentEnd
+	copied, cross = ExtractCopyText(idx, crossStart, crossEnd)
+	if !cross {
+		t.Fatal("跨块复制应返回 crossBlock=true")
+	}
+	wantCopied := "∞∞∞go\nvar x = 1\n∞∞∞json\n{\"ok\": true}"
+	if copied != wantCopied {
+		t.Fatalf("跨块复制结果 = %q, 期望 %q", copied, wantCopied)
+	}
+
+	// 场景 1：粘贴到空块
+	emptyDoc := "∞∞∞markdown\nintro\n∞∞∞text\n"
+	emptyIdx := Parse(emptyDoc, nil)
+	rs, re, ins, rel, ok := PlanCrossBlockPaste(emptyIdx, emptyIdx.Blocks[1].ContentStart, emptyIdx.Blocks[1].ContentEnd, copied)
+	if !ok {
+		t.Fatal("空块跨块粘贴应被识别")
+	}
+	b1 := editorcore.NewMemoryBackend(emptyDoc)
+	b1.ReplaceRange(editorcore.Range{Start: b1.RuneIndex(rs), End: b1.RuneIndex(re)}, ins)
+	parsed1 := Parse(b1.String(), nil)
+	if len(parsed1.Blocks) != 3 || parsed1.Blocks[1].Language != LangGo || parsed1.Blocks[2].Language != LangJSON {
+		t.Fatalf("空块跨块粘贴解析失败: %+v text=%q", parsed1.Blocks, b1.String())
+	}
+	if rel != len(ins) {
+		t.Fatalf("空块粘贴光标偏移异常: rel=%d len=%d", rel, len(ins))
+	}
+
+	// 场景 2：粘贴到非空块正文中间，后半段应保留原块语言 markdown
+	midDoc := "∞∞∞markdown\nhello\nworld"
+	midIdx := Parse(midDoc, nil)
+	midPos := midIdx.Blocks[0].ContentStart + len("hello\n")
+	rs, re, ins, _, ok = PlanCrossBlockPaste(midIdx, midPos, midPos, copied)
+	if !ok {
+		t.Fatal("块中跨块粘贴应被识别")
+	}
+	b2 := editorcore.NewMemoryBackend(midDoc)
+	b2.ReplaceRange(editorcore.Range{Start: b2.RuneIndex(rs), End: b2.RuneIndex(re)}, ins)
+	parsed2 := Parse(b2.String(), nil)
+	if len(parsed2.Blocks) != 4 ||
+		parsed2.Blocks[0].Language != LangMarkdown ||
+		parsed2.Blocks[1].Language != LangGo ||
+		parsed2.Blocks[2].Language != LangJSON ||
+		parsed2.Blocks[3].Language != LangMarkdown {
+		t.Fatalf("块中跨块粘贴解析失败: %+v text=%q", parsed2.Blocks, b2.String())
+	}
+
+	// 场景 3：整篇替换
+	rs, re, ins, _, ok = PlanCrossBlockPaste(midIdx, 0, len(midDoc), copied)
+	if !ok || rs != 0 || re != len(midDoc) || ins != copied {
+		t.Fatalf("整篇替换异常: rs=%d re=%d ok=%v", rs, re, ok)
+	}
+
+	// 场景 4：粘贴到块末尾（后面还有下一块），不产生多余空行
+	endDoc := "∞∞∞markdown\nhead\n∞∞∞sql\nSELECT 1;"
+	endIdx := Parse(endDoc, nil)
+	rs, re, ins, _, ok = PlanCrossBlockPaste(endIdx, endIdx.Blocks[0].ContentEnd, endIdx.Blocks[0].ContentEnd, copied)
+	if !ok {
+		t.Fatal("块末跨块粘贴应被识别")
+	}
+	b3 := editorcore.NewMemoryBackend(endDoc)
+	b3.ReplaceRange(editorcore.Range{Start: b3.RuneIndex(rs), End: b3.RuneIndex(re)}, ins)
+	parsed3 := Parse(b3.String(), nil)
+	if len(parsed3.Blocks) != 4 || parsed3.Blocks[1].Language != LangGo || parsed3.Blocks[2].Language != LangJSON || parsed3.Blocks[3].Language != LangSQL {
+		t.Fatalf("块末跨块粘贴解析失败: %+v text=%q", parsed3.Blocks, b3.String())
+	}
+
+	// 普通无分隔符粘贴应返回 ok=false
+	if _, _, _, _, ok := PlanCrossBlockPaste(endIdx, 0, 0, "hello\nworld"); ok {
+		t.Fatal("普通粘贴不应触发跨块粘贴")
+	}
+}

@@ -1,6 +1,8 @@
 package blockengine
 
 import (
+	"strings"
+
 	"github.com/left56/znote/internal/editorcore"
 )
 
@@ -171,9 +173,145 @@ func DeleteBlock(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx
 	sr := backend.RuneIndex(delStart)
 	er := backend.RuneIndex(delEnd)
 	backend.ReplaceRange(editorcore.Range{Start: sr, End: er}, "")
-	newCaret := min(sr, backend.RuneCount())
-	backend.SetSelection(editorcore.Range{Start: newCaret, End: newCaret})
-	return Parse(backend.String(), idx)
+	next := Parse(backend.String(), idx)
+	if len(next.Blocks) > 0 {
+		var targetB int
+		if curBlockIdx > 0 {
+			prevIdx := min(curBlockIdx-1, len(next.Blocks)-1)
+			targetB = next.Blocks[prevIdx].ContentEnd
+		} else {
+			targetB = next.Blocks[0].ContentStart
+		}
+		targetR := backend.RuneIndex(targetB)
+		backend.SetSelection(editorcore.Range{Start: targetR, End: targetR})
+	} else {
+		newCaret := min(sr, backend.RuneCount())
+		backend.SetSelection(editorcore.Range{Start: newCaret, End: newCaret})
+	}
+	return next
+}
+
+// ExtractCopyText 提取单选区 [startB, endB] 的复制文本。
+// 若选区跨越多个块（或包含分隔符行），且开头尚未包含 ∞∞∞ 分隔符，
+// 会自动在开头补上起始块的语言分隔符行，以便粘贴回本程序时仍保留多块结构。
+func ExtractCopyText(idx *DocumentIndex, startB, endB int) (copied string, crossBlock bool) {
+	if idx == nil {
+		return "", false
+	}
+	val := idx.Text
+	if startB < 0 {
+		startB = 0
+	}
+	if endB > len(val) {
+		endB = len(val)
+	}
+	if endB <= startB {
+		return "", false
+	}
+	raw := val[startB:endB]
+
+	startBlk, startIdx := idx.BlockAtOffset(startB)
+	_, endIdx := idx.BlockAtOffset(max(startB, endB-1))
+	hasDelim := containsDelimiterLine(raw)
+	if startIdx == endIdx && !hasDelim {
+		return raw, false
+	}
+
+	// 跨块复制：若选区未以分隔符行起始，补齐起始块的 ∞∞∞<lang> 头。
+	trimmed := strings.TrimLeft(raw, "\r\n")
+	if startBlk != nil && !startsWithDelimiterLine(trimmed) {
+		return FormatDelimiterLine(startBlk.Language) + "\n" + raw, true
+	}
+	return raw, true
+}
+
+// PlanCrossBlockPaste 判断 clipText 是否包含块分隔符行，若包含则返回执行跨块粘贴所需的
+// 字节替换区间 [repStartB, repEndB]、插入文本以及相对 repStartB 的目标光标字节偏移。
+func PlanCrossBlockPaste(idx *DocumentIndex, selStartB, selEndB int, clipText string) (repStartB, repEndB int, insertText string, caretRelByte int, ok bool) {
+	if idx == nil || clipText == "" {
+		return 0, 0, "", 0, false
+	}
+	norm := strings.ReplaceAll(clipText, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	if !containsDelimiterLine(norm) {
+		return 0, 0, "", 0, false
+	}
+
+	val := idx.Text
+	if selStartB < 0 {
+		selStartB = 0
+	}
+	if selEndB > len(val) {
+		selEndB = len(val)
+	}
+	if selEndB < selStartB {
+		selStartB, selEndB = selEndB, selStartB
+	}
+
+	// 情况 A：文档为空或选区覆盖整篇文档，直接整篇替换。
+	if len(val) == 0 || (selStartB == 0 && selEndB == len(val)) || len(idx.Blocks) == 0 {
+		return 0, len(val), norm, len(norm), true
+	}
+
+	// 情况 B：在已有块内粘贴跨块内容。
+	repStartB = selStartB
+	repEndB = selEndB
+	insertText = norm
+	startsWithDelim := startsWithDelimiterLine(norm)
+	curBlk, _ := idx.BlockAtOffset(selStartB)
+	if curBlk != nil {
+		// 若选区覆盖当前显式块的全部正文（含空块），从分隔符起始处替换，避免残留多余空块。
+		if startsWithDelim && curBlk.HasDelimiter && selStartB == curBlk.ContentStart && selEndB == curBlk.ContentEnd {
+			repStartB = curBlk.DelimiterStart
+		} else if startsWithDelim && repStartB > 0 && val[repStartB-1] != '\n' {
+			insertText = "\n" + insertText
+		}
+
+		// 若粘贴后当前块右侧仍有残余正文，追加原块语言分隔符以保持后半段块类型不变。
+		if repEndB < curBlk.ContentEnd {
+			if !strings.HasSuffix(insertText, "\n") {
+				insertText += "\n"
+			}
+			caretRelByte = len(insertText) - 1
+			if val[repEndB] == '\n' {
+				insertText += FormatDelimiterLine(curBlk.Language)
+			} else {
+				insertText += FormatDelimiterLine(curBlk.Language) + "\n"
+			}
+			return repStartB, repEndB, insertText, caretRelByte, true
+		}
+
+		// 粘贴位于当前块末尾：对齐与下一块分隔符之间的换行。
+		if repEndB == curBlk.ContentEnd && repEndB < len(val) {
+			if val[repEndB] == '\n' {
+				insertText = strings.TrimSuffix(insertText, "\n")
+			} else if !strings.HasSuffix(insertText, "\n") {
+				insertText += "\n"
+			}
+		}
+	} else if startsWithDelim && repStartB > 0 && val[repStartB-1] != '\n' {
+		insertText = "\n" + insertText
+	}
+
+	return repStartB, repEndB, insertText, len(insertText), true
+}
+
+func containsDelimiterLine(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		if _, ok := ParseDelimiterLine(line); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func startsWithDelimiterLine(text string) bool {
+	first := text
+	if nl := strings.IndexByte(text, '\n'); nl >= 0 {
+		first = text[:nl]
+	}
+	_, ok := ParseDelimiterLine(first)
+	return ok
 }
 
 // ChangeBlockLanguage 修改指定块的语言标识符，并尽量保持用户光标在块内的相对位置不变。

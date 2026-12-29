@@ -130,15 +130,24 @@ func blockDividerColor(dark bool, activeEdge bool) gfx.Color {
 	return gfx.RGBA(108, 117, 129, 0.24)
 }
 
-func mathResultColor(dark bool, active bool) gfx.Color {
-	if dark {
-		if active {
-			return gfx.RGB(110, 215, 165)
-		}
-		return gfx.RGBA(110, 215, 165, 0.55)
+// mathPillColors 返回 Math Block 行内可点击结果胶囊的背景色与前景色（参考 Heynote 翠绿按钮风格）。
+func mathPillColors(dark, active, hovered, pressed, copied bool) (bg, fg gfx.Color) {
+	fg = gfx.RGB(255, 255, 255)
+	switch {
+	case copied:
+		bg = gfx.RGB(22, 163, 74)
+	case pressed:
+		bg = gfx.RGB(36, 134, 80)
+	case hovered:
+		bg = gfx.RGB(66, 196, 124)
+	case dark:
+		bg = gfx.RGB(53, 181, 110)
+	default:
+		bg = gfx.RGB(45, 164, 99)
 	}
-	if active {
-		return gfx.RGB(13, 138, 98)
+	if !active && !hovered && !pressed && !copied {
+		bg.Alpha *= 0.55
+		fg.Alpha *= 0.85
 	}
-	return gfx.RGBA(13, 138, 98, 0.55)
+	return bg, fg
 }

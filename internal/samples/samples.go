@@ -234,27 +234,21 @@ func hello() string {
 `
 
 const sampleMath = `∞∞∞math
-// 实时数学计算块（Heynote Math Block 复刻）
+// 实时数学计算块（点击绿色结果按钮可快速复制）
+radius = 5
+area = radius^2 * PI
+sqrt(9)
+
+// 单位换算与变量单位延续：
+13 inches in cm
+time = 3900 seconds to minutes
+time * 2
+
+// 中文变量、百分比与分段汇总：
 单价 = 199
 数量 = 4
-总价 = 单价 * 数量
-折后 = 总价 - 15%
-税费 = 6% of 折后
+折后 = 单价 * 数量 - 15%
 sum
-
-// 第二段（空行开启新的 sum / avg 分段）
-120
-180
-240
-avg
-sum
-
-// 常用函数与单位换算
-sqrt(144) + pow(2, 4)
-5 km in mi
-4096 mb in gb
-37 c in f
-prev + 10
 `
 
 // All 返回内置示例列表（不含动态生成的 1MB 大文档以外的高开销项；1MB 文档按需缓存）。

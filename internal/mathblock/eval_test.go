@@ -66,3 +66,28 @@ prev * 2
 		t.Fatalf("prev 引用错误: %q", res[5].Formatted)
 	}
 }
+
+func TestEvaluateBlockFullUnitNamesAndPropagation(t *testing.T) {
+	input := `radius = 5
+area = radius^2 * PI
+13 inches in cm
+time = 3900 seconds to minutes
+time * 2
+`
+	res := EvaluateBlock(input)
+	if !res[0].HasValue || res[0].Formatted != "5" {
+		t.Fatalf("radius = %+v", res[0])
+	}
+	if !res[1].HasValue || math.Abs(res[1].Value-78.5398163397) > 1e-4 {
+		t.Fatalf("area = %+v", res[1])
+	}
+	if !res[2].HasValue || res[2].Formatted != "33.02 cm" {
+		t.Fatalf("13 inches in cm = %q, 期望 33.02 cm", res[2].Formatted)
+	}
+	if !res[3].HasValue || res[3].Formatted != "65 minutes" {
+		t.Fatalf("time = %q, 期望 65 minutes", res[3].Formatted)
+	}
+	if !res[4].HasValue || res[4].Formatted != "130 minutes" {
+		t.Fatalf("time * 2 = %q, 期望 130 minutes", res[4].Formatted)
+	}
+}

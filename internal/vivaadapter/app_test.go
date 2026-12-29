@@ -319,13 +319,13 @@ func TestMultiLineEditingAndMathBlock(t *testing.T) {
 	// 1. 验证 Math Block 求值缓存产生正确结果
 	mathBlk := a.Index().Blocks[0]
 	results := a.evalMathBlock(mathBlk)
-	foundSum := false
+	foundUnit := false
 	for _, r := range results {
-		if r.HasValue && strings.Contains(r.Formatted, "km") || r.Formatted == "4 gb" {
-			foundSum = true
+		if r.HasValue && (r.Formatted == "33.02 cm" || r.Formatted == "130 minutes") {
+			foundUnit = true
 		}
 	}
-	if !foundSum {
+	if !foundUnit {
 		t.Fatalf("Math Block 应算出单位换算结果，实际 results=%+v", results)
 	}
 
@@ -350,6 +350,226 @@ func TestMultiLineEditingAndMathBlock(t *testing.T) {
 	}
 	if !strings.Contains(a.Doc().String(), "alpha    1") && !strings.Contains(a.Doc().String(), "alpha\t1") {
 		t.Fatalf("多光标按行分发粘贴结果异常: %q", a.Doc().String())
+	}
+}
+
+func TestTwoStageSelectAllAndBlockScopedFormat(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	// 设置自定义多块文档（包含未格式化的 JSON 块和空块）
+	doc := "∞∞∞markdown\n# head\n  trailing   \n∞∞∞json\n{\"a\":1,\"b\":2}\n∞∞∞text\n"
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, doc)
+	a.Doc().SetSelection(text.Range{Start: 0, End: 0})
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("刷新帧失败: %v", err)
+	}
+
+	// 定位到 JSON 块（下标 1）
+	a.JumpToBlock(1)
+	jsonBlk := a.Index().Blocks[1]
+	// 第 1 次 Cmd+A：仅选中当前块正文
+	res1 := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "a"})
+	if !res1.Handled {
+		t.Fatal("第一次 Cmd+A 应被处理")
+	}
+	sel1 := a.Doc().Selection()
+	if a.Doc().ByteOffset(sel1.Start) != jsonBlk.ContentStart || a.Doc().ByteOffset(sel1.End) != jsonBlk.ContentEnd {
+		t.Fatalf("第一次 Cmd+A 应仅选中当前块正文 [%d,%d]，实际 [%d,%d]",
+			jsonBlk.ContentStart, jsonBlk.ContentEnd, a.Doc().ByteOffset(sel1.Start), a.Doc().ByteOffset(sel1.End))
+	}
+
+	// 第 2 次 Cmd+A：升级为全文选中
+	res2 := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "a"})
+	if !res2.Handled {
+		t.Fatal("第二次 Cmd+A 应被处理")
+	}
+	sel2 := a.Doc().Selection()
+	if sel2.Start != 0 || sel2.End != a.Doc().RuneCount() {
+		t.Fatalf("第二次 Cmd+A 应全选全文 [0,%d]，实际 [%d,%d]", a.Doc().RuneCount(), sel2.Start, sel2.End)
+	}
+
+	// 空块两次全选测试
+	a.JumpToBlock(2)
+	emptyBlk := a.Index().Blocks[2]
+	a.SelectAll()
+	if s := a.Doc().Selection(); a.Doc().ByteOffset(s.Start) != emptyBlk.ContentStart || s.Start != s.End {
+		t.Fatalf("空块第一次全选应保持光标在空块内: %+v", s)
+	}
+	a.SelectAll()
+	if s := a.Doc().Selection(); s.Start != 0 || s.End != a.Doc().RuneCount() {
+		t.Fatalf("空块第二次全选应全选全文: %+v", s)
+	}
+
+	// 查找栏打开且编辑器未聚焦时，Cmd+A 不应拦截（让查找框原生全选生效）
+	a.editorFocused = false
+	a.OpenFindBar(false)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "a"}); res.Handled {
+		t.Fatal("查找栏打开且编辑器未聚焦时不应拦截 Cmd+A")
+	}
+	a.showFind = false
+
+	// 格式化 JSON 块：应只改动 JSON 块，Markdown 块尾随空格保持原样
+	a.JumpToBlock(1)
+	a.FormatActiveBlock()
+	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[0]), "  trailing   ") {
+		t.Fatalf("格式化当前块不应改动其他块: %q", a.Index().BlockContent(a.Index().Blocks[0]))
+	}
+	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[1]), "  \"a\": 1") {
+		t.Fatalf("JSON 块应已被格式化: %q", a.Index().BlockContent(a.Index().Blocks[1]))
+	}
+
+	// Alt+Up / Alt+Down 不可越过当前块分隔符行
+	firstJSON := a.Index().Blocks[1].ContentStart
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(firstJSON), End: a.Doc().RuneIndex(firstJSON)})
+	a.syncDocumentState()
+	before := a.Doc().String()
+	a.onEditorKey(gfx.KeyEvent{Modifiers: gfx.ModifierAlt, Key: gfx.KeyUp})
+	if a.Doc().String() != before {
+		t.Fatalf("Alt+Up 不应把块首行移出当前块: %q", a.Doc().String())
+	}
+	lastJSON := a.Index().Blocks[1].ContentEnd
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(lastJSON), End: a.Doc().RuneIndex(lastJSON)})
+	a.syncDocumentState()
+	a.onEditorKey(gfx.KeyEvent{Modifiers: gfx.ModifierAlt, Key: gfx.KeyDown})
+	if a.Doc().String() != before {
+		t.Fatalf("Alt+Down 不应把块末行移出当前块: %q", a.Doc().String())
+	}
+}
+
+func TestCrossBlockCopyAndPastePreservesBlocks(t *testing.T) {
+	a, _ := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	doc := "∞∞∞go\npackage main\nvar x = 1\n∞∞∞json\n{\"ok\": true}\n∞∞∞markdown\n# notes"
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, doc)
+	a.syncDocumentState()
+
+	// 从 Go 块第二行选到 JSON 块末尾（跨块复制）
+	startB := a.Index().Blocks[0].ContentStart + len("package main\n")
+	endB := a.Index().Blocks[1].ContentEnd
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(startB), End: a.Doc().RuneIndex(endB)})
+	a.syncDocumentState()
+
+	copied := a.CopyText()
+	wantCopied := "∞∞∞go\nvar x = 1\n∞∞∞json\n{\"ok\": true}"
+	if copied != wantCopied {
+		t.Fatalf("跨块复制文本 = %q, 期望 %q", copied, wantCopied)
+	}
+
+	// 将复制内容粘贴到 Markdown 块末尾，应仍保留 Go 与 JSON 块结构
+	beforePaste := a.Doc().String()
+	mdEnd := a.Index().Blocks[2].ContentEnd
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(mdEnd), End: a.Doc().RuneIndex(mdEnd)})
+	a.syncDocumentState()
+	if !a.PasteText(copied) {
+		t.Fatal("PasteText 应识别并执行跨块粘贴")
+	}
+	if len(a.Index().Blocks) != 5 || a.Index().Blocks[3].Language != blockengine.LangGo || a.Index().Blocks[4].Language != blockengine.LangJSON {
+		t.Fatalf("跨块粘贴后块结构异常: %+v text=%q", a.Index().Blocks, a.Doc().String())
+	}
+
+	// 单步 Undo 应完整恢复
+	if !a.Doc().Undo() {
+		t.Fatal("Undo 跨块粘贴失败")
+	}
+	a.syncDocumentState()
+	if a.Doc().String() != beforePaste {
+		t.Fatalf("Undo 后文档未完整还原: %q", a.Doc().String())
+	}
+}
+
+func TestBackspaceOnEmptyBlockDeletesAndMovesToPrevious(t *testing.T) {
+	a, _ := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	doc := "∞∞∞markdown\nfirst block\n∞∞∞go\na"
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, doc)
+	a.syncDocumentState()
+
+	// 先清空第二块正文（模拟用户删光内容）
+	b1 := a.Index().Blocks[1]
+	a.Doc().ReplaceRange(text.Range{Start: a.Doc().RuneIndex(b1.ContentStart), End: a.Doc().RuneIndex(b1.ContentEnd)}, "")
+	a.syncDocumentState()
+	if len(a.Index().Blocks) != 2 {
+		t.Fatalf("清空内容时不应提前删除块: count=%d", len(a.Index().Blocks))
+	}
+
+	// 再按一次 Backspace：应删除第二块，光标回到第一块末尾
+	res := a.onEditorKey(gfx.KeyEvent{Key: gfx.KeyBackspace})
+	if !res.Handled {
+		t.Fatal("空块二次 Backspace 应被处理")
+	}
+	if len(a.Index().Blocks) != 1 {
+		t.Fatalf("空块二次 Backspace 后应只剩 1 块，实际 %d (text=%q)", len(a.Index().Blocks), a.Doc().String())
+	}
+	if a.Doc().ByteOffset(a.Doc().Caret()) != a.Index().Blocks[0].ContentEnd {
+		t.Fatalf("光标应回到上一块末尾 %d，实际 %d", a.Index().Blocks[0].ContentEnd, a.Doc().ByteOffset(a.Doc().Caret()))
+	}
+
+	// 清空第一块正文后再按 Backspace：不应删除第一块
+	b0 := a.Index().Blocks[0]
+	a.Doc().ReplaceRange(text.Range{Start: a.Doc().RuneIndex(b0.ContentStart), End: a.Doc().RuneIndex(b0.ContentEnd)}, "")
+	a.syncDocumentState()
+	a.onEditorKey(gfx.KeyEvent{Key: gfx.KeyBackspace})
+	if len(a.Index().Blocks) != 1 || !strings.HasPrefix(a.Doc().String(), "∞∞∞markdown") {
+		t.Fatalf("第一块空内容再按 Backspace 不应删除第一块: %q", a.Doc().String())
+	}
+}
+
+func TestMathResultPillFollowsTextAndClickCopies(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "math",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	var copied string
+	a.SetClipboardWriter(func(s string) error {
+		copied = s
+		return nil
+	})
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧渲染失败: %v", err)
+	}
+
+	pills := a.MathPills()
+	if len(pills) == 0 {
+		t.Fatal("Math Block 应渲染至少一个可点击结果胶囊")
+	}
+
+	// 找到 "radius = 5" 行对应的胶囊，验证紧跟文本而非贴在窗口右边缘
+	var target *MathPillInfo
+	for i := range pills {
+		if pills[i].CopyText == "5" {
+			target = &pills[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatalf("未找到 '5' 对应的结果胶囊: %+v", pills)
+	}
+	if target.Rect.X > 400 {
+		t.Fatalf("结果胶囊应跟随短行文本 'radius = 5'，而不是靠右对齐: rect=%+v", target.Rect)
+	}
+
+	caretBefore := a.Doc().Caret()
+	clickX := target.Rect.X + target.Rect.Width/2
+	clickY := target.Rect.Y + target.Rect.Height/2
+	if err := sess.Click(clickX, clickY); err != nil {
+		t.Fatalf("点击结果胶囊失败: %v", err)
+	}
+	if copied != "5" {
+		t.Fatalf("点击结果胶囊后剪贴板 = %q, 期望 \"5\" (status=%q)", copied, a.statusNotice)
+	}
+	if a.Doc().Caret() != caretBefore {
+		t.Fatalf("点击结果胶囊不应移动编辑器光标: before=%d after=%d", caretBefore, a.Doc().Caret())
 	}
 }
 

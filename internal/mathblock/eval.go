@@ -35,6 +35,7 @@ func EvaluateBlock(content string) []LineResult {
 		"pi": math.Pi,
 		"e":  math.E,
 	}
+	varUnits := make(map[string]string)
 	var segment []float64
 	hasPrev := false
 	prevVal := 0.0
@@ -64,13 +65,18 @@ func EvaluateBlock(content string) []LineResult {
 			expr = rhs
 		}
 
-		val, unit, ok := evalLine(expr, vars, segment, prevVal, hasPrev)
+		val, unit, ok := evalLine(expr, vars, varUnits, segment, prevVal, hasPrev)
 		if !ok || math.IsNaN(val) || math.IsInf(val, 0) {
 			continue
 		}
 
 		if varName != "" {
 			vars[varName] = val
+			if unit != "" {
+				varUnits[varName] = unit
+			} else {
+				delete(varUnits, varName)
+			}
 		}
 		hasPrev = true
 		prevVal = val
@@ -129,7 +135,7 @@ func isValidIdent(s string) bool {
 	return true
 }
 
-func evalLine(expr string, vars map[string]float64, segment []float64, prev float64, hasPrev bool) (float64, string, bool) {
+func evalLine(expr string, vars map[string]float64, varUnits map[string]string, segment []float64, prev float64, hasPrev bool) (float64, string, bool) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
 		return 0, "", false
@@ -164,7 +170,7 @@ func evalLine(expr string, vars map[string]float64, segment []float64, prev floa
 
 	// 支持单位换算："<expr> <srcUnit> in <dstUnit>" 或 "<expr> <srcUnit> to <dstUnit>"
 	if lhs, srcUnit, dstUnit, ok := splitUnitConversion(expr); ok {
-		val, _, okEval := evalExpr(lhs, vars, prev, hasPrev)
+		val, _, okEval := evalExpr(lhs, vars, nil, prev, hasPrev)
 		if !okEval {
 			return 0, "", false
 		}
@@ -175,8 +181,8 @@ func evalLine(expr string, vars map[string]float64, segment []float64, prev floa
 		return converted, normUnit, true
 	}
 
-	// 普通数学表达式（内建支持 "150 + 20%" / "150 - 15%"）
-	return evalExpr(expr, vars, prev, hasPrev)
+	// 普通数学表达式（内建支持 "150 + 20%" / "150 - 15%"，以及带单位变量的标量乘除延续）
+	return evalExpr(expr, vars, varUnits, prev, hasPrev)
 }
 
 func parsePercentOf(expr string, vars map[string]float64, prev float64, hasPrev bool) (pct, base float64, ok bool) {
@@ -187,8 +193,8 @@ func parsePercentOf(expr string, vars map[string]float64, prev float64, hasPrev 
 	}
 	lhs := strings.TrimSpace(expr[:idx])
 	rhs := strings.TrimSpace(expr[idx+5:])
-	p, _, ok1 := evalExpr(lhs, vars, prev, hasPrev)
-	b, _, ok2 := evalExpr(rhs, vars, prev, hasPrev)
+	p, _, ok1 := evalExpr(lhs, vars, nil, prev, hasPrev)
+	b, _, ok2 := evalExpr(rhs, vars, nil, prev, hasPrev)
 	if !ok1 || !ok2 {
 		return 0, 0, false
 	}
@@ -242,8 +248,10 @@ type unitGroup struct {
 var unitGroups = []unitGroup{
 	// 长度（基准: m）
 	{factors: map[string]float64{
-		"mm": 0.001, "cm": 0.01, "m": 1, "km": 1000,
-		"in": 0.0254, "ft": 0.3048, "yd": 0.9144, "mi": 1609.344,
+		"mm": 0.001, "cm": 0.01, "m": 1, "meter": 1, "meters": 1, "km": 1000,
+		"in": 0.0254, "inch": 0.0254, "inches": 0.0254,
+		"ft": 0.3048, "foot": 0.3048, "feet": 0.3048,
+		"yd": 0.9144, "mi": 1609.344, "mile": 1609.344, "miles": 1609.344,
 	}},
 	// 重量（基准: g）
 	{factors: map[string]float64{
@@ -257,7 +265,11 @@ var unitGroups = []unitGroup{
 	}},
 	// 时间（基准: s）
 	{factors: map[string]float64{
-		"ms": 0.001, "s": 1, "sec": 1, "min": 60, "h": 3600, "hr": 3600, "d": 86400, "day": 86400, "week": 604800,
+		"ms": 0.001, "s": 1, "sec": 1, "second": 1, "seconds": 1,
+		"min": 60, "minute": 60, "minutes": 60,
+		"h": 3600, "hr": 3600, "hour": 3600, "hours": 3600,
+		"d": 86400, "day": 86400, "days": 86400,
+		"week": 604800, "weeks": 604800,
 	}},
 }
 
@@ -325,32 +337,62 @@ type token struct {
 }
 
 type parser struct {
-	tokens  []token
-	pos     int
-	vars    map[string]float64
-	prev    float64
-	hasPrev bool
-	ok      bool
+	tokens   []token
+	pos      int
+	vars     map[string]float64
+	varUnits map[string]string
+	prev     float64
+	hasPrev  bool
+	ok       bool
 }
 
-func evalExpr(src string, vars map[string]float64, prev float64, hasPrev bool) (float64, string, bool) {
+func evalExpr(src string, vars map[string]float64, varUnits map[string]string, prev float64, hasPrev bool) (float64, string, bool) {
 	toks, ok := tokenize(src)
 	if !ok || len(toks) == 0 {
 		return 0, "", false
 	}
-	// 单一纯标识符但未定义时，视为说明文字静默跳过。
 	p := &parser{
-		tokens:  toks,
-		vars:    vars,
-		prev:    prev,
-		hasPrev: hasPrev,
-		ok:      true,
+		tokens:   toks,
+		vars:     vars,
+		varUnits: varUnits,
+		prev:     prev,
+		hasPrev:  hasPrev,
+		ok:       true,
 	}
 	val, _ := p.parseAddSub()
 	if !p.ok || p.peek().kind != tokEOF {
 		return 0, "", false
 	}
-	return val, "", true
+	unit := inferScalarUnit(toks, varUnits)
+	return val, unit, true
+}
+
+// inferScalarUnit 仅在单变量引用或「带单位变量与纯标量乘除」（如 time * 2 / 2 * time）时延续单位。
+func inferScalarUnit(toks []token, varUnits map[string]string) string {
+	if len(varUnits) == 0 || len(toks) == 0 {
+		return ""
+	}
+	lookup := func(name string) string {
+		if u, ok := varUnits[name]; ok {
+			return u
+		}
+		if u, ok := varUnits[strings.ToLower(name)]; ok {
+			return u
+		}
+		return ""
+	}
+	if len(toks) == 1 && toks[0].kind == tokIdent {
+		return lookup(toks[0].text)
+	}
+	if len(toks) == 3 && (toks[1].kind == tokMul || toks[1].kind == tokDiv) {
+		if toks[0].kind == tokIdent && toks[2].kind == tokNum {
+			return lookup(toks[0].text)
+		}
+		if toks[1].kind == tokMul && toks[0].kind == tokNum && toks[2].kind == tokIdent {
+			return lookup(toks[2].text)
+		}
+	}
+	return ""
 }
 
 func tokenize(src string) ([]token, bool) {
