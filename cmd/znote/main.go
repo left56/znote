@@ -54,11 +54,13 @@ func main() {
 	}
 
 	cfg := app.Config{
-		Title:      "znote — Heynote Editor POC (Viva UI)",
-		Width:      1120,
-		Height:     720,
-		MinWidth:   760,
-		MinHeight:  480,
+		Title:          "znote",
+		WindowMode:     app.WindowCustomTitlebar,
+		TitlebarHeight: 36,
+		Width:          1120,
+		Height:         720,
+		MinWidth:       760,
+		MinHeight:      480,
 		OnKey:      a.OnGlobalKey,
 		OnShortcut: a.OnShortcut,
 		OnFileDrop: func(event gfx.FileDropEvent) gfx.EventResult {

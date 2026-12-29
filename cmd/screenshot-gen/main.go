@@ -37,9 +37,11 @@ func capture(outPath string, opts vivaadapter.Options, setup func(*vivaadapter.A
 	defer page.Close()
 
 	cfg := desktop.Configure(page, app.Config{
-		Title:      "znote — Heynote (Viva UI)",
-		Width:      1160,
-		Height:     740,
+		Title:          "znote",
+		WindowMode:     app.WindowCustomTitlebar,
+		TitlebarHeight: 36,
+		Width:          1160,
+		Height:         740,
 		OnKey:      a.OnGlobalKey,
 		OnShortcut: a.OnShortcut,
 		OnFileDrop: func(e gfx.FileDropEvent) gfx.EventResult {

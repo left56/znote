@@ -198,6 +198,83 @@ var (
 		gfx.ClosePath(),
 		gfx.MoveTo(21, 15), gfx.LineTo(16, 10), gfx.LineTo(5, 21),
 	)
+
+	// 全字匹配图标：ab + 底部方括号托线（1:1 复刻参考截图）
+	iconWholeWord = lucideIcon(
+		// 字母 a
+		gfx.MoveTo(5.8, 10.6),
+		gfx.CubicTo(6.3, 9.4, 7.5, 9, 8.6, 9),
+		gfx.CubicTo(9.9, 9, 10.6, 9.7, 10.6, 10.8),
+		gfx.LineTo(10.6, 15),
+		gfx.MoveTo(10.6, 12.1),
+		gfx.LineTo(7.6, 12.1),
+		gfx.CubicTo(6.1, 12.1, 5.4, 12.9, 5.4, 13.7),
+		gfx.CubicTo(5.4, 14.6, 6.2, 15.1, 7.5, 15.1),
+		gfx.CubicTo(9, 15.1, 10, 14.4, 10.6, 13.4),
+		// 字母 b
+		gfx.MoveTo(13.6, 6.2), gfx.LineTo(13.6, 15),
+		gfx.MoveTo(13.6, 11),
+		gfx.CubicTo(14.3, 9.6, 15.4, 9, 16.6, 9),
+		gfx.CubicTo(18.1, 9, 19.1, 10.2, 19.1, 12),
+		gfx.CubicTo(19.1, 13.9, 18.1, 15.1, 16.6, 15.1),
+		gfx.CubicTo(15.4, 15.1, 14.3, 14.5, 13.6, 13.2),
+		// 底部方括号托线 └─┘
+		gfx.MoveTo(3.5, 16.8), gfx.LineTo(3.5, 19),
+		gfx.LineTo(20.5, 19), gfx.LineTo(20.5, 16.8),
+	)
+
+	// 正则匹配图标：左下小方点 + 右侧星号 .*
+	iconRegexp = lucideIcon(
+		gfx.MoveTo(4.2, 15.2), gfx.LineTo(6.4, 15.2),
+		gfx.LineTo(6.4, 17.4), gfx.LineTo(4.2, 17.4), gfx.ClosePath(),
+		gfx.MoveTo(14.5, 5.5), gfx.LineTo(14.5, 16.5),
+		gfx.MoveTo(9.7, 8.2), gfx.LineTo(19.3, 13.8),
+		gfx.MoveTo(19.3, 8.2), gfx.LineTo(9.7, 13.8),
+	)
+
+	// 替换当前图标（1:1 参考 VS Code / 截图：弯箭头 + 圆角方框）
+	iconReplaceOne = lucideIcon(
+		gfx.MoveTo(11.5, 4.5), gfx.LineTo(11.5, 11),
+		gfx.MoveTo(9.2, 8.8), gfx.LineTo(11.5, 11.2), gfx.LineTo(13.8, 8.8),
+		gfx.MoveTo(6.5, 12.2), gfx.LineTo(17.5, 12.2),
+		gfx.QuadTo(19, 12.2, 19, 13.7), gfx.LineTo(19, 19),
+		gfx.QuadTo(19, 20.5, 17.5, 20.5), gfx.LineTo(6.5, 20.5),
+		gfx.QuadTo(5, 20.5, 5, 19), gfx.LineTo(5, 13.7),
+		gfx.QuadTo(5, 12.2, 6.5, 12.2), gfx.ClosePath(),
+		// 框内小横线/字符暗示 c
+		gfx.MoveTo(14.1, 14.9),
+		gfx.CubicTo(12.2, 14.2, 10, 15, 10, 16.4),
+		gfx.CubicTo(10, 17.8, 12.2, 18.6, 14.1, 17.9),
+		// 上方 b 指示
+		gfx.MoveTo(16.2, 3.6), gfx.LineTo(16.2, 8.6),
+		gfx.MoveTo(16.2, 6.2),
+		gfx.CubicTo(17.2, 5.4, 18.7, 5.8, 18.7, 7),
+		gfx.CubicTo(18.7, 8.2, 17.2, 8.6, 16.2, 7.8),
+	)
+
+	// 全部替换图标（1:1 参考 VS Code / 截图：弯箭头 + 双层叠放圆角方框）
+	iconReplaceAll = lucideIcon(
+		// 顶部小箭头
+		gfx.MoveTo(6.2, 4.8), gfx.LineTo(6.2, 10.6),
+		gfx.MoveTo(4.0, 8.4), gfx.LineTo(6.2, 10.8), gfx.LineTo(8.4, 8.4),
+		// 后层方框
+		gfx.MoveTo(8.5, 10.8), gfx.LineTo(19, 10.8),
+		gfx.QuadTo(20.5, 10.8, 20.5, 12.3), gfx.LineTo(20.5, 17),
+		// 前层主方框
+		gfx.MoveTo(5.5, 13.5), gfx.LineTo(16, 13.5),
+		gfx.QuadTo(17.5, 13.5, 17.5, 15), gfx.LineTo(17.5, 19.2),
+		gfx.QuadTo(17.5, 20.7, 16, 20.7), gfx.LineTo(5.5, 20.7),
+		gfx.QuadTo(4, 20.7, 4, 19.2), gfx.LineTo(4, 15),
+		gfx.QuadTo(4, 13.5, 5.5, 13.5), gfx.ClosePath(),
+		// 前层内小字暗示
+		gfx.MoveTo(7.4, 17.1), gfx.LineTo(10.0, 17.1),
+		gfx.MoveTo(14.1, 16.0),
+		gfx.CubicTo(12.6, 15.5, 11.4, 16.2, 11.4, 17.1),
+		gfx.CubicTo(11.4, 18.0, 12.6, 18.7, 14.1, 18.2),
+		// 上方 ab 指示
+		gfx.MoveTo(11.2, 6.2), gfx.LineTo(14.0, 6.2),
+		gfx.MoveTo(16.6, 3.6), gfx.LineTo(16.6, 8.2),
+	)
 )
 
 // statusIconButton 在底部状态栏绘制紧凑的纯图标操作按钮，并返回本次是否被点击（同时返回 Box 以供挂载菜单）。

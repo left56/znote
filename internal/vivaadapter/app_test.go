@@ -1035,6 +1035,76 @@ func TestSidebarSearchFolderRenameAndFloatingFind(t *testing.T) {
 	}
 }
 
+func TestCustomFindOverlayOneToOneControls(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	// 默认必须忽略大小写、仅当前块查询、关闭全字与正则
+	if a.findSession.Options.CaseSensitive || a.findSession.Options.WholeWord || a.findSession.Options.Regexp {
+		t.Fatalf("默认查找选项应全为 false: %+v", a.findSession.Options)
+	}
+	if a.FindScope() != FindScopeCurrentBlock {
+		t.Fatalf("默认查找范围应为当前块，实际: %v", a.FindScope())
+	}
+
+	// 打开查找替换卡片并渲染帧
+	a.JumpToBlock(1)
+	a.OpenFindBar(true)
+	a.SetFindQuery("name", "user_name")
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("查找替换卡片渲染失败: %v", err)
+	}
+
+	// Find 与 Replace 输入框必须严格左对齐、同宽
+	fRect, rRect := a.FindInputRects()
+	if fRect.Width <= 0 || rRect.Width <= 0 {
+		t.Fatalf("Find/Replace 输入框尺寸无效: find=%+v replace=%+v", fRect, rRect)
+	}
+	if fRect.X != rRect.X || fRect.Width != rRect.Width {
+		t.Fatalf("Find/Replace 输入框必须严格对齐同宽: find=%+v replace=%+v", fRect, rRect)
+	}
+
+	// 依次点击 4 个行内开关（查找范围、区分大小写 Aa、全字匹配 ab、正则 .*）
+	parts := a.findCanvas.Parts()
+	clickPart := func(part int) {
+		t.Helper()
+		res := a.onFindOverlayPointer(gfx.PointerEvent{
+			Kind:   gfx.PointerDown,
+			Button: gfx.PointerButtonPrimary,
+			Target: parts.At(part),
+		})
+		if !res.Handled {
+			t.Fatalf("点击查找控件 part=%d 未被处理", part)
+		}
+	}
+	clickPart(findPartScope)
+	if a.FindScope() != FindScopeAllBlocks {
+		t.Fatal("点击查找范围按钮后应切换为跨块")
+	}
+	clickPart(findPartCase)
+	if !a.findSession.Options.CaseSensitive {
+		t.Fatal("点击 Aa 后应启用区分大小写")
+	}
+	clickPart(findPartWholeWord)
+	if !a.findSession.Options.WholeWord {
+		t.Fatal("点击 ab 后应启用全字匹配")
+	}
+	clickPart(findPartRegexp)
+	if !a.findSession.Options.Regexp {
+		t.Fatal("点击 .* 后应启用正则匹配")
+	}
+	clickPart(findPartToggleReplace)
+	if a.findReplacing {
+		t.Fatal("点击展开/收起箭头后应折叠替换行")
+	}
+	clickPart(findPartClose)
+	if a.showFind {
+		t.Fatal("点击 × 后应关闭查找栏")
+	}
+}
+
 func lineIndexContaining(doc, substr string) int {
 	for i, line := range strings.Split(doc, "\n") {
 		if strings.Contains(line, substr) {

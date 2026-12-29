@@ -96,13 +96,16 @@ type App struct {
 	selectedLang string
 	lastText     string
 
-	// 查找与替换（默认当前块查询）
-	findBar       *codeeditor.FindBar
-	findSession   find.Session
-	findScope     FindScope
-	findMatches   []text.Span
-	findTruncated bool
-	findErr       error
+	// 查找与替换（1:1 复刻 VS Code / 截图样式，默认当前块查询、默认忽略大小写）
+	findCanvas       codeeditor.Canvas
+	focusFindPending bool
+	lastFindRect     gfx.Rect
+	lastReplaceRect  gfx.Rect
+	findSession      find.Session
+	findScope        FindScope
+	findMatches      []text.Span
+	findTruncated    bool
+	findErr          error
 	findCompiled  *find.Query
 	showFind      bool
 	findReplacing bool
@@ -242,7 +245,6 @@ func NewApp(opts Options) (*App, error) {
 		doc:            doc,
 		backend:        backend,
 		cursorMem:      blockengine.NewBlockCursorMemory(),
-		findBar:        &codeeditor.FindBar{},
 		findScope:      FindScopeCurrentBlock,
 		mathCache:      make(map[string]mathCacheEntry),
 		mathPillByID:   make(map[gfx.ID]mathPillHit),
@@ -285,9 +287,7 @@ func NewApp(opts Options) (*App, error) {
 	a.snapshot.HighlightLine = a.highlightLine
 	a.snapshot.Decorations = &a.decorations
 
-	a.findBar.Key = a.onFindKey
-	a.findBar.Pointer = a.onFindPointer
-	a.findBar.Text = a.onFindText
+	a.initFindCanvas()
 
 	// 构建初始块索引并恢复光标记忆
 	a.index = blockengine.Parse(initialText, nil)
@@ -527,6 +527,7 @@ func (a *App) findSeek() bool {
 func (a *App) openFindBar(replacing bool) {
 	a.showFind = true
 	a.findReplacing = replacing
+	a.focusFindPending = true
 	sel := a.doc.Selection()
 	if sel.Start != sel.End {
 		val := a.doc.String()
@@ -1337,68 +1338,7 @@ func (a *App) syncFindState() {
 	} else {
 		a.snapshot.CurrentMark = text.Span{}
 	}
-
-	scopeLabel := "当前块"
-	if a.findScope == FindScopeAllBlocks {
-		scopeLabel = "跨块"
-	}
-	status := scopeLabel
-	if !a.findSession.Empty() {
-		if a.findErr != nil {
-			status = scopeLabel + " · 正则错误"
-		} else if total == 0 {
-			status = scopeLabel + " · 无匹配"
-		} else {
-			status = fmt.Sprintf("%s · %d/%d", scopeLabel, cur, total)
-			if a.findTruncated {
-				status += "+"
-			}
-		}
-	}
-
-	a.findBar.Snapshot = components.FindBarSnapshot{
-		Find: components.InputSnapshot{
-			ID:          codeeditor.Shown,
-			Label:       "查找",
-			Value:       pattern,
-			Placeholder: "在" + scopeLabel + "中查找…",
-		},
-		Replacement: components.InputSnapshot{
-			ID:          codeeditor.Shown,
-			Label:       "替换",
-			Value:       a.findSession.Replacement.String(),
-			Placeholder: "替换为…",
-		},
-		Replacing:       a.findReplacing,
-		PreviousID:      codeeditor.Shown,
-		NextID:          codeeditor.Shown,
-		CloseID:         codeeditor.Shown,
-		MatchCaseID:     codeeditor.Shown,
-		WholeWordID:     codeeditor.Shown,
-		RegexpID:        codeeditor.Shown,
-		ToggleReplaceID: codeeditor.Shown,
-		ReplaceOneID:    codeeditor.Shown,
-		ReplaceAllID:    codeeditor.Shown,
-		MatchCase:       a.findSession.Options.CaseSensitive,
-		WholeWord:       a.findSession.Options.WholeWord,
-		Regexp:          a.findSession.Options.Regexp,
-		Status:          status,
-		NoResults:       !a.findSession.Empty() && (total == 0 || a.findErr != nil),
-		Disabled:        total == 0,
-		ReplaceOneText:  "替换",
-		ReplaceAllText:  "全部",
-		Labels: components.FindBarLabels{
-			Previous:      "上一个匹配",
-			Next:          "下一个匹配",
-			Close:         "关闭查找",
-			MatchCase:     "区分大小写",
-			WholeWord:     "全字匹配",
-			Regexp:        "正则表达式",
-			ToggleReplace: "切换替换",
-			ReplaceOne:    "替换",
-			ReplaceAll:    "全部替换",
-		},
-	}
+	_ = total
 }
 
 func (a *App) overlapsDelimiterLine(startB, endB int) bool {
@@ -1445,17 +1385,18 @@ func (a *App) View() {
 
 	var editorArea ui.Box
 	ui.Column().Fill().Background(a.theme.Background).Children(func() {
+		// 顶部合并原生窗口标题栏（macOS 红黄绿交通灯居中）与缓冲区标签条
+		a.renderTitleTabBar()
+		ui.Divider()
+
 		ui.Row().Fill().Children(func() {
 			if a.showSidebar {
 				a.renderSidebar()
 				ui.Divider()
 			}
 
-			// 主编辑器区（顶部仅保留干净缓冲区标签条，占据绝大部分窗口空间）
+			// 主编辑器区（占据绝大部分窗口空间）
 			ui.Column().Fill().Children(func() {
-				a.renderBufferTabs()
-				ui.Divider()
-
 				editorArea = ui.Column().Fill()
 				editorArea.Children(func() {
 					a.snapshot.ShowCaret = true
@@ -1488,116 +1429,87 @@ func (a *App) View() {
 	a.lastFrameMs = float64(time.Since(frameStart).Microseconds()) / 1000.0
 }
 
-// renderBufferTabs 渲染编辑器顶部简洁的缓冲区标签条与 + 新建图标按钮。
-func (a *App) renderBufferTabs() {
+// renderTitleTabBar 将窗口自定义标题栏与缓冲区 Tab 标签条合并为统一的 36px 顶栏。
+func (a *App) renderTitleTabBar() {
+	const barH = float32(36)
+	sidebarBg := sidebarSurfaceColor(a.darkTheme)
 	tabBarBg := tabBarSurfaceColor(a.darkTheme)
 	activeTabBg := blockSurfaceColor(a.darkTheme, 0)
 	borderCol := blockHairlineColor(a.darkTheme)
+	leading, trailing := ui.TitlebarInsets()
 
-	ui.Row().FillWidth().Height(32).PadX(4).Gap(2).Items(ui.End).
-		Background(tabBarBg).Children(func() {
-		if a.workspace != nil {
-			wsIdx := a.workspace.Index()
-			canDelete := len(wsIdx.Buffers) > 1
-			for bi, buf := range wsIdx.Buffers {
-				b := buf
-				active := b.ID == wsIdx.ActiveBufferID
-				ui.KeyInt(bi)
-				tab := ui.Column().Height(28).Items(ui.Center).Justify(ui.Center).Radius(4)
-				if active {
-					tab = tab.Background(activeTabBg).Border(1, borderCol)
-				} else {
-					tab = tab.Background(tabBarBg)
-				}
-				tab = tab.Hit(ui.ID(), "标签 "+b.Title)
-				if tab.Clicked() && !active {
-					a.SwitchBuffer(b.ID)
-				}
-				ui.ContextMenu(tab, func(menu *ui.MenuItems) {
-					if menu.Item("重命名缓冲区...").Clicked() {
-						a.OpenRenameBufferModal(b.ID)
-					}
-					if menu.Item("删除缓冲区").Disabled(!canDelete).Destructive().Clicked() {
-						a.DeleteBuffer(b.ID)
-					}
-					menu.Separator()
-					if menu.Item("新建缓冲区...").Clicked() {
-						a.CreateBuffer("")
-					}
-				})
-				fg := a.theme.MutedForeground
-				weight := gfx.WeightRegular
-				if active {
-					fg = a.theme.Foreground
-					weight = gfx.WeightMedium
-				}
-				tab.Children(func() {
+	ui.Row().FillWidth().Height(barH).Background(tabBarBg).Children(func() {
+		if a.showSidebar {
+			// 左侧与侧边栏等宽区域：承载 macOS 交通灯，空白处支持拖动窗口与双击缩放
+			ui.Row().Width(216).FillHeight().Background(sidebarBg).MovesWindow()
+			ui.Row().Width(1).FillHeight().Background(borderCol)
+		} else if leading > 0 {
+			ui.Row().Width(leading).FillHeight().Background(tabBarBg).MovesWindow()
+		} else {
+			ui.Row().Width(8).FillHeight().Background(tabBarBg).MovesWindow()
+		}
+
+		// 右侧标签条区域（空白处同样支持拖动窗口）
+		ui.Row().Fill().PadX(6).Gap(2).Items(ui.End).Background(tabBarBg).MovesWindow().Children(func() {
+			if a.workspace != nil {
+				wsIdx := a.workspace.Index()
+				canDelete := len(wsIdx.Buffers) > 1
+				for bi, buf := range wsIdx.Buffers {
+					b := buf
+					active := b.ID == wsIdx.ActiveBufferID
+					ui.KeyInt(bi)
+					tab := ui.Column().Height(30).Items(ui.Center).Justify(ui.Center).Radius(4)
 					if active {
-						ui.Row().FillWidth().Height(2).Background(a.theme.Accent)
+						tab = tab.Background(activeTabBg).Border(1, borderCol)
+					} else {
+						tab = tab.Background(tabBarBg)
 					}
-					ui.Row().FillHeight().PadX(14).Items(ui.Center).Children(func() {
-						ui.Text(b.Title).FontSize(12).Weight(weight).Color(fg)
+					tab = tab.Hit(ui.ID(), "标签 "+b.Title)
+					if tab.Clicked() && !active {
+						a.SwitchBuffer(b.ID)
+					}
+					ui.ContextMenu(tab, func(menu *ui.MenuItems) {
+						if menu.Item("重命名缓冲区...").Clicked() {
+							a.OpenRenameBufferModal(b.ID)
+						}
+						if menu.Item("删除缓冲区").Disabled(!canDelete).Destructive().Clicked() {
+							a.DeleteBuffer(b.ID)
+						}
+						menu.Separator()
+						if menu.Item("新建缓冲区...").Clicked() {
+							a.CreateBuffer("")
+						}
 					})
-				})
-			}
-		}
-
-		// 末尾紧凑 + 图标按钮（新建缓冲区）
-		plusBtn := ui.Row().Size(28, 27).Items(ui.Center).Justify(ui.Center).Radius(4).
-			Hit(ui.ID(), "新建缓冲区").Tooltip("新建缓冲区 (⌘N)")
-		if plusBtn.Clicked() {
-			a.CreateBuffer("")
-		}
-		plusBtn.Children(func() {
-			ui.Icon(iconPlus).Size(14, 14).Color(a.theme.MutedForeground)
-		})
-		ui.Spacer()
-	})
-}
-
-// renderFloatingFindOverlay 将查找/替换栏浮动锚定在编辑器右上角，不挤压编辑器布局。
-func (a *App) renderFloatingFindOverlay() {
-	baseRect := a.editorPaneRect
-	if baseRect.Width <= 0 || baseRect.Height <= 0 {
-		baseRect = gfx.Rect{X: 216, Y: 33, Width: 944, Height: 681}
-	}
-	overlayW := min(float32(476), max(float32(300), baseRect.Width-24))
-	barH := components.FindBarHeight(a.theme, a.findReplacing)
-	overlayH := max(barH+8, float32(48))
-	bounds := gfx.Rect{
-		X:      baseRect.X + baseRect.Width - overlayW - 14,
-		Y:      baseRect.Y + 8,
-		Width:  overlayW,
-		Height: overlayH,
-	}
-
-	isCurScope := a.findScope == FindScopeCurrentBlock
-	scopeIcon := iconScopeAll
-	scopeTip := "查找范围：跨块（点击切换当前块）"
-	if isCurScope {
-		scopeIcon = iconScopeBlock
-		scopeTip = "查找范围：当前块（点击切换跨块）"
-	}
-	activeBg, activeBorder, _ := activeSidebarRowColors(a.darkTheme)
-	scopeFg := a.theme.MutedForeground
-	if isCurScope {
-		scopeFg = activeBorder
-	}
-
-	ui.Overlay(ui.OverlaySpec{Band: ui.LayerPaneChrome, Bounds: bounds}).Children(func() {
-		ui.Row().Fill().PadX(8).PadY(4).Gap(6).Items(ui.Center).Radius(8).
-			Background(a.theme.Popover).Border(1, a.theme.Border).Shadow(gfx.ShadowMD).Children(func() {
-			scopeBtn := chromeIconButton(scopeIcon, "切换查找范围", scopeTip, isCurScope, scopeFg, activeBg, activeBorder)
-			if scopeBtn.Clicked() {
-				if isCurScope {
-					a.SetFindScope(FindScopeAllBlocks)
-				} else {
-					a.SetFindScope(FindScopeCurrentBlock)
+					fg := a.theme.MutedForeground
+					weight := gfx.WeightRegular
+					if active {
+						fg = a.theme.Foreground
+						weight = gfx.WeightMedium
+					}
+					tab.Children(func() {
+						if active {
+							ui.Row().FillWidth().Height(2).Background(a.theme.Accent)
+						}
+						ui.Row().FillHeight().PadX(14).Items(ui.Center).Children(func() {
+							ui.Text(b.Title).FontSize(12).Weight(weight).Color(fg)
+						})
+					})
 				}
 			}
-			// 给 FindBarView 留出明确的宽度，避免在浮动卡片内挤占左侧作用域图标。
-			findBarW := max(float32(220), overlayW-54)
-			codeeditor.FindBarView("FindBar", a.findBar).Width(findBarW)
+
+			// 末尾紧凑 + 图标按钮（新建缓冲区）
+			plusBtn := ui.Row().Size(28, 30).Items(ui.Center).Justify(ui.Center).Radius(4).
+				Hit(ui.ID(), "新建缓冲区").Tooltip("新建缓冲区 (⌘N)")
+			if plusBtn.Clicked() {
+				a.CreateBuffer("")
+			}
+			plusBtn.Children(func() {
+				ui.Icon(iconPlus).Size(14, 14).Color(a.theme.MutedForeground)
+			})
+			ui.Spacer()
+			if trailing > 0 {
+				ui.Row().Width(trailing).FillHeight()
+			}
 		})
 	})
 }

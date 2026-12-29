@@ -11,7 +11,6 @@ import (
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
-	"github.com/vivaui/viva/ui/codeeditor"
 	"github.com/vivaui/viva/window"
 )
 
@@ -1030,68 +1029,6 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 	}
 
 	return gfx.EventResult{}
-}
-
-// onFindText 提供查找框与替换框各自的 text.Editor。
-func (a *App) onFindText(ctx window.TextInputContext) *window.TextInput {
-	parts := a.findBar.Parts()
-	if ctx.ID == parts.At(codeeditor.PartReplacement) {
-		return &window.TextInput{Editor: &a.findSession.Replacement}
-	}
-	return &window.TextInput{Editor: &a.findSession.Query}
-}
-
-// onFindKey 处理查找替换栏内的 Enter/Shift+Enter/Escape。
-func (a *App) onFindKey(event gfx.KeyEvent) gfx.EventResult {
-	if cmd, ok := components.FindBarCommandForKey(event, true); ok {
-		switch cmd {
-		case components.FindBarNext:
-			a.findStep(true)
-			return gfx.EventResult{Handled: true, Repaint: true}
-		case components.FindBarPrevious:
-			a.findStep(false)
-			return gfx.EventResult{Handled: true, Repaint: true}
-		case components.FindBarCloseCommand:
-			a.showFind = false
-			a.syncDocumentState()
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-	}
-	return gfx.EventResult{}
-}
-
-// onFindPointer 处理查找栏各图标与按钮点击。
-func (a *App) onFindPointer(event gfx.PointerEvent) gfx.EventResult {
-	if event.Kind != gfx.PointerDown || event.Button != gfx.PointerButtonPrimary {
-		return gfx.EventResult{}
-	}
-	parts := a.findBar.Parts()
-	switch event.Target {
-	case parts.At(codeeditor.PartPrevious):
-		a.findStep(false)
-	case parts.At(codeeditor.PartNext):
-		a.findStep(true)
-	case parts.At(codeeditor.PartClose):
-		a.showFind = false
-	case parts.At(codeeditor.PartMatchCase):
-		a.findSession.Options.CaseSensitive = !a.findSession.Options.CaseSensitive
-	case parts.At(codeeditor.PartWholeWord):
-		a.findSession.Options.WholeWord = !a.findSession.Options.WholeWord
-	case parts.At(codeeditor.PartRegexp):
-		a.findSession.Options.Regexp = !a.findSession.Options.Regexp
-	case parts.At(codeeditor.PartToggleReplace):
-		a.findReplacing = !a.findReplacing
-	case parts.At(codeeditor.PartReplaceOne):
-		a.findReplaceCurrent()
-	case parts.At(codeeditor.PartReplaceAll):
-		if count := a.findReplaceAll(); count > 0 {
-			a.statusNotice = "已替换全部匹配"
-		}
-	default:
-		return gfx.EventResult{}
-	}
-	a.syncFindState()
-	return gfx.EventResult{Handled: true, Repaint: true}
 }
 
 // highlightLine 按逻辑行号定位所属块，并使用该块的语言规则生成高亮 Run。
