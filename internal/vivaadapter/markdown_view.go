@@ -89,21 +89,21 @@ func (a *App) renderMarkdownBlockView(b blockengine.Block, blockIdx int) {
 	nodes := markdown.Parse(content)
 
 	ui.Column().Fill().Background(bg).Children(func() {
-		// 简洁顶部模式栏
-		ui.Row().FillWidth().Height(30).PadX(16).Gap(8).Items(ui.Center).Background(a.theme.Card).Children(func() {
-			ui.Text("Markdown 渲染视图").FontSize(11).Weight(gfx.WeightMedium).Muted()
+		// 极简纯图标顶部栏（粘贴图片 / 切换源码）
+		ui.Row().FillWidth().Height(28).PadX(12).Gap(4).Items(ui.Center).Children(func() {
 			ui.Spacer()
-			if ui.Button("粘贴图片").XSmall().Ghost().Clicked() {
+			if chromeIconButton(iconImage, "粘贴图片", "粘贴图片或图文混合内容 (⌘V)", false,
+				a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
 				clipText, _ := a.clipboardRead.Text()
 				if !a.PasteImageOrMixed(clipText) {
 					a.statusNotice = "剪贴板中未检测到图片"
 				}
 			}
-			if ui.Button("编辑源码 (⌘E)").XSmall().Outline().Clicked() {
+			if chromeIconButton(iconCode, "编辑源码", "切换到 Markdown 源码 (⌘E)", false,
+				a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
 				a.ToggleMarkdownMode()
 			}
 		})
-		ui.Divider()
 
 		ui.Scroll().Fill().Children(func() {
 			ui.Column().FillWidth().PadX(28).PadY(20).Gap(10).Children(func() {
@@ -133,20 +133,21 @@ func (a *App) renderMarkdownBlockView(b blockengine.Block, blockIdx int) {
 					}
 				}
 
-				// 底部简洁提示：可快速切换相邻块（保持单文档多块连续工作流）
+				// 底部简洁块跳转图标栏（保持单文档多块连续工作流）
 				if len(a.index.Blocks) > 1 {
 					ui.Spacer().Height(8)
 					ui.Divider()
-					ui.Row().FillWidth().PadY(6).Gap(8).Items(ui.Center).Children(func() {
-						ui.Textf("当前缓冲区共 %d 个块", len(a.index.Blocks)).FontSize(11).Muted()
+					ui.Row().FillWidth().PadY(4).Gap(4).Items(ui.Center).Children(func() {
 						ui.Spacer()
 						if blockIdx > 0 {
-							if ui.Button("← 上一块 (⌘↑)").XSmall().Ghost().Clicked() {
+							if chromeIconButton(iconArrowUp, "上一块", "跳转到上一块 (⌘↑)", false,
+								a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
 								a.NavigateBlock(-1)
 							}
 						}
 						if blockIdx+1 < len(a.index.Blocks) {
-							if ui.Button("下一块 (⌘↓) →").XSmall().Ghost().Clicked() {
+							if chromeIconButton(iconArrowDown, "下一块", "跳转到下一块 (⌘↓)", false,
+								a.theme.MutedForeground, a.theme.Muted, a.theme.Border).Clicked() {
 								a.NavigateBlock(1)
 							}
 						}

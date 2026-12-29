@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -62,6 +63,25 @@ type mathPillHit struct {
 	copyText string
 }
 
+// SidebarTab 表示左侧边栏底部的切换页签。
+type SidebarTab uint8
+
+const (
+	// SidebarTabBuffers 展示文件夹与缓冲区树（默认）。
+	SidebarTabBuffers SidebarTab = iota
+	// SidebarTabSearch 展示跨缓冲区搜索面板。
+	SidebarTabSearch
+)
+
+// BufferSearchHit 描述跨缓冲区搜索命中的单行结果摘要。
+type BufferSearchHit struct {
+	BufferID   string
+	Title      string
+	ByteOffset int
+	RelLine    int // 块内从 1 开始的行号
+	Preview    string
+}
+
 // App 持有 znote 编辑器的完整应用状态与 Viva UI 适配器。
 type App struct {
 	theme     gfx.Theme
@@ -107,7 +127,14 @@ type App struct {
 	activeModal   ModalKind
 	modalOpen     bool
 	modalQuery    string
+	modalTargetID string
 	modalSelected int
+
+	// 侧边栏切换、全局搜索与右下角设置菜单状态
+	sidebarTab         SidebarTab
+	sidebarSearchQuery string
+	settingsMenuOpen   bool
+	editorPaneRect     gfx.Rect
 
 	// 焦点与空块两阶段全选状态
 	editorFocused         bool
@@ -227,7 +254,7 @@ func NewApp(opts Options) (*App, error) {
 		store:          store,
 		saveState:      "已保存",
 		snapshot: components.CodeEditorSnapshot{
-			LineNumbers:           true,
+			LineNumbers:           false,
 			CurrentLine:           true,
 			MatchBrackets:         true,
 			FoldGutter:            false,
@@ -317,6 +344,9 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 		snapshot.HorizontalScrollbarID = parts.At(1)
 	}
 	a.editorFocused = d.Canvas != nil && d.Canvas.Focused() == d.Node.ID
+	if d.Rect.Width > 0 && d.Rect.Height > 0 {
+		a.editorPaneRect = d.Rect
+	}
 
 	// 先绘制纯实色交替邻近块背景，消除 Viva textEntryTokens 在暗色模式下自动叠加的灰白“贴膜”与外边框。
 	a.paintBlockBackgrounds(d, snapshot)
@@ -407,8 +437,9 @@ func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeE
 }
 
 // paintBlockOverlays 在编辑器画布之上绘制：
-// 1. 隐藏 ∞∞∞<lang> 分隔符原文本，仅用当前块自身实色背景填充并绘制 1px 柔和细分隔线；
-// 2. 为 Math Block 的每行紧跟文本末尾绘制可点击快速复制的翠绿结果胶囊按钮。
+// 1. 干净的 44px 块内独立行号槽（每个块均从 1 开始计行号）与 1px 竖分隔线；
+// 2. 隐藏 ∞∞∞<lang> 分隔符原文本，仅用当前块自身实色背景填充并绘制 1px 柔和横分隔线；
+// 3. 为 Math Block 的每行紧跟文本末尾绘制可点击快速复制的翠绿结果胶囊按钮。
 func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
 	a.mathPills = a.mathPills[:0]
 	clear(a.mathPillByID)
@@ -435,7 +466,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		barWidth = 12
 	}
 	decorWidth := a.decorations.GutterWidth
-	// 已关闭 FoldGutter，不再预留 16px 折叠列宽，保持像素级几何对齐。
+	// 已关闭 Viva 全局行号与 FoldGutter，仅保留自绘的块内行号槽宽度。
 	foldLane := float32(0)
 	numberLane := float32(0)
 	if snapshot.LineNumbers {
@@ -443,8 +474,6 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		numberLane = float32(max(countDecimalDigits(lines), 2)+2) * cellWidth
 	}
 	inset := theme.Metrics.TextInsetX()
-	maskStartX := bounds.X + inset + decorWidth + foldLane + 1
-	maskWidth := max(0, bounds.X+bounds.Width-barWidth-1-maskStartX)
 	contentX := bounds.X + inset + decorWidth + foldLane + numberLane
 	textOriginX := contentX - a.code.ScrollX()
 	tabWidth := snapshot.TabWidth
@@ -452,11 +481,12 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		tabWidth = 4
 	}
 	parts := a.editorCanvas.Parts()
-	if maskWidth <= 0 || contentH <= 0 {
+	if decorWidth <= 0 || contentH <= 0 {
 		return
 	}
 
 	firstVisLine, lastVisLine := a.code.VisibleLines()
+	caretLine := editorcore.PositionAt(a.index.Text, snapshot.Caret).Line
 	lineTopY := func(line int) (float32, bool) {
 		if line < 0 || line >= len(a.index.LineStarts) {
 			return 0, false
@@ -468,17 +498,29 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		return contentY + yDoc - scrollY, true
 	}
 
-	// 裁剪至编辑器主体内容区，避免覆盖工具栏/状态栏与滚动条。
+	gutterDivColor := gutterDividerColor(a.darkTheme)
+	// 先绘制整列 1px 行号槽竖分隔线（贯穿编辑区高度，形成类似 Heynote 的干净边框）
+	if decorWidth > 1 {
+		canvas.Fill(gfx.Rect{
+			X:      bounds.X + decorWidth - 1,
+			Y:      bounds.Y,
+			Width:  1,
+			Height: bounds.Height,
+		}, gutterDivColor)
+	}
+
+	// 裁剪至包含行号槽的编辑器内容区，避免覆盖标签条/状态栏与滚动条。
 	clipRect := gfx.Rect{
-		X:      bounds.X + decorWidth + 1,
+		X:      bounds.X,
 		Y:      contentY,
-		Width:  max(0, bounds.Width-decorWidth-barWidth-2),
+		Width:  max(0, bounds.Width-barWidth),
 		Height: contentH,
 	}
 	canvas.Clip(clipRect)
 	defer canvas.Unclip()
 
 	hairline := blockHairlineColor(a.darkTheme)
+	numFontSize := max(11, size*0.88)
 
 	for i, b := range a.index.Blocks {
 		if b.EndLine < firstVisLine || b.StartLine > lastVisLine {
@@ -486,16 +528,24 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		}
 		blockBg := blockSurfaceColor(a.darkTheme, i)
 
-		// 1. 隐藏 ∞∞∞<lang> 分隔符行原文本，用当前块纯实色填充并绘制 1px 细分隔线
+		// 1. 隐藏 ∞∞∞<lang> 分隔符行原文本，用当前块纯实色填充并绘制 1px 细横分隔线
 		if b.HasDelimiter && b.StartLine >= firstVisLine && b.StartLine <= lastVisLine {
 			if yDelim, ok := lineTopY(b.StartLine); ok {
 				if yDelim+lineHeight > contentY && yDelim < contentY+contentH {
 					canvas.Fill(gfx.Rect{
-						X:      bounds.X + decorWidth,
+						X:      bounds.X,
 						Y:      yDelim,
-						Width:  max(0, bounds.Width-decorWidth-barWidth),
+						Width:  max(0, bounds.Width-barWidth),
 						Height: lineHeight,
 					}, blockBg)
+					if decorWidth > 1 {
+						canvas.Fill(gfx.Rect{
+							X:      bounds.X + decorWidth - 1,
+							Y:      yDelim,
+							Width:  1,
+							Height: lineHeight,
+						}, gutterDivColor)
+					}
 					if i > 0 {
 						canvas.Fill(gfx.Rect{
 							X:      bounds.X,
@@ -508,7 +558,36 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			}
 		}
 
-		// 2. Math Block 行内跟随文本的可点击快速复制结果胶囊按钮
+		// 2. 绘制块内独立行号（每个块正文首行均从 1 开始计行号）
+		visContentStart := max(b.ContentStartLine, firstVisLine)
+		visContentEnd := min(b.EndLine, lastVisLine)
+		for docLine := visContentStart; docLine <= visContentEnd; docLine++ {
+			yRow, ok := lineTopY(docLine)
+			if !ok || yRow+lineHeight <= contentY || yRow >= contentY+contentH {
+				continue
+			}
+			relLine := docLine - b.ContentStartLine + 1
+			numStyle := gfx.TextStyle{
+				Size:     numFontSize,
+				Weight:   gfx.WeightRegular,
+				Color:    gutterNumberColor(a.darkTheme, docLine == caretLine),
+				Mono:     true,
+				MonoFace: snapshot.MonoFace,
+			}
+			canvas.LabelAligned(
+				strconv.Itoa(relLine),
+				gfx.Rect{
+					X:      bounds.X + 4,
+					Y:      yRow,
+					Width:  max(0, decorWidth-14),
+					Height: lineHeight,
+				},
+				numStyle,
+				gfx.AlignRight,
+			)
+		}
+
+		// 3. Math Block 行内跟随文本的可点击快速复制结果胶囊按钮
 		if b.Language == blockengine.LangMath && b.ContentStart < b.ContentEnd {
 			results := a.evalMathBlock(b)
 			val := a.index.Text
@@ -984,17 +1063,143 @@ func (a *App) ToggleFolderExpanded(id string) {
 	_ = a.workspace.ToggleFolderExpanded(id)
 }
 
+// SidebarTab 返回左侧边栏当前激活页签。
+func (a *App) SidebarTab() SidebarTab { return a.sidebarTab }
+
+// SetSidebarTab 切换左侧边栏底部页签（Buffers / Search）。
+func (a *App) SetSidebarTab(tab SidebarTab) { a.sidebarTab = tab }
+
+// ActiveBlockRelativePosition 返回当前光标在活动块内的 1-based 行号与列号。
+func (a *App) ActiveBlockRelativePosition() (line, col int) {
+	val := a.doc.String()
+	caretB := a.doc.ByteOffset(a.doc.Caret())
+	pos := editorcore.PositionAt(val, caretB)
+	relLine := pos.Line + 1
+	if a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+		b := a.index.Blocks[a.activeBlock]
+		relLine = max(1, pos.Line-b.ContentStartLine+1)
+	}
+	return relLine, pos.Column + 1
+}
+
+// RenameFolderByID 重命名指定文件夹。
+func (a *App) RenameFolderByID(id, newName string) {
+	if a.workspace == nil {
+		return
+	}
+	if err := a.workspace.RenameFolder(id, newName); err != nil {
+		a.statusNotice = err.Error()
+		return
+	}
+	a.statusNotice = "已重命名文件夹: " + newName
+}
+
+// RenameBufferByID 重命名指定缓冲区。
+func (a *App) RenameBufferByID(id, newTitle string) {
+	if a.workspace == nil {
+		return
+	}
+	if err := a.workspace.RenameBuffer(id, newTitle); err != nil {
+		a.statusNotice = err.Error()
+		return
+	}
+	a.statusNotice = "已重命名为: " + newTitle
+}
+
+// MoveBufferToFolder 将指定缓冲区移动到目标文件夹（folderID 为空表示根目录）。
+func (a *App) MoveBufferToFolder(bufferID, folderID string) {
+	if a.workspace == nil {
+		return
+	}
+	if err := a.workspace.MoveBufferToFolder(bufferID, folderID); err != nil {
+		a.statusNotice = err.Error()
+		return
+	}
+	a.statusNotice = "已移动缓冲区"
+}
+
+// SearchAcrossBuffers 在全部缓冲区中执行大小写不敏感子串搜索（自动跳过隐藏分隔符行）。
+func (a *App) SearchAcrossBuffers(query string) []BufferSearchHit {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || a.workspace == nil {
+		return nil
+	}
+	wsIdx := a.workspace.Index()
+	const maxHits = 100
+	var hits []BufferSearchHit
+	for _, buf := range wsIdx.Buffers {
+		if len(hits) >= maxHits {
+			break
+		}
+		var content string
+		if buf.ID == wsIdx.ActiveBufferID {
+			content = a.doc.String()
+		} else {
+			var err error
+			content, err = a.workspace.LoadBufferContent(buf.ID)
+			if err != nil {
+				continue
+			}
+		}
+		idx := blockengine.Parse(content, nil)
+		for _, b := range idx.Blocks {
+			if len(hits) >= maxHits {
+				break
+			}
+			blockText := idx.BlockContent(b)
+			if blockText == "" {
+				continue
+			}
+			lines := strings.Split(blockText, "\n")
+			for li, line := range lines {
+				if len(hits) >= maxHits {
+					break
+				}
+				lower := strings.ToLower(line)
+				col := strings.Index(lower, q)
+				if col < 0 {
+					continue
+				}
+				preview := strings.TrimSpace(line)
+				runes := []rune(preview)
+				if len(runes) > 34 {
+					preview = string(runes[:33]) + "…"
+				}
+				lineStartB := b.ContentStart
+				if b.ContentStartLine+li < len(idx.LineStarts) {
+					lineStartB = idx.LineStarts[b.ContentStartLine+li]
+				}
+				hits = append(hits, BufferSearchHit{
+					BufferID:   buf.ID,
+					Title:      buf.Title,
+					ByteOffset: lineStartB + col,
+					RelLine:    li + 1,
+					Preview:    preview,
+				})
+			}
+		}
+	}
+	return hits
+}
+
 // CreateBuffer 新建笔记缓冲区并立即切换（⌘+N）。
 func (a *App) CreateBuffer(title string) string {
+	folderID := ""
+	if a.workspace != nil {
+		if cur, ok := a.workspace.ActiveBuffer(); ok {
+			folderID = cur.FolderID
+		}
+	}
+	return a.CreateBufferInFolder(title, folderID)
+}
+
+// CreateBufferInFolder 在指定文件夹（为空表示根目录）新建空 Markdown 缓冲区并立即切换。
+func (a *App) CreateBufferInFolder(title, folderID string) string {
 	if a.workspace == nil {
 		return ""
 	}
 	_ = a.SaveNow()
-	folderID := ""
-	if cur, ok := a.workspace.ActiveBuffer(); ok {
-		folderID = cur.FolderID
-	}
-	meta, err := a.workspace.CreateBuffer(title, folderID, "∞∞∞markdown\n")
+	meta, err := a.workspace.CreateBuffer(title, folderID, "")
 	if err != nil {
 		a.statusNotice = err.Error()
 		return ""
@@ -1406,50 +1611,16 @@ func (a *App) syncDocumentState() {
 	a.snapshot.Wrap = a.wrap
 }
 
-// syncDecorations 在 gutter 最左侧绘制 4px 邻近块交替色条（无激活/非激活明暗区别）。
+// syncDecorations 为自绘的块内独立行号槽固定预留 44px 宽度（无彩色左条，保持干净极简边框）。
 func (a *App) syncDecorations() {
 	if a.index == nil || len(a.index.LineStarts) == 0 {
 		a.decorations.GutterWidth = 0
 		a.decorations.GutterBars = nil
 		return
 	}
-	a.decorations.GutterWidth = 4
+	a.decorations.GutterWidth = 44
 	a.decorations.GutterBackground = gfx.Color{}
-
-	// 对于超大文档（>5000 行）仅保留活动块指示条，避免每帧验证数万条 GutterBar。
-	lineCount := len(a.index.LineStarts)
-	if lineCount > 5000 {
-		if a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
-			b := a.index.Blocks[a.activeBlock]
-			color := blockEdgeColor(a.darkTheme, a.activeBlock)
-			span := min(b.EndLine-b.StartLine+1, 200)
-			bars := make([]components.CodeEditorGutterBar, 0, span)
-			for line := b.StartLine; line <= b.EndLine && len(bars) < 200; line++ {
-				bars = append(bars, components.CodeEditorGutterBar{
-					Line:       line,
-					Fill:       color,
-					JoinBefore: line > b.StartLine,
-					JoinAfter:  line < b.EndLine,
-				})
-			}
-			a.decorations.GutterBars = bars
-		}
-		return
-	}
-
-	bars := a.decorations.GutterBars[:0]
-	for i, b := range a.index.Blocks {
-		color := blockEdgeColor(a.darkTheme, i)
-		for line := b.StartLine; line <= b.EndLine && line < lineCount; line++ {
-			bars = append(bars, components.CodeEditorGutterBar{
-				Line:       line,
-				Fill:       color,
-				JoinBefore: line > b.StartLine,
-				JoinAfter:  line < b.EndLine,
-			})
-		}
-	}
-	a.decorations.GutterBars = bars
+	a.decorations.GutterBars = nil
 }
 
 func (a *App) syncFindState() {
@@ -1600,58 +1771,34 @@ func (a *App) RunInlineBenchmark() {
 	a.statusNotice = "已完成 10KB~10MB 基准测试"
 }
 
-// View 声明 znote 的完整原生界面布局（克制的 Heynote 开发者草稿本风格）。
+// View 声明 znote 的完整原生界面布局（对齐 Heynote 极简边框、标签条、左侧文件树与翠绿图标状态栏）。
 func (a *App) View() {
 	frameStart := time.Now()
 	a.syncDocumentState()
 
+	var editorArea ui.Box
 	ui.Column().Fill().Background(a.theme.Background).Children(func() {
-		a.renderToolbar()
-		ui.Divider()
-
 		ui.Row().Fill().Children(func() {
 			if a.showSidebar {
 				a.renderSidebar()
 				ui.Divider()
 			}
 
-			// 主编辑器区（占据窗口绝大部分空间）
+			// 主编辑器区（顶部仅保留干净缓冲区标签条，占据绝大部分窗口空间）
 			ui.Column().Fill().Children(func() {
-				if a.showFind {
-					ui.Row().FillWidth().PadX(8).PadY(4).Gap(6).Items(ui.Center).Background(a.theme.Card).Children(func() {
-						ui.Row().Gap(2).Items(ui.Center).Children(func() {
-							curBtn := ui.Button("当前块").XSmall()
-							if a.findScope == FindScopeCurrentBlock {
-								if curBtn.Secondary().Clicked() {
-									a.SetFindScope(FindScopeCurrentBlock)
-								}
-							} else {
-								if curBtn.Ghost().Clicked() {
-									a.SetFindScope(FindScopeCurrentBlock)
-								}
-							}
-							allBtn := ui.Button("跨块").XSmall()
-							if a.findScope == FindScopeAllBlocks {
-								if allBtn.Secondary().Clicked() {
-									a.SetFindScope(FindScopeAllBlocks)
-								}
-							} else {
-								if allBtn.Ghost().Clicked() {
-									a.SetFindScope(FindScopeAllBlocks)
-								}
-							}
-						})
-						codeeditor.FindBarView("FindBar", a.findBar).FillWidth()
-					})
-					ui.Divider()
-				}
-				if a.IsActiveBlockMarkdownRendered() && !a.showFind {
-					b := a.index.Blocks[a.activeBlock]
-					a.renderMarkdownBlockView(b, a.activeBlock)
-				} else {
-					a.snapshot.ShowCaret = true
-					codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
-				}
+				a.renderBufferTabs()
+				ui.Divider()
+
+				editorArea = ui.Column().Fill()
+				editorArea.Children(func() {
+					if a.IsActiveBlockMarkdownRendered() && !a.showFind {
+						b := a.index.Blocks[a.activeBlock]
+						a.renderMarkdownBlockView(b, a.activeBlock)
+					} else {
+						a.snapshot.ShowCaret = true
+						codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
+					}
+				})
 			})
 
 			if a.showDiagnostics {
@@ -1660,230 +1807,351 @@ func (a *App) View() {
 			}
 		})
 
-		ui.Divider()
 		a.renderStatusBar()
 	})
 
+	if r := editorArea.Rect(); r.Width > 0 && r.Height > 0 {
+		a.editorPaneRect = r
+	}
+
+	if a.showFind {
+		a.renderFloatingFindOverlay()
+	}
 	a.renderActiveModal()
 	a.lastFrameMs = float64(time.Since(frameStart).Microseconds()) / 1000.0
 }
 
-func (a *App) renderToolbar() {
-	prevLang := a.selectedLang
-	sampleIDs := make([]string, len(a.sampleList))
-	sampleTitles := make(map[string]string, len(a.sampleList))
-	for i, s := range a.sampleList {
-		sampleIDs[i] = s.ID
-		sampleTitles[s.ID] = s.Title
+// renderBufferTabs 渲染编辑器顶部简洁的缓冲区标签条与 + 新建图标按钮。
+func (a *App) renderBufferTabs() {
+	tabBarBg := tabBarSurfaceColor(a.darkTheme)
+	activeTabBg := blockSurfaceColor(a.darkTheme, 0)
+	borderCol := blockHairlineColor(a.darkTheme)
+
+	ui.Row().FillWidth().Height(32).PadX(4).Gap(2).Items(ui.End).
+		Background(tabBarBg).Children(func() {
+		if a.workspace != nil {
+			wsIdx := a.workspace.Index()
+			canDelete := len(wsIdx.Buffers) > 1
+			for bi, buf := range wsIdx.Buffers {
+				b := buf
+				active := b.ID == wsIdx.ActiveBufferID
+				ui.KeyInt(bi)
+				tab := ui.Row().Height(27).PadX(14).Gap(6).Items(ui.Center).Radius(4)
+				if active {
+					tab = tab.Background(activeTabBg).Border(1, borderCol)
+				} else {
+					tab = tab.Background(tabBarBg)
+				}
+				tab = tab.Hit(ui.ID(), "标签 "+b.Title)
+				if tab.Clicked() && !active {
+					a.SwitchBuffer(b.ID)
+				}
+				ui.ContextMenu(tab, func(menu *ui.MenuItems) {
+					if menu.Item("重命名缓冲区...").Clicked() {
+						a.OpenRenameBufferModal(b.ID)
+					}
+					if menu.Item("删除缓冲区").Disabled(!canDelete).Destructive().Clicked() {
+						a.DeleteBuffer(b.ID)
+					}
+					menu.Separator()
+					if menu.Item("新建缓冲区...").Clicked() {
+						a.CreateBuffer("")
+					}
+				})
+				fg := a.theme.MutedForeground
+				weight := gfx.WeightRegular
+				if active {
+					fg = a.theme.Foreground
+					weight = gfx.WeightMedium
+				}
+				tab.Children(func() {
+					ui.Text(b.Title).FontSize(12).Weight(weight).Color(fg)
+				})
+			}
+		}
+
+		// 末尾紧凑 + 图标按钮（新建缓冲区）
+		plusBtn := ui.Row().Size(28, 27).Items(ui.Center).Justify(ui.Center).Radius(4).
+			Hit(ui.ID(), "新建缓冲区").Tooltip("新建缓冲区 (⌘N)")
+		if plusBtn.Clicked() {
+			a.CreateBuffer("")
+		}
+		plusBtn.Children(func() {
+			ui.Icon(iconPlus).Size(14, 14).Color(a.theme.MutedForeground)
+		})
+		ui.Spacer()
+	})
+}
+
+// renderFloatingFindOverlay 将查找/替换栏浮动锚定在编辑器右上角，不挤压编辑器布局。
+func (a *App) renderFloatingFindOverlay() {
+	baseRect := a.editorPaneRect
+	if baseRect.Width <= 0 || baseRect.Height <= 0 {
+		baseRect = gfx.Rect{X: 216, Y: 33, Width: 944, Height: 681}
+	}
+	overlayW := min(float32(476), max(float32(300), baseRect.Width-24))
+	barH := components.FindBarHeight(a.theme, a.findReplacing)
+	overlayH := max(barH+8, float32(48))
+	bounds := gfx.Rect{
+		X:      baseRect.X + baseRect.Width - overlayW - 14,
+		Y:      baseRect.Y + 8,
+		Width:  overlayW,
+		Height: overlayH,
 	}
 
-	ui.Row().FillWidth().Height(36).PadX(8).Gap(6).Items(ui.Center).
-		Background(a.theme.Card).Children(func() {
-		sidebarLabel := "块栏"
-		if a.showSidebar {
-			if ui.Button(sidebarLabel).XSmall().Secondary().Clicked() {
-				a.SetShowSidebar(false)
+	isCurScope := a.findScope == FindScopeCurrentBlock
+	scopeIcon := iconScopeAll
+	scopeTip := "查找范围：跨块（点击切换当前块）"
+	if isCurScope {
+		scopeIcon = iconScopeBlock
+		scopeTip = "查找范围：当前块（点击切换跨块）"
+	}
+	activeBg, activeBorder, _ := activeSidebarRowColors(a.darkTheme)
+	scopeFg := a.theme.MutedForeground
+	if isCurScope {
+		scopeFg = activeBorder
+	}
+
+	ui.Overlay(ui.OverlaySpec{Band: ui.LayerPaneChrome, Bounds: bounds}).Children(func() {
+		ui.Row().Fill().PadX(8).PadY(4).Gap(6).Items(ui.Center).Radius(8).
+			Background(a.theme.Popover).Border(1, a.theme.Border).Shadow(gfx.ShadowMD).Children(func() {
+			scopeBtn := chromeIconButton(scopeIcon, "切换查找范围", scopeTip, isCurScope, scopeFg, activeBg, activeBorder)
+			if scopeBtn.Clicked() {
+				if isCurScope {
+					a.SetFindScope(FindScopeAllBlocks)
+				} else {
+					a.SetFindScope(FindScopeCurrentBlock)
+				}
 			}
-		} else {
-			if ui.Button(sidebarLabel).XSmall().Ghost().Clicked() {
-				a.SetShowSidebar(true)
-			}
-		}
-
-		if ui.Button("+ 块").XSmall().Outline().Clicked() {
-			a.CreateBlockAfterActive(blockengine.DefaultLanguage)
-		}
-		if ui.Button("删除").XSmall().Ghost().Clicked() {
-			a.DeleteActiveBlock()
-		}
-
-		ui.Select(&a.selectedLang, blockengine.SupportedLanguages, langservice.DisplayName).Width(116)
-		if a.selectedLang != prevLang {
-			a.ChangeActiveBlockLanguage(a.selectedLang)
-		}
-
-		if a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) &&
-			a.index.Blocks[a.activeBlock].Language == blockengine.LangMarkdown {
-			modeLabel := "源码"
-			if !a.IsActiveBlockMarkdownRendered() {
-				modeLabel = "渲染"
-			}
-			if ui.Button(modeLabel).XSmall().Outline().Clicked() {
-				a.ToggleMarkdownMode()
-			}
-		}
-
-		if ui.Button("检测").XSmall().Ghost().Clicked() {
-			a.DetectActiveBlockLanguage()
-		}
-		if ui.Button("格式化").XSmall().Ghost().Clicked() {
-			a.FormatActiveBlock()
-		}
-
-		ui.Spacer()
-
-		if ui.Button("命令").XSmall().Ghost().Clicked() {
-			a.OpenModal(ModalCommandPalette)
-		}
-
-		wrapLabel := "折行"
-		if a.wrap {
-			if ui.Button(wrapLabel).XSmall().Secondary().Clicked() {
-				a.SetWrap(false)
-			}
-		} else {
-			if ui.Button(wrapLabel).XSmall().Ghost().Clicked() {
-				a.SetWrap(true)
-			}
-		}
-
-		if ui.Button("查找").XSmall().Ghost().Clicked() {
-			a.openFindBar(false)
-		}
-
-		ui.Select(&a.selectedSample, sampleIDs, func(id string) string {
-			return sampleTitles[id]
-		}).Width(132)
-		if a.selectedSample != a.lastSample {
-			a.LoadSample(a.selectedSample)
-		}
-
-		themeLabel := "亮色"
-		if !a.darkTheme {
-			themeLabel = "暗色"
-		}
-		if ui.Button(themeLabel).XSmall().Ghost().Clicked() {
-			a.SetDarkTheme(!a.darkTheme)
-		}
-
-		diagBtn := ui.Button("诊断").XSmall()
-		if a.showDiagnostics {
-			if diagBtn.Secondary().Clicked() {
-				a.showDiagnostics = false
-			}
-		} else {
-			if diagBtn.Ghost().Clicked() {
-				a.showDiagnostics = true
-			}
-		}
+			// 给 FindBarView 留出明确的宽度，避免在浮动卡片内挤占左侧作用域图标。
+			findBarW := max(float32(220), overlayW-54)
+			codeeditor.FindBarView("FindBar", a.findBar).Width(findBarW)
+		})
 	})
 }
 
 func (a *App) renderSidebar() {
-	ui.Column().Width(232).FillHeight().Pad(6).Gap(6).Background(a.theme.Card).Children(func() {
-		// 上半区：文件夹与多缓冲区
-		ui.Row().FillWidth().PadX(4).Gap(2).Items(ui.Center).Children(func() {
-			ui.Text("笔记库").FontSize(11).Weight(gfx.WeightSemibold).Muted()
-			ui.Spacer()
-			if ui.Button("+笔记").XSmall().Ghost().Clicked() {
-				a.CreateBuffer("")
-			}
-			if ui.Button("+目录").XSmall().Ghost().Clicked() {
-				a.OpenModal(ModalNewFolder)
-			}
-		})
+	sidebarBg := sidebarSurfaceColor(a.darkTheme)
+	activeBg, activeBorder, activeFg := activeSidebarRowColors(a.darkTheme)
+	borderCol := blockHairlineColor(a.darkTheme)
 
-		ui.Scroll().Height(220).FillWidth().Children(func() {
-			ui.Column().FillWidth().Gap(2).Children(func() {
-				if a.workspace == nil {
-					return
-				}
-				wsIdx := a.workspace.Index()
-				renderBuf := func(buf persistence.BufferMeta, indent float32) {
-					id := buf.ID
-					active := id == wsIdx.ActiveBufferID
-					bg := a.theme.Card
-					fg := a.theme.MutedForeground
-					if active {
-						bg = a.theme.Muted
-						fg = a.theme.Foreground
-					}
-					row := ui.Row().FillWidth().Height(24).PadX(8+indent).Gap(6).Radius(4).
-						Items(ui.Center).Background(bg).Clip().Hit(ui.ID(), "缓冲区 "+buf.Title)
-					if row.Clicked() {
-						a.SwitchBuffer(id)
-					}
-					row.Children(func() {
-						ui.Text(buf.Title).FontSize(11).Color(fg)
-					})
-				}
-
-				for fi, f := range wsIdx.Folders {
-					folderID := f.ID
-					icon := "▾"
-					if !f.Expanded {
-						icon = "▸"
-					}
-					ui.KeyInt(fi)
-					frow := ui.Row().FillWidth().Height(24).PadX(4).Gap(4).Radius(4).Items(ui.Center).
-						Hit(ui.ID(), "文件夹 "+f.Name)
-					if frow.Clicked() {
-						a.ToggleFolderExpanded(folderID)
-					}
-					frow.Children(func() {
-						ui.Text(icon).FontSize(10).Muted()
-						ui.Text(f.Name).FontSize(11).Weight(gfx.WeightMedium).Color(a.theme.Foreground)
-					})
-					if f.Expanded {
-						for bi, buf := range wsIdx.Buffers {
-							if buf.FolderID == folderID {
-								ui.KeyInt(1000 + fi*100 + bi)
-								renderBuf(buf, 12)
-							}
-						}
-					}
-				}
-				for bi, buf := range wsIdx.Buffers {
-					if buf.FolderID == "" {
-						ui.KeyInt(5000 + bi)
-						renderBuf(buf, 0)
-					}
-				}
-			})
+	ui.Column().Width(216).FillHeight().Background(sidebarBg).Children(func() {
+		// 主内容区（已移除“快速定位块 / 当前块”列表，仅保留干净文件树或全局搜索）
+		ui.Column().Fill().Pad(6).Gap(4).Children(func() {
+			if a.sidebarTab == SidebarTabBuffers {
+				a.renderSidebarFileTree(sidebarBg, activeBg, activeBorder, activeFg, borderCol)
+			} else {
+				a.renderSidebarSearch(sidebarBg)
+			}
 		})
 
 		ui.Divider()
 
-		// 下半区：当前缓冲区块跳转（不展示块类型与折叠箭头）
-		ui.Row().FillWidth().PadX(4).Items(ui.Center).Children(func() {
-			ui.Textf("当前块 (%d)", len(a.index.Blocks)).FontSize(11).Weight(gfx.WeightSemibold).Muted()
-			ui.Spacer()
-			if ui.Button("↑").XSmall().Ghost().Clicked() {
-				a.NavigateBlock(-1)
-			}
-			if ui.Button("↓").XSmall().Ghost().Clicked() {
-				a.NavigateBlock(1)
-			}
-		})
-
-		ui.Scroll().Fill().Children(func() {
-			ui.Column().FillWidth().Gap(2).Children(func() {
-				for i, b := range a.index.Blocks {
-					idx := i
-					isActive := idx == a.activeBlock
-					bg := a.theme.Card
-					textColor := a.theme.MutedForeground
-					badgeColor := blockEdgeColor(a.darkTheme, idx)
-					if isActive {
-						bg = a.theme.Muted
-						textColor = a.theme.Foreground
+		// 底部 2-Tab 切换栏：Buffers | Search（对齐 Heynote 布局）
+		ui.Row().FillWidth().Height(30).Items(ui.Center).Background(sidebarBg).Children(func() {
+			renderBottomTab := func(tab SidebarTab, icon gfx.Icon, label string) {
+				active := a.sidebarTab == tab
+				fg := a.theme.MutedForeground
+				weight := gfx.WeightRegular
+				if active {
+					fg = a.theme.Foreground
+					weight = gfx.WeightMedium
+				}
+				col := ui.Column().Fill().Items(ui.Center).Justify(ui.Center).Hit(ui.ID(), label)
+				if col.Clicked() {
+					a.SetSidebarTab(tab)
+				}
+				col.Children(func() {
+					if active {
+						ui.Row().FillWidth().Height(2).Background(activeBorder)
+					} else {
+						ui.Row().FillWidth().Height(2)
 					}
-					preview := b.Preview
-					if len([]rune(preview)) > 24 {
-						preview = string([]rune(preview)[:23]) + "…"
-					}
-					ui.KeyInt(idx)
-					itemRow := ui.Row().FillWidth().Height(25).PadX(8).Gap(6).Radius(4).Items(ui.Center).
-						Background(bg).Clip().Hit(ui.ID(), fmt.Sprintf("块 %d %s", idx+1, b.Preview))
-					if itemRow.Clicked() {
-						a.JumpToBlock(idx)
-					}
-					itemRow.Children(func() {
-						ui.Textf("%d", idx+1).FontSize(10).Mono().Weight(gfx.WeightSemibold).Color(badgeColor)
-						ui.Text(preview).FontSize(11).Color(textColor)
+					ui.Row().Fill().Gap(5).Items(ui.Center).Justify(ui.Center).Children(func() {
+						ui.Icon(icon).Size(13, 13).Color(fg)
+						ui.Text(label).FontSize(11).Weight(weight).Color(fg)
 					})
+				})
+			}
+
+			renderBottomTab(SidebarTabBuffers, iconBuffers, "Buffers")
+			renderBottomTab(SidebarTabSearch, iconSearch, "Search")
+		})
+	})
+}
+
+func (a *App) renderSidebarFileTree(sidebarBg, activeBg, activeBorder, activeFg, guideCol gfx.Color) {
+	if a.workspace == nil {
+		return
+	}
+	wsIdx := a.workspace.Index()
+	canDeleteBuf := len(wsIdx.Buffers) > 1
+
+	attachBufferContextMenu := func(target ui.Box, b persistence.BufferMeta) {
+		ui.ContextMenu(target, func(menu *ui.MenuItems) {
+			if menu.Item("重命名缓冲区...").Clicked() {
+				a.OpenRenameBufferModal(b.ID)
+			}
+			menu.Sub("移动到文件夹", func(sub *ui.MenuItems) {
+				if sub.Item("根目录").Checked(b.FolderID == "").Clicked() {
+					a.MoveBufferToFolder(b.ID, "")
+				}
+				for _, f := range wsIdx.Folders {
+					folder := f
+					if sub.Item(folder.Name).Checked(b.FolderID == folder.ID).Clicked() {
+						a.MoveBufferToFolder(b.ID, folder.ID)
+					}
 				}
 			})
+			if menu.Item("删除缓冲区").Disabled(!canDeleteBuf).Destructive().Clicked() {
+				a.DeleteBuffer(b.ID)
+			}
+			menu.Separator()
+			if menu.Item("新建缓冲区...").Clicked() {
+				a.CreateBufferInFolder("", b.FolderID)
+			}
+			if menu.Item("新建文件夹...").Clicked() {
+				a.OpenModal(ModalNewFolder)
+			}
+		})
+	}
+
+	renderBuf := func(buf persistence.BufferMeta, inFolder bool) {
+		b := buf
+		active := b.ID == wsIdx.ActiveBufferID
+		fg := a.theme.Foreground
+		if !active {
+			fg = a.theme.MutedForeground
+		}
+		row := ui.Row().FillWidth().Height(26).PadX(8).Gap(6).Radius(4).Items(ui.Center).Clip()
+		if active {
+			row = row.Background(activeBg).Border(1, activeBorder)
+			fg = activeFg
+		} else {
+			row = row.Background(sidebarBg)
+		}
+		if inFolder {
+			row = row.PadLeft(18)
+		}
+		row = row.Hit(ui.ID(), "缓冲区 "+b.Title)
+		if row.Clicked() {
+			a.SwitchBuffer(b.ID)
+		}
+		attachBufferContextMenu(row, b)
+		row.Children(func() {
+			if inFolder {
+				ui.Row().Width(1).Height(16).Background(guideCol)
+			}
+			ui.Text(b.Title).FontSize(12).Color(fg)
+		})
+	}
+
+	ui.Scroll().Fill().Children(func() {
+		ui.Column().Fill().Gap(2).Children(func() {
+			for fi, f := range wsIdx.Folders {
+				folder := f
+				chevIcon := iconChevronDown
+				if !folder.Expanded {
+					chevIcon = iconChevronRight
+				}
+				ui.KeyInt(fi)
+				frow := ui.Row().FillWidth().Height(26).PadX(6).Gap(5).Radius(4).Items(ui.Center).
+					Hit(ui.ID(), "文件夹 "+folder.Name)
+				if frow.Clicked() {
+					a.ToggleFolderExpanded(folder.ID)
+				}
+				ui.ContextMenu(frow, func(menu *ui.MenuItems) {
+					if menu.Item("重命名文件夹...").Clicked() {
+						a.OpenRenameFolderModal(folder.ID)
+					}
+					if menu.Item("在此新建缓冲区...").Clicked() {
+						a.CreateBufferInFolder("", folder.ID)
+					}
+					if menu.Item("删除文件夹").Destructive().Clicked() {
+						a.DeleteFolder(folder.ID)
+					}
+					menu.Separator()
+					if menu.Item("新建文件夹...").Clicked() {
+						a.OpenModal(ModalNewFolder)
+					}
+				})
+				frow.Children(func() {
+					ui.Icon(chevIcon).Size(12, 12).Color(a.theme.MutedForeground)
+					ui.Text(folder.Name).FontSize(12).Weight(gfx.WeightMedium).Color(a.theme.Foreground)
+				})
+				if folder.Expanded {
+					for bi, buf := range wsIdx.Buffers {
+						if buf.FolderID == folder.ID {
+							ui.KeyInt(1000 + fi*100 + bi)
+							renderBuf(buf, true)
+						}
+					}
+				}
+			}
+
+			for bi, buf := range wsIdx.Buffers {
+				if buf.FolderID == "" {
+					ui.KeyInt(5000 + bi)
+					renderBuf(buf, false)
+				}
+			}
+
+			// 空白区域右键可直接新建缓冲区或文件夹
+			emptyArea := ui.Column().Fill().Hit(ui.ID(), "侧边栏空白区")
+			ui.ContextMenu(emptyArea, func(menu *ui.MenuItems) {
+				if menu.Item("新建缓冲区...").Clicked() {
+					a.CreateBufferInFolder("", "")
+				}
+				if menu.Item("新建文件夹...").Clicked() {
+					a.OpenModal(ModalNewFolder)
+				}
+			})
+		})
+	})
+}
+
+func (a *App) renderSidebarSearch(sidebarBg gfx.Color) {
+	ui.TextField(&a.sidebarSearchQuery, "全局搜索", "搜索所有缓冲区…").FillWidth()
+	hits := a.SearchAcrossBuffers(a.sidebarSearchQuery)
+	if strings.TrimSpace(a.sidebarSearchQuery) == "" {
+		ui.Column().Fill().Pad(8).Children(func() {
+			ui.Text("输入关键词跨缓冲区检索，点击结果即可跳转。").FontSize(11).Muted()
+		})
+		return
+	}
+	if len(hits) == 0 {
+		ui.Column().Fill().Pad(8).Children(func() {
+			ui.Text("未找到匹配项").FontSize(11).Muted()
+		})
+		return
+	}
+	ui.Scroll().Fill().Children(func() {
+		ui.Column().FillWidth().Gap(3).Children(func() {
+			for i, hit := range hits {
+				h := hit
+				ui.KeyInt(i)
+				item := ui.Column().FillWidth().PadX(8).PadY(5).Gap(2).Radius(4).
+					Background(sidebarBg).Hit(ui.ID(), fmt.Sprintf("搜索结果 %s %d", h.Title, h.RelLine))
+				if item.Clicked() {
+					if a.workspace != nil && a.workspace.Index().ActiveBufferID != h.BufferID {
+						a.SwitchBuffer(h.BufferID)
+					}
+					if h.ByteOffset >= 0 && h.ByteOffset <= len(a.doc.String()) {
+						r := a.doc.RuneIndex(h.ByteOffset)
+						a.doc.SetSelection(text.Range{Start: r, End: r})
+						a.syncDocumentState()
+						a.code.Reveal(h.ByteOffset)
+					}
+				}
+				item.Children(func() {
+					ui.Row().FillWidth().Items(ui.Center).Children(func() {
+						ui.Text(h.Title).FontSize(11).Weight(gfx.WeightMedium).Color(a.theme.Foreground)
+						ui.Spacer()
+						ui.Textf("Ln %d", h.RelLine).FontSize(10).Mono().Muted()
+					})
+					ui.Text(h.Preview).FontSize(11).Muted()
+				})
+			}
 		})
 	})
 }
@@ -1936,38 +2204,127 @@ func (a *App) renderDiagnosticsPanel() {
 }
 
 func (a *App) renderStatusBar() {
-	val := a.doc.String()
-	caretB := a.doc.ByteOffset(a.doc.Caret())
-	pos := editorcore.PositionAt(val, caretB)
-	langName := "Plain Text"
-	blockNum := 1
-	totalBlocks := 1
-	if a.index != nil && len(a.index.Blocks) > 0 {
-		totalBlocks = len(a.index.Blocks)
-		if a.activeBlock >= 0 && a.activeBlock < totalBlocks {
-			blockNum = a.activeBlock + 1
-			langName = langservice.DisplayName(a.index.Blocks[a.activeBlock].Language)
+	bg, fg, mutedFg, hoverBg := statusBarColors(a.darkTheme)
+	relLine, relCol := a.ActiveBlockRelativePosition()
+	langName := "Markdown"
+	curBlockLang := blockengine.LangMarkdown
+	if a.index != nil && len(a.index.Blocks) > 0 && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+		curBlockLang = a.index.Blocks[a.activeBlock].Language
+		langName = langservice.DisplayName(curBlockLang)
+	}
+	bufTitle := "草稿本"
+	updatedLabel := a.saveState
+	if a.workspace != nil {
+		if active, ok := a.workspace.ActiveBuffer(); ok {
+			bufTitle = active.Title
+			if !active.UpdatedAt.IsZero() && a.saveState != "未保存" {
+				updatedLabel = active.UpdatedAt.Format("1月2日 15:04")
+			}
 		}
 	}
 
-	wrapStatus := "水平滚动"
-	if a.wrap {
-		wrapStatus = "自动折行"
-	}
-
-	ui.Row().FillWidth().Height(24).PadX(10).Gap(12).Items(ui.Center).
-		Background(a.theme.Card).Children(func() {
-		ui.Textf("块 %d/%d · %s", blockNum, totalBlocks, langName).FontSize(11).Mono()
-		ui.Textf("行 %d, 列 %d", pos.Line+1, pos.Column+1).FontSize(11).Mono().Muted()
+	ui.Row().FillWidth().Height(26).PadX(8).Gap(8).Items(ui.Center).
+		Background(bg).Children(func() {
+		// 左侧：侧边栏开关图标 + 块内相对行列 + 时间/保存状态
+		if statusIconButton(iconSidebar, "切换侧边栏", "显示 / 隐藏左侧栏 (⌘B)", a.showSidebar, fg, hoverBg).Clicked() {
+			a.SetShowSidebar(!a.showSidebar)
+		}
+		ui.Textf("Ln %d Col %d", relLine, relCol).FontSize(11).Mono().Color(fg)
 		if cnt := a.doc.SelectionCount(); cnt > 1 {
-			ui.Textf("%d 个光标", cnt).FontSize(11).Mono()
+			ui.Textf("%d 光标", cnt).FontSize(11).Mono().Color(fg)
 		}
+		ui.Text(updatedLabel).FontSize(11).Color(mutedFg)
 		if a.statusNotice != "" {
-			ui.Text(a.statusNotice).FontSize(11).Muted()
+			ui.Text(a.statusNotice).FontSize(11).Color(mutedFg)
 		}
+
 		ui.Spacer()
-		ui.Text(wrapStatus).FontSize(11).Muted()
-		ui.Text("UTF-8").FontSize(11).Mono().Muted()
-		ui.Text(a.saveState).FontSize(11).Muted()
+
+		// 右侧：缓冲区名、语言名与纯图标操作按钮组
+		bufBtn := ui.Row().Height(20).PadX(6).Radius(4).Items(ui.Center).
+			Hit(ui.ID(), "选择缓冲区").Tooltip("打开笔记选择器 (⌘P)")
+		if bufBtn.Clicked() {
+			a.OpenModal(ModalBufferPicker)
+		}
+		bufBtn.Children(func() {
+			ui.Text(bufTitle).FontSize(11).Color(fg)
+		})
+
+		langBtn := ui.Row().Height(20).PadX(6).Radius(4).Items(ui.Center).
+			Hit(ui.ID(), "更改块语言").Tooltip("更改当前块语言 (⌘L)")
+		if langBtn.Clicked() {
+			a.OpenModal(ModalLanguagePicker)
+		}
+		langBtn.Children(func() {
+			ui.Text(langName).FontSize(11).Color(fg)
+		})
+
+		if curBlockLang == blockengine.LangMarkdown {
+			mdIcon := iconCode
+			mdTip := "切换到 Markdown 源码 (⌘E)"
+			if !a.IsActiveBlockMarkdownRendered() {
+				mdIcon = iconEye
+				mdTip = "切换到 Markdown 渲染结果 (⌘E)"
+			}
+			if statusIconButton(mdIcon, "切换 Markdown 模式", mdTip, !a.IsActiveBlockMarkdownRendered(), fg, hoverBg).Clicked() {
+				a.ToggleMarkdownMode()
+			}
+		}
+		if statusIconButton(iconFormat, "格式化当前块", "格式化当前块 (⌥⇧F)", false, fg, hoverBg).Clicked() {
+			a.FormatActiveBlock()
+		}
+		if statusIconButton(iconWrap, "切换自动折行", "切换自动折行", a.wrap, fg, hoverBg).Clicked() {
+			a.SetWrap(!a.wrap)
+		}
+		if statusIconButton(iconSearch, "查找与替换", "查找与替换 (⌘F)", a.showFind, fg, hoverBg).Clicked() {
+			a.openFindBar(false)
+		}
+		themeIcon := iconMoon
+		themeTip := "切换到暗色主题"
+		if a.darkTheme {
+			themeIcon = iconSun
+			themeTip = "切换到亮色主题"
+		}
+		if statusIconButton(themeIcon, "切换主题", themeTip, false, fg, hoverBg).Clicked() {
+			a.SetDarkTheme(!a.darkTheme)
+		}
+
+		gearBtn := statusIconButton(iconSettings, "更多操作", "命令、示例与设置", a.settingsMenuOpen, fg, hoverBg)
+		if gearBtn.Clicked() {
+			a.settingsMenuOpen = !a.settingsMenuOpen
+		}
+		ui.Menu(gearBtn, &a.settingsMenuOpen, func(menu *ui.MenuItems) {
+			if menu.Item("命令面板 (⌘⇧P)").Clicked() {
+				a.OpenModal(ModalCommandPalette)
+			}
+			if menu.Item("在当前块下方新建块 (⌘Enter)").Clicked() {
+				a.CreateBlockAfterActive(blockengine.DefaultLanguage)
+			}
+			if menu.Item("自动检测当前块语言").Clicked() {
+				a.DetectActiveBlockLanguage()
+			}
+			menu.Separator()
+			menu.Sub("加载内置示例", func(sub *ui.MenuItems) {
+				for _, s := range a.sampleList {
+					sample := s
+					if sub.Item(sample.Title).Checked(a.selectedSample == sample.ID).Clicked() {
+						a.LoadSample(sample.ID)
+					}
+				}
+			})
+			if menu.Item("性能诊断面板 (⌘⇧B)").Checked(a.showDiagnostics).Clicked() {
+				a.showDiagnostics = !a.showDiagnostics
+			}
+			if menu.Item("自动折行").Checked(a.wrap).Clicked() {
+				a.SetWrap(!a.wrap)
+			}
+			if menu.Item("暗色主题").Checked(a.darkTheme).Clicked() {
+				a.SetDarkTheme(!a.darkTheme)
+			}
+			menu.Separator()
+			if menu.Item("立即保存 (⌘⇧S)").Clicked() {
+				_ = a.SaveNow()
+			}
+		})
 	})
 }

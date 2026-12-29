@@ -15,8 +15,7 @@ type Sample struct {
 	Content     string
 }
 
-const sampleMixedWorkspace = `∞∞∞markdown
-# znote 工作区草稿（Heynote 完整版）
+const sampleMixedWorkspace = `# znote 工作区草稿（Heynote 完整版）
 
 欢迎使用 **Viva UI** 原生渲染的多语言块草稿本！默认块类型为 **Markdown**，并支持图片粘贴与图文混排。
 
@@ -207,8 +206,7 @@ languages:
   - shell
 `
 
-const sampleMarkdown = `∞∞∞markdown
-# 产品设计笔记：原生草稿本
+const sampleMarkdown = `# 产品设计笔记：原生草稿本
 
 ## 核心原则
 1. **单文档多块**：使用 ` + "`∞∞∞<lang>`" + ` 分隔，避免为每个块创建独立编辑器实例。

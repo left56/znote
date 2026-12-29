@@ -324,14 +324,11 @@ func (ws *WorkspaceStore) DeleteFolder(id string) error {
 	return ws.SaveIndex()
 }
 
-// CreateBuffer 新建缓冲区并写入初始内容（默认以 ∞∞∞markdown 开头）。
+// CreateBuffer 新建缓冲区并写入初始内容（为空时采用隐式默认 Markdown 块，避免顶部多余空行）。
 func (ws *WorkspaceStore) CreateBuffer(title, folderID, initialContent string) (BufferMeta, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = fmt.Sprintf("未命名笔记 %d", len(ws.index.Buffers)+1)
-	}
-	if initialContent == "" {
-		initialContent = "∞∞∞markdown\n"
 	}
 	now := time.Now()
 	id := ws.allocID("buf")

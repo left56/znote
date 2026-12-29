@@ -128,41 +128,43 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// 1. 暗色主题主工作区（邻近块交替实色、无贴膜、文件夹与多缓冲区侧栏）
+	// 1. 暗色主题主工作区（邻近块交替实色、块内独立行号从 1 起算、干净标签条与左侧文件树）
 	capture(filepath.Join(outDir, "01-dark-workspace.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
 		a.CreateBuffer("接口草稿")
+		a.CreateBufferInFolder("待办清单", "")
 		a.SwitchBuffer(a.Workspace().Index().Buffers[0].ID)
 		a.SetShowSidebar(true)
-		a.JumpToBlock(1) // 定位到 Go 块以展示连续代码编辑器
+		a.JumpToBlock(1) // 定位到 Go 块以展示连续代码编辑器与多块独立行号
 		_ = sess.Frame()
 		a.Code().SetScrollY(0)
 	})
 
-	// 2. 亮色主题主工作区（纯净白/浅灰交替邻近块）
+	// 2. 亮色主题主工作区（纯净白/浅灰交替邻近块、极简边框与翠绿状态栏）
 	capture(filepath.Join(outDir, "02-light-workspace.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       false,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
-		a.CreateBuffer("待办清单")
+		a.CreateBuffer("文件2")
+		a.CreateBufferInFolder("文件3", "")
 		a.SwitchBuffer(a.Workspace().Index().Buffers[0].ID)
 		a.SetShowSidebar(true)
-		a.JumpToBlock(2) // 定位到 JSON 块
+		a.JumpToBlock(1) // 展示多块独立行号
 		_ = sess.Frame()
 		a.Code().SetScrollY(0)
 	})
 
-	// 3. 查找与替换浮动栏 + 默认当前块高亮匹配
+	// 3. 右上角浮动查找与替换卡片 + 默认当前块高亮匹配
 	capture(filepath.Join(outDir, "03-find-replace.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
-		DarkTheme:       true,
+		DarkTheme:       false,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
-		a.SetShowSidebar(false)
+		a.SetShowSidebar(true)
 		a.JumpToBlock(1)
 		_ = sess.Frame()
 		_ = sess.ClickLabel("MainEditor")

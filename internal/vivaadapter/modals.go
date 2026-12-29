@@ -21,6 +21,7 @@ const (
 	ModalMoveBlock
 	ModalNewFolder
 	ModalRenameBuffer
+	ModalRenameFolder
 )
 
 type paletteItem struct {
@@ -41,7 +42,39 @@ func (a *App) OpenModal(kind ModalKind) {
 	a.modalSelected = 0
 	if kind == ModalRenameBuffer && a.workspace != nil {
 		if active, ok := a.workspace.ActiveBuffer(); ok {
+			a.modalTargetID = active.ID
 			a.modalQuery = active.Title
+		}
+	}
+}
+
+// OpenRenameBufferModal 打开重命名指定缓冲区的弹窗并预填标题。
+func (a *App) OpenRenameBufferModal(bufferID string) {
+	a.activeModal = ModalRenameBuffer
+	a.modalOpen = true
+	a.modalTargetID = bufferID
+	a.modalSelected = 0
+	a.modalQuery = ""
+	if a.workspace != nil {
+		if meta := a.workspace.BufferByID(bufferID); meta != nil {
+			a.modalQuery = meta.Title
+		}
+	}
+}
+
+// OpenRenameFolderModal 打开重命名指定文件夹的弹窗并预填名称。
+func (a *App) OpenRenameFolderModal(folderID string) {
+	a.activeModal = ModalRenameFolder
+	a.modalOpen = true
+	a.modalTargetID = folderID
+	a.modalSelected = 0
+	a.modalQuery = ""
+	if a.workspace != nil {
+		for _, f := range a.workspace.Index().Folders {
+			if f.ID == folderID {
+				a.modalQuery = f.Name
+				break
+			}
 		}
 	}
 }
@@ -51,6 +84,7 @@ func (a *App) CloseModal() {
 	a.activeModal = ModalNone
 	a.modalOpen = false
 	a.modalQuery = ""
+	a.modalTargetID = ""
 	a.modalSelected = 0
 }
 
@@ -90,6 +124,8 @@ func (a *App) commandPaletteItems() []paletteItem {
 		{title: "在上方添加额外光标", shortcut: "⌘+⌥+↑", action: func() { a.AddCursorVertical(true) }},
 		{title: "在下方添加额外光标", shortcut: "⌘+⌥+↓", action: func() { a.AddCursorVertical(false) }},
 		{title: "切换暗色 / 亮色主题", action: func() { a.SetDarkTheme(!a.darkTheme) }},
+		{title: "切换侧边栏到全局搜索", action: func() { a.SetShowSidebar(true); a.SetSidebarTab(SidebarTabSearch) }},
+		{title: "切换侧边栏到缓冲区列表", action: func() { a.SetShowSidebar(true); a.SetSidebarTab(SidebarTabBuffers) }},
 		{title: "显示 / 隐藏左侧导航栏", shortcut: "⌘+B", action: func() { a.SetShowSidebar(!a.showSidebar) }},
 		{title: "显示 / 隐藏性能诊断面板", shortcut: "⌘+⇧+B", action: func() { a.showDiagnostics = !a.showDiagnostics }},
 		{title: "立即保存工作区", shortcut: "⌘+⇧+S", action: func() { _ = a.SaveNow() }},
@@ -239,9 +275,22 @@ func (a *App) ConfirmModal() bool {
 		return true
 	case ModalRenameBuffer:
 		title := strings.TrimSpace(a.modalQuery)
+		targetID := a.modalTargetID
 		a.CloseModal()
 		if title != "" && a.workspace != nil {
-			a.RenameActiveBuffer(title)
+			if targetID != "" {
+				a.RenameBufferByID(targetID, title)
+			} else {
+				a.RenameActiveBuffer(title)
+			}
+		}
+		return true
+	case ModalRenameFolder:
+		name := strings.TrimSpace(a.modalQuery)
+		targetID := a.modalTargetID
+		a.CloseModal()
+		if name != "" && targetID != "" && a.workspace != nil {
+			a.RenameFolderByID(targetID, name)
 		}
 		return true
 	default:
@@ -281,14 +330,17 @@ func (a *App) renderActiveModal() {
 		title = "新建文件夹"
 		placeholder = "输入文件夹名称…"
 	case ModalRenameBuffer:
-		title = "重命名当前缓冲区"
+		title = "重命名缓冲区"
 		placeholder = "输入新的笔记标题…"
+	case ModalRenameFolder:
+		title = "重命名文件夹"
+		placeholder = "输入新的文件夹名称…"
 	}
 
 	closed := ui.Modal(&a.modalOpen, title, ui.ModalSpec{Width: 480}, func() {
 		ui.Column().FillWidth().Gap(8).Children(func() {
 			ui.TextField(&a.modalQuery, title, placeholder).FillWidth()
-			if a.activeModal == ModalNewFolder || a.activeModal == ModalRenameBuffer {
+			if a.activeModal == ModalNewFolder || a.activeModal == ModalRenameBuffer || a.activeModal == ModalRenameFolder {
 				return
 			}
 			items := a.currentModalItems()
@@ -334,7 +386,7 @@ func (a *App) renderActiveModal() {
 			})
 		})
 	}, func() {
-		if a.activeModal == ModalNewFolder || a.activeModal == ModalRenameBuffer {
+		if a.activeModal == ModalNewFolder || a.activeModal == ModalRenameBuffer || a.activeModal == ModalRenameFolder {
 			if ui.Button("取消").Small().Ghost().Clicked() {
 				a.CloseModal()
 			}

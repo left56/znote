@@ -73,9 +73,68 @@ func blockEdgeColor(dark bool, blockIdx int) gfx.Color {
 // blockHairlineColor 返回邻近块之间 1px 分隔线的柔和实色。
 func blockHairlineColor(dark bool) gfx.Color {
 	if dark {
-		return gfx.RGB(42, 47, 58)
+		return gfx.RGB(48, 54, 66)
 	}
-	return gfx.RGB(226, 230, 238)
+	return gfx.RGB(218, 222, 228)
+}
+
+// gutterDividerColor 返回块内行号栏右侧 1px 竖分隔线颜色。
+func gutterDividerColor(dark bool) gfx.Color {
+	if dark {
+		return gfx.RGB(44, 49, 60)
+	}
+	return gfx.RGB(224, 228, 234)
+}
+
+// gutterNumberColor 返回块内独立行号文字颜色。
+func gutterNumberColor(dark, current bool) gfx.Color {
+	if dark {
+		if current {
+			return gfx.RGB(200, 208, 222)
+		}
+		return gfx.RGB(108, 118, 134)
+	}
+	if current {
+		return gfx.RGB(60, 68, 78)
+	}
+	return gfx.RGB(154, 162, 172)
+}
+
+// sidebarSurfaceColor 返回左侧文件树栏背景色。
+func sidebarSurfaceColor(dark bool) gfx.Color {
+	if dark {
+		return gfx.RGB(24, 27, 33)
+	}
+	return gfx.RGB(241, 242, 244)
+}
+
+// tabBarSurfaceColor 返回编辑器顶部缓冲区标签条背景色。
+func tabBarSurfaceColor(dark bool) gfx.Color {
+	if dark {
+		return gfx.RGB(20, 22, 27)
+	}
+	return gfx.RGB(236, 238, 241)
+}
+
+// statusBarColors 返回 Heynote 标志性翠绿底部状态栏的配色方案。
+func statusBarColors(dark bool) (bg, fg, mutedFg, hoverBg gfx.Color) {
+	fg = gfx.RGB(255, 255, 255)
+	mutedFg = gfx.RGBA(255, 255, 255, 0.85)
+	hoverBg = gfx.RGBA(255, 255, 255, 0.16)
+	if dark {
+		bg = gfx.RGB(30, 107, 71)
+	} else {
+		bg = gfx.RGB(56, 178, 115)
+	}
+	return bg, fg, mutedFg, hoverBg
+}
+
+// activeSidebarRowColors 返回侧边栏当前激活缓冲区行的淡绿底与翠绿描边配色。
+func activeSidebarRowColors(dark bool) (bg, border, fg gfx.Color) {
+	if dark {
+		return gfx.RGB(28, 56, 43), gfx.RGB(56, 178, 115), gfx.RGB(236, 242, 248)
+	}
+	return gfx.RGB(224, 240, 231), gfx.RGB(56, 178, 115), gfx.RGB(31, 35, 40)
 }
 
 // tokenColor 将通用语言词法类别映射到暗/亮主题下的前景色与是否斜体。

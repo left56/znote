@@ -931,6 +931,110 @@ func TestCmdEnterViaOnShortcutCreatesAndFocusesNewBlock(t *testing.T) {
 	}
 }
 
+func TestPerBlockLineNumbersAndRelativeStatusPos(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	// 块 0 为隐式 Markdown（无顶部多余 ∞∞∞markdown 分隔行）
+	if a.Index().Blocks[0].HasDelimiter {
+		t.Fatal("默认工作区首块不应带有冗余 ∞∞∞markdown 分隔行")
+	}
+	if a.Snapshot().LineNumbers {
+		t.Fatal("应关闭 Viva 全局连续行号，改用块内独立行号")
+	}
+	if a.decorations.GutterWidth != 44 {
+		t.Fatalf("块内行号栏宽度 = %v, 期望 44", a.decorations.GutterWidth)
+	}
+
+	// 验证多个块的首行相对行号均从 1 开始
+	for _, bIdx := range []int{0, 1, 2} {
+		a.JumpToBlock(bIdx)
+		b := a.Index().Blocks[bIdx]
+		r := a.Doc().RuneIndex(b.ContentStart)
+		a.Doc().SetSelection(text.Range{Start: r, End: r})
+		a.syncDocumentState()
+		relLine, relCol := a.ActiveBlockRelativePosition()
+		if relLine != 1 || relCol != 1 {
+			t.Fatalf("块 %d 首行相对位置应为 (1,1)，实际 (%d,%d)", bIdx, relLine, relCol)
+		}
+	}
+
+	// 切换到块 1（Go）第 3 行，确认状态栏相对行号为 3
+	goBlk := a.Index().Blocks[1]
+	thirdLineOff := a.Index().LineStarts[goBlk.ContentStartLine+2]
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(thirdLineOff), End: a.Doc().RuneIndex(thirdLineOff)})
+	a.syncDocumentState()
+	if relLine, _ := a.ActiveBlockRelativePosition(); relLine != 3 {
+		t.Fatalf("Go 块第 3 行相对行号应为 3，实际 %d", relLine)
+	}
+
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("绘制块内独立行号帧失败: %v", err)
+	}
+}
+
+func TestSidebarSearchFolderRenameAndFloatingFind(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	firstBufID := a.Workspace().Index().ActiveBufferID
+	firstFolderID := a.Workspace().Index().Folders[0].ID
+
+	// 重命名文件夹
+	a.RenameFolderByID(firstFolderID, "工作目录")
+	if got := a.Workspace().Index().Folders[0].Name; got != "工作目录" {
+		t.Fatalf("文件夹重命名失败: got=%q", got)
+	}
+
+	// 在根目录新建缓冲区（应无多余 ∞∞∞markdown 顶部空行）
+	secondBufID := a.CreateBufferInFolder("跨库检索样本", "")
+	if secondBufID == "" {
+		t.Fatal("CreateBufferInFolder 返回空 ID")
+	}
+	if a.Index().Blocks[0].HasDelimiter {
+		t.Fatal("新建空 Markdown 缓冲区不应包含多余的 ∞∞∞markdown 分隔行")
+	}
+	a.Doc().Insert("unique_needle_token\n第二行")
+	a.syncDocumentState()
+	if err := a.SaveNow(); err != nil {
+		t.Fatalf("保存失败: %v", err)
+	}
+
+	// 移动第二个缓冲区到文件夹
+	a.MoveBufferToFolder(secondBufID, firstFolderID)
+	if meta := a.Workspace().BufferByID(secondBufID); meta == nil || meta.FolderID != firstFolderID {
+		t.Fatalf("移动缓冲区到文件夹失败: %+v", meta)
+	}
+
+	// 切回第一个缓冲区，测试跨缓冲区搜索
+	a.SwitchBuffer(firstBufID)
+	a.SetSidebarTab(SidebarTabSearch)
+	hits := a.SearchAcrossBuffers("unique_needle_token")
+	if len(hits) != 1 || hits[0].BufferID != secondBufID || hits[0].RelLine != 1 {
+		t.Fatalf("跨缓冲区搜索结果异常: %+v", hits)
+	}
+	a.sidebarSearchQuery = "unique_needle_token"
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("侧边栏搜索页签渲染失败: %v", err)
+	}
+
+	// 打开右上角浮动查找/替换卡片，确认浮窗正常渲染不挤压编辑器
+	a.SetSidebarTab(SidebarTabBuffers)
+	a.JumpToBlock(1)
+	a.OpenFindBar(true)
+	a.SetFindQuery("name", "user_name")
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("浮动查找/替换卡片渲染失败: %v", err)
+	}
+	if a.editorPaneRect.Width <= 0 || a.editorPaneRect.Height <= 0 {
+		t.Fatalf("editorPaneRect 应已记录有效尺寸: %+v", a.editorPaneRect)
+	}
+}
+
 func lineIndexContaining(doc, substr string) int {
 	for i, line := range strings.Split(doc, "\n") {
 		if strings.Contains(line, substr) {

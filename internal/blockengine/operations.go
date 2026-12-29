@@ -152,6 +152,10 @@ func CreateBlockBefore(backend editorcore.TextBackend, idx *DocumentIndex, curBl
 		prefix = "\n"
 	}
 	inserted := prefix + delimLine + "\n\n"
+	if curBlockIdx == 0 && !cur.HasDelimiter {
+		// 原块 0 为隐式默认块（无分隔行），在其前插新块时需补回原块 0 的分隔行，避免合并成同一块。
+		inserted = prefix + delimLine + "\n\n" + FormatDelimiterLine(cur.Language) + "\n"
+	}
 	sr := backend.RuneIndex(insertAtB)
 	backend.ReplaceRange(editorcore.Range{Start: sr, End: sr}, inserted)
 
