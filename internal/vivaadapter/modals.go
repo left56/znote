@@ -353,16 +353,20 @@ func (a *App) renderActiveModal() {
 			}
 			ui.Scroll().Height(280).FillWidth().Children(func() {
 				ui.Column().FillWidth().Gap(2).Children(func() {
+					activeBg, activeBorder, activeFg := activeSidebarRowColors(a.darkTheme)
 					for i, item := range items {
 						idx := i
 						it := item
-						bg := a.theme.Popover
-						if idx == a.modalSelected {
-							bg = a.theme.Muted
-						}
 						ui.KeyInt(idx)
-						row := ui.Row().FillWidth().Height(32).PadX(10).Gap(8).Radius(5).
-							Items(ui.Center).Background(bg).Hit(ui.ID(), it.title)
+						row := ui.Row().FillWidth().Height(32).PadX(10).Gap(8).Radius(5).Items(ui.Center)
+						fg := a.theme.Foreground
+						if idx == a.modalSelected {
+							row = row.Background(activeBg).Border(1, activeBorder)
+							fg = activeFg
+						} else {
+							row = row.Background(a.theme.Popover)
+						}
+						row = row.Hit(ui.ID(), it.title)
 						if row.Clicked() {
 							a.CloseModal()
 							if it.action != nil {
@@ -370,13 +374,13 @@ func (a *App) renderActiveModal() {
 							}
 						}
 						row.Children(func() {
-							ui.Text(it.title).FontSize(13).Color(a.theme.Foreground)
+							ui.Text(it.title).FontSize(13).Color(fg)
 							if it.subtitle != "" {
 								ui.Text(it.subtitle).FontSize(11).Muted()
 							}
 							ui.Spacer()
 							if it.shortcut != "" {
-								ui.Row().PadX(6).PadY(2).Radius(4).Background(a.theme.Card).Children(func() {
+								ui.Row().PadX(6).PadY(2).Radius(4).Background(a.theme.Card).Border(1, a.theme.Border).Children(func() {
 									ui.Text(it.shortcut).FontSize(10).Mono().Muted()
 								})
 							}

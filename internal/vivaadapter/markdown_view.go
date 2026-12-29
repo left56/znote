@@ -396,7 +396,7 @@ func (a *App) renderMDInlineSpans(spans []markdown.InlineSpan, fontSize float32)
 				case markdown.SpanItalic:
 					ui.Text(sp.Text).FontSize(fontSize).Color(a.theme.Foreground)
 				case markdown.SpanCode:
-					ui.Row().PadX(5).PadY(1).Radius(4).Background(a.theme.Muted).Children(func() {
+					ui.Row().PadX(5).PadY(1).Radius(4).Background(a.theme.Muted).Border(1, a.theme.Border).Children(func() {
 						ui.Text(sp.Text).FontSize(fontSize - 1).Mono().Color(a.theme.Foreground)
 					})
 				case markdown.SpanLink:
@@ -422,7 +422,7 @@ func (a *App) renderMDImage(alt, url string) {
 	bmp, ok := a.imgCache.get(a, url)
 	ui.Column().Gap(4).PadY(4).Children(func() {
 		if ok {
-			ui.Row().Width(float32(bmp.Width)+8).Pad(4).Radius(6).Background(a.theme.Card).Children(func() {
+			ui.Row().Width(float32(bmp.Width)+8).Pad(4).Radius(6).Background(a.theme.Card).Border(1, a.theme.Border).Children(func() {
 				ui.Image(bmp).Width(float32(bmp.Width)).Height(float32(bmp.Height))
 			})
 			if alt != "" && alt != "image" {
@@ -485,7 +485,7 @@ func (a *App) renderMDBlockquote(node markdown.Node) {
 }
 
 func (a *App) renderMDCodeBlock(node markdown.Node) {
-	ui.Column().FillWidth().Gap(4).Pad(10).Radius(6).Background(a.theme.Card).Children(func() {
+	ui.Column().FillWidth().Gap(4).Pad(10).Radius(6).Background(a.theme.Card).Border(1, a.theme.Border).Children(func() {
 		if node.Language != "" {
 			ui.Text(langservice.DisplayName(node.Language)).FontSize(10).Weight(gfx.WeightMedium).Muted()
 		}

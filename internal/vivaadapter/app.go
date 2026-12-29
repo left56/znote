@@ -1541,7 +1541,7 @@ func (a *App) renderBufferTabs() {
 				b := buf
 				active := b.ID == wsIdx.ActiveBufferID
 				ui.KeyInt(bi)
-				tab := ui.Row().Height(27).PadX(14).Gap(6).Items(ui.Center).Radius(4)
+				tab := ui.Column().Height(28).Items(ui.Center).Justify(ui.Center).Radius(4)
 				if active {
 					tab = tab.Background(activeTabBg).Border(1, borderCol)
 				} else {
@@ -1570,7 +1570,12 @@ func (a *App) renderBufferTabs() {
 					weight = gfx.WeightMedium
 				}
 				tab.Children(func() {
-					ui.Text(b.Title).FontSize(12).Weight(weight).Color(fg)
+					if active {
+						ui.Row().FillWidth().Height(2).Background(a.theme.Accent)
+					}
+					ui.Row().FillHeight().PadX(14).Items(ui.Center).Children(func() {
+						ui.Text(b.Title).FontSize(12).Weight(weight).Color(fg)
+					})
 				})
 			}
 		}
@@ -1891,7 +1896,8 @@ func (a *App) renderDiagnosticsPanel() {
 			ui.Scroll().Fill().Children(func() {
 				ui.Column().FillWidth().Gap(6).Children(func() {
 					for _, r := range a.benchResults {
-						ui.Column().FillWidth().Pad(6).Gap(2).Radius(4).Background(a.theme.Background).Children(func() {
+						ui.Column().FillWidth().Pad(8).Gap(2).Radius(6).
+							Background(a.theme.Background).Border(1, a.theme.Border).Children(func() {
 							ui.Textf("%s (%.1f KB)", r.Label, float64(r.ActualBytes)/1024.0).FontSize(11).Weight(gfx.WeightSemibold)
 							ui.Textf("加载: %.2f ms | 首帧: %.2f ms", r.LoadMs, r.FirstRenderMs).FontSize(10).Mono().Muted()
 							ui.Textf("输入(无折): %.2f ms | 含折: %.2f ms", r.TypingMs, r.TypingFoldedMs).FontSize(10).Mono().Muted()

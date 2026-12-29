@@ -373,11 +373,8 @@ func (s *mixedCodeSlice) draw(d *ui.DrawContext) {
 	} else {
 		blockBg := blockSurfaceColor(a.darkTheme, s.startBlock)
 		d.Canvas.Fill(d.Rect, blockBg)
-		hl := gfx.RGBA(56, 178, 115, 0.08)
-		if a.darkTheme {
-			hl = gfx.RGBA(56, 178, 115, 0.12)
-		}
-		d.Canvas.Rounded(d.Rect, 4, hl)
+		hlBg, hlBorder := liveEditHighlightColors(a.darkTheme)
+		d.Canvas.RoundedBorder(d.Rect, 5, 1, hlBorder, hlBg)
 	}
 
 	editorTheme := *d.Theme
@@ -927,12 +924,9 @@ func (a *App) paintRangeBlockOverlays(
 					st := canvas.StateOf(eyeID)
 					iconCol := theme.MutedForeground
 					if st.Hovered || st.Pressed {
-						bg := gfx.RGBA(56, 178, 115, 0.14)
-						if st.Pressed {
-							bg = gfx.RGBA(56, 178, 115, 0.24)
-						}
+						bg, fg := eyeButtonHoverColors(a.darkTheme, st.Pressed)
 						canvas.Rounded(eyeRect, 4, bg)
-						iconCol = gfx.RGB(56, 178, 115)
+						iconCol = fg
 					}
 					iconBounds := gfx.Rect{X: eyeRect.X + 5, Y: eyeRect.Y + 5, Width: 14, Height: 14}
 					canvas.DrawIcon(iconEye, iconBounds, iconCol)
