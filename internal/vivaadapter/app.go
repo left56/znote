@@ -1,0 +1,987 @@
+package vivaadapter
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/left56/znote/internal/bench"
+	"github.com/left56/znote/internal/blockengine"
+	"github.com/left56/znote/internal/editorcore"
+	"github.com/left56/znote/internal/langservice"
+	"github.com/left56/znote/internal/persistence"
+	"github.com/left56/znote/internal/samples"
+	"github.com/vivaui/viva/components"
+	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/text"
+	"github.com/vivaui/viva/text/find"
+	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/ui/codeeditor"
+)
+
+// Options 配置 znote 主工作区启动参数。
+type Options struct {
+	DataDir         string
+	InitialSampleID string
+	DarkTheme       bool
+	DisableAutosave bool
+}
+
+// App 持有 znote 编辑器的完整应用状态与 Viva UI 适配器。
+type App struct {
+	theme     gfx.Theme
+	darkTheme bool
+
+	doc     *text.Editor
+	backend *VivaTextBackend
+	editor  *codeeditor.Editor
+
+	index        *blockengine.DocumentIndex
+	activeBlock  int
+	cursorMem    *blockengine.BlockCursorMemory
+	selectedLang string
+	lastText     string
+
+	// 查找与替换
+	findBar       *codeeditor.FindBar
+	findSession   find.Session
+	showFind      bool
+	findReplacing bool
+
+	// 折叠与装饰
+	foldState    components.CodeEditorFoldState
+	foldLineByID map[gfx.ID]int
+	decorations  components.CodeEditorDecorations
+	foldRanges   []components.CodeEditorFoldRange
+
+	// 多选区复用缓冲（避开每帧热路径分配）
+	selBuf       []text.Range
+	selSpanBuf   []text.Span
+	extraCarets  []components.CodeEditorCaret
+	tokenScratch []langservice.Token
+
+	// 选区内拖拽状态
+	dragTextActive bool
+	dragTextMoved  bool
+	dragStartPoint gfx.Point
+
+	// UI 面板开关
+	showSidebar     bool
+	showDiagnostics bool
+	wrap            bool
+	sampleList      []samples.Sample
+	selectedSample  string
+	lastSample      string
+
+	// 持久化
+	store     *persistence.Store
+	autosaver *persistence.Autosaver
+	saveState string
+
+	// 实时状态与诊断指标
+	statusNotice   string
+	lastFrameMs    float64
+	lastEditMs     float64
+	benchRunning   bool
+	benchResults   []bench.SizeResult
+	benchEnvSummary string
+}
+
+// NewApp 初始化主编辑器工作区，自动从持久化存储恢复内容或加载默认示例。
+func NewApp(opts Options) (*App, error) {
+	allSamples := samples.All()
+	initialText := allSamples[0].Content
+	viewState := persistence.DefaultViewState()
+	viewState.DarkTheme = opts.DarkTheme
+
+	var store *persistence.Store
+	var loaded persistence.LoadedDocument
+	var err error
+	if opts.DataDir != "" {
+		store, err = persistence.NewStore(opts.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		loaded, err = store.Load()
+		if err != nil {
+			return nil, err
+		}
+		if loaded.Exists {
+			initialText = loaded.Content
+			viewState = loaded.State
+		}
+	}
+
+	// 若命令行显式指定了示例，则优先载入示例。
+	selectedSample := allSamples[0].ID
+	if opts.InitialSampleID != "" {
+		if s, ok := samples.ByID(opts.InitialSampleID); ok {
+			initialText = s.Content
+			selectedSample = s.ID
+			viewState.CursorByteOffset = 0
+			viewState.FoldedBlockIDs = nil
+		}
+	}
+
+	doc := text.NewEditor(initialText)
+	doc.SetSavePoint()
+	backend := NewVivaTextBackend(doc)
+
+	ed := codeeditor.New(doc)
+	ed.Snapshot.LineNumbers = true
+	ed.Snapshot.CurrentLine = true
+	ed.Snapshot.MatchBrackets = true
+	ed.Snapshot.FoldGutter = true
+	ed.Snapshot.ShowCaret = true
+	ed.Snapshot.ScrollbarID = codeeditor.Shown
+	ed.Snapshot.HorizontalScrollbarID = codeeditor.Shown
+	ed.Snapshot.Wrap = viewState.Wrap
+	ed.Snapshot.TabWidth = 4
+
+	a := &App{
+		theme:          makeTheme(viewState.DarkTheme),
+		darkTheme:      viewState.DarkTheme,
+		doc:            doc,
+		backend:        backend,
+		editor:         ed,
+		cursorMem:      blockengine.NewBlockCursorMemory(),
+		findBar:        &codeeditor.FindBar{},
+		foldLineByID:   make(map[gfx.ID]int),
+		showSidebar:    viewState.ShowSidebar,
+		wrap:           viewState.Wrap,
+		sampleList:     allSamples,
+		selectedSample: selectedSample,
+		lastSample:     selectedSample,
+		store:          store,
+		saveState:      "已保存",
+	}
+
+	if loaded.Recovered {
+		a.saveState = "已从恢复点还原"
+		a.statusNotice = "检测到上次异常退出，已自动恢复未保存内容"
+	}
+
+	ed.Key = a.onEditorKey
+	ed.Pointer = a.onEditorPointer
+	ed.Text = a.onEditorText
+	ed.Snapshot.HighlightLine = a.highlightLine
+	ed.Snapshot.Decorations = &a.decorations
+
+	a.findBar.Key = a.onFindKey
+	a.findBar.Pointer = a.onFindPointer
+	a.findBar.Text = a.onFindText
+
+	// 构建初始块索引并恢复状态
+	a.index = blockengine.Parse(initialText, nil)
+	if len(viewState.BlockCursors) > 0 {
+		a.cursorMem.Import(viewState.BlockCursors)
+	}
+	if len(viewState.FoldedBlockIDs) > 0 {
+		a.index.ApplyFoldedBlockIDs(viewState.FoldedBlockIDs)
+	}
+	if viewState.CursorByteOffset >= 0 && viewState.CursorByteOffset <= len(initialText) {
+		r := doc.RuneIndex(viewState.CursorByteOffset)
+		doc.SetSelection(text.Range{Start: r, End: r})
+	} else {
+		doc.SetSelection(text.Range{Start: 0, End: 0})
+	}
+	a.lastText = initialText
+
+	// 恢复任意行级折叠状态
+	a.syncFoldState()
+	for _, line := range viewState.FoldedLines {
+		a.foldState.SetCollapsed(line, true)
+	}
+
+	if store != nil && !opts.DisableAutosave {
+		a.autosaver = persistence.NewAutosaver(store, 800*time.Millisecond, func(_ time.Time, saveErr error) {
+			if saveErr != nil {
+				a.saveState = "保存失败"
+			} else {
+				a.saveState = "已自动保存"
+			}
+		})
+		_ = store.MarkSessionActive(a.exportViewState())
+	}
+
+	a.syncDocumentState()
+	return a, nil
+}
+
+// Theme 返回当前页面主题指针（供 ui.PageConfig.Theme 绑定）。
+func (a *App) Theme() *gfx.Theme { return &a.theme }
+
+// Doc 返回底层 *text.Editor（供测试与探针读取状态）。
+func (a *App) Doc() *text.Editor { return a.doc }
+
+// Editor 返回 Viva codeeditor.Editor 控件引用。
+func (a *App) Editor() *codeeditor.Editor { return a.editor }
+
+// Index 返回当前文档的块索引。
+func (a *App) Index() *blockengine.DocumentIndex { return a.index }
+
+// SetDarkTheme 切换暗色/亮色主题。
+func (a *App) SetDarkTheme(dark bool) {
+	a.darkTheme = dark
+	a.theme = makeTheme(dark)
+	a.scheduleAutosave()
+}
+
+// SetShowSidebar 设置是否显示左侧块导航栏。
+func (a *App) SetShowSidebar(show bool) {
+	a.showSidebar = show
+	a.scheduleAutosave()
+}
+
+// SetShowDiagnostics 设置是否显示性能诊断面板。
+func (a *App) SetShowDiagnostics(show bool) {
+	a.showDiagnostics = show
+}
+
+// SetWrap 设置是否启用自动折行。
+func (a *App) SetWrap(wrap bool) {
+	a.wrap = wrap
+	a.editor.Snapshot.Wrap = wrap
+	a.scheduleAutosave()
+}
+
+// OpenFindBar 打开查找栏。
+func (a *App) OpenFindBar(replacing bool) { a.openFindBar(replacing) }
+
+func (a *App) openFindBar(replacing bool) {
+	a.showFind = true
+	a.findReplacing = replacing
+	sel := a.doc.Selection()
+	if sel.Start != sel.End {
+		val := a.doc.String()
+		sb, eb := a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)
+		selected := val[sb:eb]
+		if !strings.Contains(selected, "\n") {
+			a.findSession.Query.SetSelection(text.Range{Start: 0, End: a.findSession.Query.RuneCount()})
+			a.findSession.Query.Insert(selected)
+		}
+	}
+	a.syncFindState()
+}
+
+func (a *App) findStep(forward bool) {
+	a.findSession.Update(a.doc.String())
+	a.findSession.Step(a.doc, forward)
+	a.syncDocumentState()
+}
+
+// LoadSample 加载指定 ID 的内置示例。
+func (a *App) LoadSample(id string) bool {
+	s, ok := samples.ByID(id)
+	if !ok {
+		return false
+	}
+	a.doc.ReplaceRange(text.Range{Start: 0, End: a.doc.RuneCount()}, s.Content)
+	a.doc.SetSelection(text.Range{Start: 0, End: 0})
+	a.doc.SetSavePoint()
+	a.foldState.Reset()
+	a.index = blockengine.Parse(s.Content, nil)
+	a.lastText = s.Content
+	a.selectedSample = id
+	a.lastSample = id
+	a.statusNotice = "已加载示例: " + s.Title
+	a.syncDocumentState()
+	a.scheduleAutosave()
+	return true
+}
+
+// CreateBlockAfterActive 在当前活动块后创建新块。
+func (a *App) CreateBlockAfterActive(lang string) {
+	a.index = blockengine.CreateBlockAfter(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
+	a.markDocumentChanged()
+	a.statusNotice = "已创建新块"
+}
+
+// DeleteActiveBlock 删除当前活动块。
+func (a *App) DeleteActiveBlock() {
+	a.index = blockengine.DeleteBlock(a.backend, a.index, a.activeBlock)
+	a.markDocumentChanged()
+	a.statusNotice = "已删除当前块"
+}
+
+// ChangeActiveBlockLanguage 修改当前活动块语言，保持块内相对光标位置。
+func (a *App) ChangeActiveBlockLanguage(lang string) {
+	a.index = blockengine.ChangeBlockLanguage(a.backend, a.index, a.activeBlock, lang)
+	a.markDocumentChanged()
+	a.statusNotice = "已切换语言为 " + langservice.DisplayName(lang)
+}
+
+// DetectActiveBlockLanguage 自动检测当前块语言并切换。
+func (a *App) DetectActiveBlockLanguage() string {
+	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return blockengine.LangText
+	}
+	b := a.index.Blocks[a.activeBlock]
+	content := a.index.BlockContent(b)
+	detected := langservice.Detect(content)
+	if detected != b.Language {
+		a.ChangeActiveBlockLanguage(detected)
+	} else {
+		a.statusNotice = "当前语言已是 " + langservice.DisplayName(detected)
+	}
+	return detected
+}
+
+// FormatActiveBlock 格式化当前活动块正文。
+func (a *App) FormatActiveBlock() {
+	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return
+	}
+	b := a.index.Blocks[a.activeBlock]
+	content := a.index.BlockContent(b)
+	formatted, err := langservice.Format(b.Language, content)
+	if err != nil {
+		a.statusNotice = err.Error()
+		return
+	}
+	if formatted == content {
+		a.statusNotice = "无需格式化"
+		return
+	}
+	sr := a.doc.RuneIndex(b.ContentStart)
+	er := a.doc.RuneIndex(b.ContentEnd)
+	a.doc.ReplaceRange(text.Range{Start: sr, End: er}, formatted)
+	a.markDocumentChanged()
+	a.statusNotice = "已格式化当前块"
+}
+
+// NavigateBlock 跳转到相邻块（delta=-1 上一块，+1 下一块）。
+func (a *App) NavigateBlock(delta int) {
+	if target, ok := blockengine.NavigateBlock(a.backend, a.index, a.activeBlock, delta, a.cursorMem); ok {
+		a.activeBlock = target
+		a.syncDocumentState()
+	}
+}
+
+// JumpToBlock 跳转到指定下标的块。
+func (a *App) JumpToBlock(targetIdx int) {
+	if blockengine.JumpToBlock(a.backend, a.index, a.activeBlock, targetIdx, a.cursorMem) {
+		a.activeBlock = targetIdx
+		a.syncDocumentState()
+	}
+}
+
+// ToggleBlockFold 切换指定块的折叠状态。
+func (a *App) ToggleBlockFold(blockIdx int) {
+	if a.index == nil || blockIdx < 0 || blockIdx >= len(a.index.Blocks) {
+		return
+	}
+	b := &a.index.Blocks[blockIdx]
+	if !b.HasDelimiter || b.EndLine <= b.StartLine {
+		return
+	}
+	b.Collapsed = !b.Collapsed
+	a.foldState.SetCollapsed(b.StartLine, b.Collapsed)
+	a.syncDocumentState()
+	a.scheduleAutosave()
+}
+
+func (a *App) toggleFoldAtLine(line int) {
+	a.foldState.Toggle(line)
+	if a.index != nil {
+		for i := range a.index.Blocks {
+			if a.index.Blocks[i].HasDelimiter && a.index.Blocks[i].StartLine == line {
+				a.index.Blocks[i].Collapsed = a.foldState.IsCollapsed(line)
+			}
+		}
+	}
+	a.syncDocumentState()
+	a.scheduleAutosave()
+}
+
+// SaveNow 立即同步落盘当前文档与视图状态。
+func (a *App) SaveNow() error {
+	if a.store == nil {
+		a.doc.SetSavePoint()
+		a.saveState = "内存模式"
+		return nil
+	}
+	val := a.doc.String()
+	state := a.exportViewState()
+	var err error
+	if a.autosaver != nil {
+		err = a.autosaver.FlushNow(val, state, false)
+	} else {
+		err = a.store.Save(val, state)
+	}
+	if err != nil {
+		a.saveState = "保存失败"
+		return err
+	}
+	a.doc.SetSavePoint()
+	a.saveState = "已保存"
+	return nil
+}
+
+// Close 在窗口关闭前刷写最终状态并标记干净退出。
+func (a *App) Close() error {
+	if a.store == nil {
+		return nil
+	}
+	state := a.exportViewState()
+	state.CleanExit = true
+	if a.autosaver != nil {
+		return a.autosaver.Close(a.doc.String(), state)
+	}
+	return a.store.Save(a.doc.String(), state)
+}
+
+func (a *App) exportViewState() persistence.ViewState {
+	var foldedLines []int
+	if a.index != nil {
+		for i := 0; i < len(a.index.LineStarts); i++ {
+			if a.foldState.IsCollapsed(i) {
+				foldedLines = append(foldedLines, i)
+			}
+		}
+	}
+	return persistence.ViewState{
+		CursorByteOffset: a.doc.ByteOffset(a.doc.Caret()),
+		ScrollY:          a.editor.Code.ScrollY(),
+		FoldedBlockIDs:   a.index.FoldedBlockIDs(),
+		FoldedLines:      foldedLines,
+		BlockCursors:     a.cursorMem.Export(),
+		DarkTheme:        a.darkTheme,
+		Wrap:             a.wrap,
+		ShowSidebar:      a.showSidebar,
+	}
+}
+
+func (a *App) scheduleAutosave() {
+	if a.autosaver == nil {
+		return
+	}
+	a.autosaver.Schedule(a.doc.String(), a.exportViewState())
+}
+
+func (a *App) markDocumentChanged() {
+	start := time.Now()
+	a.saveState = "未保存"
+	a.syncDocumentState()
+	a.lastEditMs = float64(time.Since(start).Microseconds()) / 1000.0
+	a.scheduleAutosave()
+}
+
+// syncDocumentState 同步块索引、当前块语言配置、多光标快照、折叠信息与查找标记。
+func (a *App) syncDocumentState() {
+	val := a.doc.String()
+	if val != a.lastText || a.index == nil {
+		a.index = blockengine.Parse(val, a.index)
+		a.lastText = val
+		a.saveState = "未保存"
+		a.scheduleAutosave()
+	}
+
+	caretByte := a.doc.ByteOffset(a.doc.Caret())
+	if b, idx := a.index.BlockAtOffset(caretByte); b != nil {
+		a.activeBlock = idx
+		a.selectedLang = b.Language
+		a.cursorMem.Save(b, caretByte)
+		spec := langservice.Spec(b.Language)
+		a.backend.SetCode(spec.CodeOptions)
+	}
+
+	// 陷阱 2 修复：ui/codeeditor.Editor 不会自动复制 SelectionRanges 和 ExtraCarets，必须手动同步。
+	if a.doc.SelectionCount() > 1 {
+		a.selSpanBuf = a.doc.SelectionSpansInto(a.selSpanBuf[:0])
+		a.selBuf = a.doc.SelectionsInto(a.selBuf[:0])
+		primary := a.doc.Selection()
+		a.extraCarets = a.extraCarets[:0]
+		for _, sel := range a.selBuf {
+			if sel == primary {
+				continue
+			}
+			a.extraCarets = append(a.extraCarets, components.CodeEditorCaret{
+				Offset: a.doc.ByteOffset(sel.End),
+			})
+		}
+		a.editor.Snapshot.SelectionRanges = a.selSpanBuf
+		a.editor.Snapshot.ExtraCarets = a.extraCarets
+	} else {
+		a.editor.Snapshot.SelectionRanges = nil
+		a.editor.Snapshot.ExtraCarets = nil
+	}
+
+	a.syncFoldState()
+	a.syncDecorations()
+	a.syncFindState()
+	a.editor.Snapshot.Wrap = a.wrap
+}
+
+func (a *App) syncFoldState() {
+	val := a.doc.String()
+	// 记录哪些块折叠前是收起的，在同步后保持。
+	prevBlockCollapsed := make(map[int]bool)
+	if a.index != nil {
+		for _, b := range a.index.Blocks {
+			if b.HasDelimiter && b.Collapsed {
+				prevBlockCollapsed[b.StartLine] = true
+			}
+		}
+	}
+
+	a.foldState.Sync(val, func(_ string) []components.CodeEditorFoldRange {
+		a.foldRanges = a.foldRanges[:0]
+		seenHeader := make(map[int]bool)
+		for _, bf := range blockengine.BlockFoldRanges(a.index) {
+			a.foldRanges = append(a.foldRanges, components.CodeEditorFoldRange{
+				Header:   bf.Header,
+				LastLine: bf.LastLine,
+			})
+			seenHeader[bf.Header] = true
+		}
+		// 仅对中小型文档扫描块内代码折叠，避免 1MB/10MB 大文档全量扫描拖慢编辑响应。
+		if len(val) <= 256*1024 && a.index != nil {
+			for _, b := range a.index.Blocks {
+				content := a.index.BlockContent(b)
+				for _, cf := range langservice.ScanCodeFolds(b.Language, content, b.ContentStartLine) {
+					if seenHeader[cf.Header] {
+						continue
+					}
+					a.foldRanges = append(a.foldRanges, components.CodeEditorFoldRange{
+						Header:   cf.Header,
+						LastLine: cf.LastLine,
+					})
+					seenHeader[cf.Header] = true
+				}
+			}
+		}
+		return a.foldRanges
+	})
+
+	for line := range prevBlockCollapsed {
+		a.foldState.SetCollapsed(line, true)
+	}
+
+	clear(a.foldLineByID)
+	parts := a.editor.Parts()
+	folded, markers := a.foldState.Snapshot("折叠", "展开", func(line int) gfx.ID {
+		if parts.IsZero() {
+			return gfx.ID{}
+		}
+		// Parts 0/1 保留给垂直和水平滚动条。
+		id := parts.At(100 + line*2)
+		a.foldLineByID[id] = line
+		return id
+	}, func(line int) gfx.ID {
+		if parts.IsZero() {
+			return gfx.ID{}
+		}
+		id := parts.At(101 + line*2)
+		a.foldLineByID[id] = line
+		return id
+	})
+	a.editor.Snapshot.FoldedLines = folded
+	a.editor.Snapshot.FoldMarkers = markers
+}
+
+// syncDecorations 在 gutter 最左侧绘制块边界指示条：
+// 当前活动块使用高对比度强调色，非活动块使用低对比度灰条，块间留白断开。
+func (a *App) syncDecorations() {
+	if a.index == nil || len(a.index.LineStarts) == 0 {
+		a.decorations.GutterWidth = 0
+		a.decorations.GutterBars = nil
+		return
+	}
+	a.decorations.GutterWidth = 6
+	a.decorations.GutterBackground = a.theme.Background
+	activeColor := activeBlockBarColor(a.darkTheme)
+	inactiveColor := inactiveBlockBarColor(a.darkTheme)
+
+	// 对于超大文档（>5000 行）仅保留活动块指示条，避免每帧验证数万条 GutterBar。
+	lineCount := len(a.index.LineStarts)
+	if lineCount > 5000 {
+		if a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+			b := a.index.Blocks[a.activeBlock]
+			span := min(b.EndLine-b.StartLine+1, 200)
+			bars := make([]components.CodeEditorGutterBar, 0, span)
+			for line := b.StartLine; line <= b.EndLine && len(bars) < 200; line++ {
+				bars = append(bars, components.CodeEditorGutterBar{
+					Line:       line,
+					Fill:       activeColor,
+					JoinBefore: line > b.StartLine,
+					JoinAfter:  line < b.EndLine,
+				})
+			}
+			a.decorations.GutterBars = bars
+		}
+		return
+	}
+
+	bars := a.decorations.GutterBars[:0]
+	for i, b := range a.index.Blocks {
+		color := inactiveColor
+		if i == a.activeBlock {
+			color = activeColor
+		}
+		for line := b.StartLine; line <= b.EndLine && line < lineCount; line++ {
+			bars = append(bars, components.CodeEditorGutterBar{
+				Line:       line,
+				Fill:       color,
+				JoinBefore: line > b.StartLine,
+				JoinAfter:  line < b.EndLine,
+			})
+		}
+	}
+	a.decorations.GutterBars = bars
+}
+
+func (a *App) syncFindState() {
+	if !a.showFind {
+		a.editor.Snapshot.Marks = nil
+		a.editor.Snapshot.CurrentMark = text.Span{}
+		return
+	}
+	a.findSession.Update(a.doc.String())
+	matches := a.findSession.Matches()
+	a.editor.Snapshot.Marks = matches
+	cur, total := a.findSession.Position(a.doc)
+	if cur > 0 && cur <= len(matches) {
+		a.editor.Snapshot.CurrentMark = matches[cur-1]
+	} else {
+		a.editor.Snapshot.CurrentMark = text.Span{}
+	}
+
+	status := ""
+	if !a.findSession.Empty() {
+		if a.findSession.Err() != nil {
+			status = "正则错误"
+		} else if total == 0 {
+			status = "无匹配"
+		} else {
+			status = fmt.Sprintf("%d / %d", cur, total)
+			if a.findSession.Truncated() {
+				status += "+"
+			}
+		}
+	}
+
+	a.findBar.Snapshot = components.FindBarSnapshot{
+		Find: components.InputSnapshot{
+			ID:          codeeditor.Shown,
+			Label:       "查找",
+			Value:       a.findSession.Query.String(),
+			Placeholder: "查找…",
+		},
+		Replacement: components.InputSnapshot{
+			ID:          codeeditor.Shown,
+			Label:       "替换",
+			Value:       a.findSession.Replacement.String(),
+			Placeholder: "替换为…",
+		},
+		Replacing:       a.findReplacing,
+		PreviousID:      codeeditor.Shown,
+		NextID:          codeeditor.Shown,
+		CloseID:         codeeditor.Shown,
+		MatchCaseID:     codeeditor.Shown,
+		WholeWordID:     codeeditor.Shown,
+		RegexpID:        codeeditor.Shown,
+		ToggleReplaceID: codeeditor.Shown,
+		ReplaceOneID:    codeeditor.Shown,
+		ReplaceAllID:    codeeditor.Shown,
+		MatchCase:       a.findSession.Options.CaseSensitive,
+		WholeWord:       a.findSession.Options.WholeWord,
+		Regexp:          a.findSession.Options.Regexp,
+		Status:          status,
+		NoResults:       !a.findSession.Empty() && (total == 0 || a.findSession.Err() != nil),
+		Disabled:        total == 0,
+		ReplaceOneText:  "替换",
+		ReplaceAllText:  "全部",
+		Labels: components.FindBarLabels{
+			Previous:      "上一个匹配",
+			Next:          "下一个匹配",
+			Close:         "关闭查找",
+			MatchCase:     "区分大小写",
+			WholeWord:     "全字匹配",
+			Regexp:        "正则表达式",
+			ToggleReplace: "切换替换",
+			ReplaceOne:    "替换",
+			ReplaceAll:    "全部替换",
+		},
+	}
+}
+
+// RunInlineBenchmark 执行一次同步性能基准测试并将结果展示在诊断面板中。
+func (a *App) RunInlineBenchmark() {
+	if a.benchRunning {
+		return
+	}
+	a.benchRunning = true
+	env := bench.DetectEnvironment()
+	a.benchEnvSummary = fmt.Sprintf("%s/%s · %s · %s", env.OS, env.Arch, env.GoVersion, env.CPU)
+	report := bench.RunAll()
+	a.benchResults = report.Results
+	a.benchRunning = false
+	a.statusNotice = "已完成 10KB~10MB 基准测试"
+}
+
+// View 声明 znote 的完整原生界面布局（克制的 Heynote 开发者草稿本风格）。
+func (a *App) View() {
+	frameStart := time.Now()
+	a.syncDocumentState()
+
+	ui.Column().Fill().Background(a.theme.Background).Children(func() {
+		a.renderToolbar()
+		ui.Divider()
+
+		ui.Row().Fill().Children(func() {
+			if a.showSidebar {
+				a.renderSidebar()
+				ui.Divider()
+			}
+
+			// 主编辑器区（占据窗口绝大部分空间）
+			ui.Column().Fill().Children(func() {
+				if a.showFind {
+					ui.Row().FillWidth().PadX(8).PadY(4).Background(a.theme.Card).Children(func() {
+						codeeditor.FindBarView("FindBar", a.findBar).FillWidth()
+					})
+					ui.Divider()
+				}
+				a.editor.Snapshot.ShowCaret = true
+				codeeditor.View("MainEditor", a.editor).Fill()
+			})
+
+			if a.showDiagnostics {
+				ui.Divider()
+				a.renderDiagnosticsPanel()
+			}
+		})
+
+		ui.Divider()
+		a.renderStatusBar()
+	})
+
+	a.lastFrameMs = float64(time.Since(frameStart).Microseconds()) / 1000.0
+}
+
+func (a *App) renderToolbar() {
+	prevLang := a.selectedLang
+	sampleIDs := make([]string, len(a.sampleList))
+	sampleTitles := make(map[string]string, len(a.sampleList))
+	for i, s := range a.sampleList {
+		sampleIDs[i] = s.ID
+		sampleTitles[s.ID] = s.Title
+	}
+
+	ui.Row().FillWidth().Height(36).PadX(8).Gap(6).Items(ui.Center).
+		Background(a.theme.Card).Children(func() {
+		sidebarLabel := "块栏"
+		if a.showSidebar {
+			if ui.Button(sidebarLabel).XSmall().Secondary().Clicked() {
+				a.SetShowSidebar(false)
+			}
+		} else {
+			if ui.Button(sidebarLabel).XSmall().Ghost().Clicked() {
+				a.SetShowSidebar(true)
+			}
+		}
+
+		if ui.Button("+ 块").XSmall().Outline().Clicked() {
+			a.CreateBlockAfterActive(blockengine.LangText)
+		}
+		if ui.Button("删除").XSmall().Ghost().Clicked() {
+			a.DeleteActiveBlock()
+		}
+
+		ui.Select(&a.selectedLang, blockengine.SupportedLanguages, langservice.DisplayName).Width(116)
+		if a.selectedLang != prevLang {
+			a.ChangeActiveBlockLanguage(a.selectedLang)
+		}
+
+		if ui.Button("检测").XSmall().Ghost().Clicked() {
+			a.DetectActiveBlockLanguage()
+		}
+		if ui.Button("格式化").XSmall().Ghost().Clicked() {
+			a.FormatActiveBlock()
+		}
+
+		ui.Spacer()
+
+		wrapLabel := "折行"
+		if a.wrap {
+			if ui.Button(wrapLabel).XSmall().Secondary().Clicked() {
+				a.SetWrap(false)
+			}
+		} else {
+			if ui.Button(wrapLabel).XSmall().Ghost().Clicked() {
+				a.SetWrap(true)
+			}
+		}
+
+		if ui.Button("查找").XSmall().Ghost().Clicked() {
+			a.openFindBar(false)
+		}
+
+		ui.Select(&a.selectedSample, sampleIDs, func(id string) string {
+			return sampleTitles[id]
+		}).Width(132)
+		if a.selectedSample != a.lastSample {
+			a.LoadSample(a.selectedSample)
+		}
+
+		themeLabel := "亮色"
+		if !a.darkTheme {
+			themeLabel = "暗色"
+		}
+		if ui.Button(themeLabel).XSmall().Ghost().Clicked() {
+			a.SetDarkTheme(!a.darkTheme)
+		}
+
+		diagBtn := ui.Button("诊断").XSmall()
+		if a.showDiagnostics {
+			if diagBtn.Secondary().Clicked() {
+				a.showDiagnostics = false
+			}
+		} else {
+			if diagBtn.Ghost().Clicked() {
+				a.showDiagnostics = true
+			}
+		}
+	})
+}
+
+func (a *App) renderSidebar() {
+	ui.Column().Width(208).FillHeight().Pad(6).Gap(4).Background(a.theme.Card).Children(func() {
+		ui.Row().FillWidth().PadX(4).Items(ui.Center).Children(func() {
+			ui.Textf("内容块 (%d)", len(a.index.Blocks)).FontSize(11).Weight(gfx.WeightSemibold).Muted()
+			ui.Spacer()
+			if ui.Button("↑").XSmall().Ghost().Clicked() {
+				a.NavigateBlock(-1)
+			}
+			if ui.Button("↓").XSmall().Ghost().Clicked() {
+				a.NavigateBlock(1)
+			}
+		})
+
+		ui.Scroll().Fill().Children(func() {
+			ui.Column().FillWidth().Gap(2).Children(func() {
+				for i, b := range a.index.Blocks {
+					idx := i
+					isActive := idx == a.activeBlock
+					bg := a.theme.Card
+					if isActive {
+						bg = a.theme.Muted
+					}
+					shortLang := langservice.ShortName(b.Language)
+					foldIcon := "▾"
+					if b.Collapsed {
+						foldIcon = "▸"
+					}
+					ui.Row().FillWidth().PadX(6).PadY(5).Gap(6).Radius(4).Items(ui.Center).
+						Background(bg).Children(func() {
+						if b.HasDelimiter && b.EndLine > b.StartLine {
+							if ui.Button(foldIcon).XSmall().Ghost().Clicked() {
+								a.ToggleBlockFold(idx)
+							}
+						}
+						label := fmt.Sprintf("[%s] %s", shortLang, b.Preview)
+						if len([]rune(label)) > 20 {
+							label = string([]rune(label)[:19]) + "…"
+						}
+						btn := ui.Button(label).XSmall()
+						if isActive {
+							if btn.Secondary().FillWidth().Clicked() {
+								a.JumpToBlock(idx)
+							}
+						} else {
+							if btn.Ghost().FillWidth().Clicked() {
+								a.JumpToBlock(idx)
+							}
+						}
+					})
+				}
+			})
+		})
+	})
+}
+
+func (a *App) renderDiagnosticsPanel() {
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	docBytes := len(a.doc.String())
+
+	ui.Column().Width(280).FillHeight().Pad(10).Gap(8).Background(a.theme.Card).Children(func() {
+		ui.Row().FillWidth().Items(ui.Center).Children(func() {
+			ui.Text("性能诊断").FontSize(13).Weight(gfx.WeightSemibold)
+			ui.Spacer()
+			if ui.Button("运行基准").XSmall().Outline().Clicked() {
+				a.RunInlineBenchmark()
+			}
+		})
+		ui.Divider()
+		ui.Textf("文档大小: %.2f KB (%d 行)", float64(docBytes)/1024.0, len(a.index.LineStarts)).FontSize(11).Mono()
+		ui.Textf("块数量: %d", len(a.index.Blocks)).FontSize(11).Mono()
+		ui.Textf("视图构建耗时: %.2f ms", a.lastFrameMs).FontSize(11).Mono()
+		ui.Textf("最近编辑同步: %.2f ms", a.lastEditMs).FontSize(11).Mono()
+		ui.Textf("HeapAlloc: %.2f MB", float64(mem.HeapAlloc)/(1024*1024)).FontSize(11).Mono()
+		ui.Textf("多选区数量: %d", a.doc.SelectionCount()).FontSize(11).Mono()
+
+		if len(a.benchResults) > 0 {
+			ui.Divider()
+			ui.Text("10KB ~ 10MB 实测结果").FontSize(11).Weight(gfx.WeightSemibold)
+			if a.benchEnvSummary != "" {
+				ui.Text(a.benchEnvSummary).FontSize(10).Muted()
+			}
+			ui.Scroll().Fill().Children(func() {
+				ui.Column().FillWidth().Gap(6).Children(func() {
+					for _, r := range a.benchResults {
+						ui.Column().FillWidth().Pad(6).Gap(2).Radius(4).Background(a.theme.Background).Children(func() {
+							ui.Textf("%s (%.1f KB)", r.Label, float64(r.ActualBytes)/1024.0).FontSize(11).Weight(gfx.WeightSemibold)
+							ui.Textf("加载: %.2f ms | 首帧: %.2f ms", r.LoadMs, r.FirstRenderMs).FontSize(10).Mono().Muted()
+							ui.Textf("输入(无折): %.2f ms | 含折: %.2f ms", r.TypingMs, r.TypingFoldedMs).FontSize(10).Mono().Muted()
+							ui.Textf("搜索: %.2f ms | 滚动: %.2f ms", r.SearchLiteralMs, r.ScrollAvgMs).FontSize(10).Mono().Muted()
+							ui.Textf("内存增量: %.2f MB", r.MemoryDeltaMB).FontSize(10).Mono().Muted()
+						})
+					}
+				})
+			})
+		} else {
+			ui.Spacer()
+			ui.Text("点击「运行基准」可现场测算 10KB/100KB/1MB/10MB 真实性能指标。").FontSize(11).Muted()
+		}
+	})
+}
+
+func (a *App) renderStatusBar() {
+	val := a.doc.String()
+	caretB := a.doc.ByteOffset(a.doc.Caret())
+	pos := editorcore.PositionAt(val, caretB)
+	langName := "Plain Text"
+	blockNum := 1
+	totalBlocks := 1
+	if a.index != nil && len(a.index.Blocks) > 0 {
+		totalBlocks = len(a.index.Blocks)
+		if a.activeBlock >= 0 && a.activeBlock < totalBlocks {
+			blockNum = a.activeBlock + 1
+			langName = langservice.DisplayName(a.index.Blocks[a.activeBlock].Language)
+		}
+	}
+
+	wrapStatus := "水平滚动"
+	if a.wrap {
+		wrapStatus = "自动折行"
+	}
+
+	ui.Row().FillWidth().Height(24).PadX(10).Gap(12).Items(ui.Center).
+		Background(a.theme.Card).Children(func() {
+		ui.Textf("块 %d/%d · %s", blockNum, totalBlocks, langName).FontSize(11).Mono()
+		ui.Textf("行 %d, 列 %d", pos.Line+1, pos.Column+1).FontSize(11).Mono().Muted()
+		if cnt := a.doc.SelectionCount(); cnt > 1 {
+			ui.Textf("%d 个光标", cnt).FontSize(11).Mono()
+		}
+		if a.statusNotice != "" {
+			ui.Text(a.statusNotice).FontSize(11).Muted()
+		}
+		ui.Spacer()
+		ui.Text(wrapStatus).FontSize(11).Muted()
+		ui.Text("UTF-8").FontSize(11).Mono().Muted()
+		ui.Text(a.saveState).FontSize(11).Muted()
+	})
+}
