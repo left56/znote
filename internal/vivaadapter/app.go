@@ -249,6 +249,17 @@ func (a *App) SetWrap(wrap bool) {
 // OpenFindBar 打开查找栏。
 func (a *App) OpenFindBar(replacing bool) { a.openFindBar(replacing) }
 
+// SetFindQuery 设置查找词与替换词并刷新匹配高亮。
+func (a *App) SetFindQuery(query, replacement string) {
+	a.findSession.Query.SetSelection(text.Range{Start: 0, End: a.findSession.Query.RuneCount()})
+	a.findSession.Query.Insert(query)
+	a.findSession.Replacement.SetSelection(text.Range{Start: 0, End: a.findSession.Replacement.RuneCount()})
+	a.findSession.Replacement.Insert(replacement)
+	a.syncFindState()
+	a.findSession.Seek(a.doc)
+	a.syncFindState()
+}
+
 func (a *App) openFindBar(replacing bool) {
 	a.showFind = true
 	a.findReplacing = replacing
@@ -848,7 +859,7 @@ func (a *App) renderToolbar() {
 }
 
 func (a *App) renderSidebar() {
-	ui.Column().Width(208).FillHeight().Pad(6).Gap(4).Background(a.theme.Card).Children(func() {
+	ui.Column().Width(216).FillHeight().Pad(6).Gap(4).Background(a.theme.Card).Children(func() {
 		ui.Row().FillWidth().PadX(4).Items(ui.Center).Children(func() {
 			ui.Textf("内容块 (%d)", len(a.index.Blocks)).FontSize(11).Weight(gfx.WeightSemibold).Muted()
 			ui.Spacer()
@@ -866,35 +877,41 @@ func (a *App) renderSidebar() {
 					idx := i
 					isActive := idx == a.activeBlock
 					bg := a.theme.Card
+					textColor := a.theme.MutedForeground
+					badgeColor := a.theme.MutedForeground
 					if isActive {
 						bg = a.theme.Muted
+						textColor = a.theme.Foreground
+						badgeColor = activeBlockBarColor(a.darkTheme)
 					}
 					shortLang := langservice.ShortName(b.Language)
 					foldIcon := "▾"
 					if b.Collapsed {
 						foldIcon = "▸"
 					}
-					ui.Row().FillWidth().PadX(6).PadY(5).Gap(6).Radius(4).Items(ui.Center).
+					preview := b.Preview
+					if len([]rune(preview)) > 14 {
+						preview = string([]rune(preview)[:13]) + "…"
+					}
+					ui.KeyInt(idx)
+					ui.Row().FillWidth().Height(26).PadX(4).Gap(4).Radius(4).Items(ui.Center).
 						Background(bg).Children(func() {
 						if b.HasDelimiter && b.EndLine > b.StartLine {
-							if ui.Button(foldIcon).XSmall().Ghost().Clicked() {
+							if ui.Button(foldIcon).XSmall().Ghost().Width(18).Clicked() {
 								a.ToggleBlockFold(idx)
 							}
-						}
-						label := fmt.Sprintf("[%s] %s", shortLang, b.Preview)
-						if len([]rune(label)) > 20 {
-							label = string([]rune(label)[:19]) + "…"
-						}
-						btn := ui.Button(label).XSmall()
-						if isActive {
-							if btn.Secondary().FillWidth().Clicked() {
-								a.JumpToBlock(idx)
-							}
 						} else {
-							if btn.Ghost().FillWidth().Clicked() {
-								a.JumpToBlock(idx)
-							}
+							ui.Spacer().Width(18)
 						}
+						itemRow := ui.Row().FillWidth().Height(24).PadX(2).Gap(5).Items(ui.Center).
+							Clip().Hit(ui.ID(), fmt.Sprintf("%s %s", shortLang, b.Preview))
+						if itemRow.Clicked() {
+							a.JumpToBlock(idx)
+						}
+						itemRow.Children(func() {
+							ui.Text(shortLang).FontSize(10).Mono().Weight(gfx.WeightSemibold).Color(badgeColor)
+							ui.Text(preview).FontSize(11).Color(textColor)
+						})
 					})
 				}
 			})
