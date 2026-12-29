@@ -7,6 +7,7 @@ import (
 	"github.com/left56/znote/internal/blockengine"
 	"github.com/left56/znote/internal/editorcore"
 	"github.com/left56/znote/internal/langservice"
+	vivaapp "github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
@@ -15,12 +16,15 @@ import (
 )
 
 // onEditorText 向 Viva 原生文本服务提供当前文档编辑接口。
+// 采用 State + OnEvent 接管全部原生文本事件，确保 macOS 桌面端与 headless 会话下的
+// Backspace / Delete / 方向键 / Cmd+A / 多光标 / IME 均统一遵守「分块但视为一个大文本」规则。
 // - 多选区模式：通过 CopyOverride 拼接各选区文本，并通过 Paste 支持等行分发粘贴；
 // - 跨块单选区：通过 CopyOverride 调用 blockengine.ExtractCopyText 补齐起始块语言头；
 // - 跨块粘贴：通过 Paste 调用 blockengine.PlanCrossBlockPaste 保留多块结构。
 func (a *App) onEditorText(_ window.TextInputContext) *window.TextInput {
 	input := &window.TextInput{
-		Editor:             a.doc,
+		State:              vivaapp.TextStateOf(a.doc),
+		OnEvent:            a.handleEditorTextEvent,
 		HideNativeOverlays: true,
 		Paste:              a.handleEditorPaste,
 	}
@@ -107,6 +111,250 @@ func (a *App) handleEditorPaste(clipText string) bool {
 	a.markDocumentChanged()
 	a.statusNotice = "已跨块粘贴"
 	return true
+}
+
+func (a *App) handleEditorTextEvent(event window.TextEvent) (window.TextState, error) {
+	returnState := func(mutated bool) (window.TextState, error) {
+		if mutated {
+			a.markDocumentChanged()
+		} else {
+			a.syncDocumentState()
+		}
+		st := vivaapp.TextStateOf(a.doc)
+		st.Redraw = true
+		return st, nil
+	}
+
+	switch event.Kind {
+	case window.TextInsert, window.TextSetMarked, window.TextUnmark, window.TextCancelComposition, window.TextPaste:
+		event.Apply(a.doc)
+		return returnState(true)
+
+	case window.TextPasteNoText:
+		return returnState(false)
+
+	case window.TextSetSelection:
+		event.Apply(a.doc)
+		// 若单折叠光标落入隐藏的 ∞∞∞<lang> 分隔符行，则吸附至可见正文。
+		if a.doc.SelectionCount() == 1 {
+			if _, composing := a.doc.Composition(); !composing {
+				sel := a.doc.Selection()
+				if sel.Start == sel.End {
+					caretB := a.doc.ByteOffset(sel.Start)
+					if snapped := a.snapOffsetOffDelimiter(caretB, 1); snapped != caretB {
+						r := a.doc.RuneIndex(snapped)
+						a.doc.SetSelection(text.Range{Start: r, End: r})
+					}
+				}
+			}
+		}
+		return returnState(false)
+
+	case window.TextCommandEvent:
+		_, composing := a.doc.Composition()
+		switch event.Command {
+		case window.TextSelectAll:
+			a.SelectAll()
+			st := vivaapp.TextStateOf(a.doc)
+			st.Redraw = true
+			return st, nil
+
+		case window.TextUndo, window.TextRedo:
+			event.Apply(a.doc)
+			if a.doc.SelectionCount() == 1 {
+				sel := a.doc.Selection()
+				if sel.Start == sel.End {
+					caretB := a.doc.ByteOffset(sel.Start)
+					if snapped := a.snapOffsetOffDelimiter(caretB, 1); snapped != caretB {
+						r := a.doc.RuneIndex(snapped)
+						a.doc.SetSelection(text.Range{Start: r, End: r})
+					}
+				}
+			}
+			return returnState(true)
+
+		case window.TextDeleteBackward:
+			if !composing && a.doc.SelectionCount() == 1 && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+				sel := a.doc.Selection()
+				if sel.Start == sel.End {
+					b := a.index.Blocks[a.activeBlock]
+					caretB := a.doc.ByteOffset(sel.Start)
+					if caretB == b.ContentStart {
+						if a.activeBlock > 0 && b.ContentStart == b.ContentEnd {
+							a.DeleteActiveBlock()
+							a.statusNotice = "已删除空块并返回上一块"
+							return returnState(false)
+						}
+						if b.HasDelimiter {
+							return returnState(false)
+						}
+					}
+				}
+			}
+			event.Apply(a.doc)
+			return returnState(true)
+
+		case window.TextDeleteWordBackward, window.TextDeleteToLineStart:
+			if !composing && a.doc.SelectionCount() == 1 && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+				sel := a.doc.Selection()
+				if sel.Start == sel.End {
+					b := a.index.Blocks[a.activeBlock]
+					caretB := a.doc.ByteOffset(sel.Start)
+					if b.HasDelimiter && caretB == b.ContentStart {
+						return returnState(false)
+					}
+					if b.HasDelimiter && caretB > b.ContentStart && editorcore.PositionAt(a.doc.String(), caretB).Line == b.ContentStartLine {
+						if event.Command == window.TextDeleteToLineStart {
+							sr := a.doc.RuneIndex(b.ContentStart)
+							a.doc.ReplaceRange(text.Range{Start: sr, End: sel.Start}, "")
+							a.doc.SetSelection(text.Range{Start: sr, End: sr})
+							return returnState(true)
+						}
+						oldSel := sel
+						a.doc.MoveWord(false, false)
+						targetB := max(b.ContentStart, a.doc.ByteOffset(a.doc.Caret()))
+						a.doc.SetSelection(oldSel)
+						if targetB < caretB {
+							sr := a.doc.RuneIndex(targetB)
+							a.doc.ReplaceRange(text.Range{Start: sr, End: sel.Start}, "")
+							a.doc.SetSelection(text.Range{Start: sr, End: sr})
+							return returnState(true)
+						}
+						return returnState(false)
+					}
+				}
+			}
+			event.Apply(a.doc)
+			return returnState(true)
+
+		case window.TextDeleteForward, window.TextDeleteWordForward, window.TextDeleteToLineEnd:
+			if !composing && a.doc.SelectionCount() == 1 && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+				sel := a.doc.Selection()
+				if sel.Start == sel.End {
+					b := a.index.Blocks[a.activeBlock]
+					caretB := a.doc.ByteOffset(sel.Start)
+					hasNext := a.activeBlock+1 < len(a.index.Blocks)
+					if hasNext && caretB == b.ContentEnd {
+						return returnState(false)
+					}
+					if hasNext && caretB < b.ContentEnd && editorcore.PositionAt(a.doc.String(), caretB).Line == b.EndLine {
+						if event.Command == window.TextDeleteToLineEnd {
+							er := a.doc.RuneIndex(b.ContentEnd)
+							a.doc.ReplaceRange(text.Range{Start: sel.Start, End: er}, "")
+							a.doc.SetSelection(text.Range{Start: sel.Start, End: sel.Start})
+							return returnState(true)
+						}
+						if event.Command == window.TextDeleteWordForward {
+							oldSel := sel
+							a.doc.MoveWord(true, false)
+							targetB := min(b.ContentEnd, a.doc.ByteOffset(a.doc.Caret()))
+							a.doc.SetSelection(oldSel)
+							if targetB > caretB {
+								er := a.doc.RuneIndex(targetB)
+								a.doc.ReplaceRange(text.Range{Start: sel.Start, End: er}, "")
+								a.doc.SetSelection(text.Range{Start: sel.Start, End: sel.Start})
+								return returnState(true)
+							}
+							return returnState(false)
+						}
+					}
+				}
+			}
+			event.Apply(a.doc)
+			return returnState(true)
+
+		case window.TextMoveLeft, window.TextMoveLeftAndModifySelection, window.TextMoveWordLeft, window.TextMoveWordLeftAndModifySelection:
+			extend := event.Command == window.TextMoveLeftAndModifySelection || event.Command == window.TextMoveWordLeftAndModifySelection
+			if !composing && a.doc.SelectionCount() > 1 && (event.Command == window.TextMoveLeft || event.Command == window.TextMoveLeftAndModifySelection) {
+				editorcore.MoveAllSelectionsHorizontal(a.backend, -1, extend)
+				return returnState(false)
+			}
+			event.Apply(a.doc)
+			caretB := a.doc.ByteOffset(a.doc.Caret())
+			if snapped := a.snapOffsetOffDelimiter(caretB, -1); snapped != caretB {
+				a.doc.MoveTo(a.doc.RuneIndex(snapped), extend)
+			}
+			return returnState(false)
+
+		case window.TextMoveRight, window.TextMoveRightAndModifySelection, window.TextMoveWordRight, window.TextMoveWordRightAndModifySelection:
+			extend := event.Command == window.TextMoveRightAndModifySelection || event.Command == window.TextMoveWordRightAndModifySelection
+			if !composing && a.doc.SelectionCount() > 1 && (event.Command == window.TextMoveRight || event.Command == window.TextMoveRightAndModifySelection) {
+				editorcore.MoveAllSelectionsHorizontal(a.backend, 1, extend)
+				return returnState(false)
+			}
+			event.Apply(a.doc)
+			caretB := a.doc.ByteOffset(a.doc.Caret())
+			if snapped := a.snapOffsetOffDelimiter(caretB, 1); snapped != caretB {
+				a.doc.MoveTo(a.doc.RuneIndex(snapped), extend)
+			}
+			return returnState(false)
+
+		case window.TextMoveLineStart, window.TextMoveLineStartAndModifySelection:
+			extend := event.Command == window.TextMoveLineStartAndModifySelection
+			if !composing && a.doc.SelectionCount() > 1 {
+				editorcore.MoveAllSelectionsLineBoundary(a.backend, false, extend)
+				return returnState(false)
+			}
+			event.Apply(a.doc)
+			return returnState(false)
+
+		case window.TextMoveLineEnd, window.TextMoveLineEndAndModifySelection:
+			extend := event.Command == window.TextMoveLineEndAndModifySelection
+			if !composing && a.doc.SelectionCount() > 1 {
+				editorcore.MoveAllSelectionsLineBoundary(a.backend, true, extend)
+				return returnState(false)
+			}
+			event.Apply(a.doc)
+			return returnState(false)
+
+		case window.TextMoveDocumentStart, window.TextMoveDocumentStartAndModifySelection:
+			extend := event.Command == window.TextMoveDocumentStartAndModifySelection
+			event.Apply(a.doc)
+			if a.index != nil && len(a.index.Blocks) > 0 && a.index.Blocks[0].HasDelimiter {
+				b0 := a.index.Blocks[0]
+				caretB := a.doc.ByteOffset(a.doc.Caret())
+				if caretB < b0.ContentStart {
+					a.doc.MoveTo(a.doc.RuneIndex(b0.ContentStart), extend)
+				}
+			}
+			return returnState(false)
+
+		case window.TextMoveDocumentEnd, window.TextMoveDocumentEndAndModifySelection:
+			event.Apply(a.doc)
+			return returnState(false)
+
+		case window.TextInsertNewline, window.TextInsertLineBreak:
+			if !composing && a.doc.SelectionCount() > 1 {
+				a.doc.Insert("\n")
+				return returnState(true)
+			}
+			event.Apply(a.doc)
+			return returnState(true)
+
+		case window.TextInsertTab:
+			if !composing && a.doc.SelectionCount() > 1 {
+				opts, _ := a.doc.Code()
+				unit := "\t"
+				if !opts.HardTabs {
+					w := opts.TabWidth
+					if w <= 0 {
+						w = 4
+					}
+					unit = strings.Repeat(" ", w)
+				}
+				a.doc.Insert(unit)
+				return returnState(true)
+			}
+			mutated := a.applyBlockScopedCodeCommand(components.CodeEditorInsertTab)
+			return returnState(mutated)
+
+		default:
+			event.Apply(a.doc)
+			return returnState(false)
+		}
+	}
+
+	return returnState(false)
 }
 
 // handleMultiCursorPaste 当剪贴板行数恰好等于光标数量时，按行一一分发粘贴到各个光标处（单步撤销）。
@@ -238,7 +486,7 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		a.showDiagnostics = !a.showDiagnostics
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
-	if primary && shift && !alt && lower == "f" {
+	if (primary || alt) && shift && !(primary && alt) && (lower == "f" || event.Text == "Ï") {
 		a.FormatActiveBlock()
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
@@ -539,13 +787,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 			}
 		}
 
-		// 1. 优先响应 gutter 折叠按钮与行内徽标
-		if line, ok := a.foldLineByID[event.Target]; ok {
-			a.toggleFoldAtLine(line)
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-
-		// 2. Alt+Shift+按下 开启多行矩形/列选区拖拽
+		// 1. Alt+Shift+按下 开启多行矩形/列选区拖拽
 		if event.Modifiers&gfx.ModifierAlt != 0 && event.Modifiers&gfx.ModifierShift != 0 {
 			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
 				a.columnDragActive = true

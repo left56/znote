@@ -53,10 +53,10 @@ func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
 		t.Fatalf("语言切换失败: %q", a.Index().Blocks[a.activeBlock].Language)
 	}
 
-	// 折叠第一个块
-	a.ToggleBlockFold(0)
-	if !a.Index().Blocks[0].Collapsed {
-		t.Fatal("块 0 应已折叠")
+	// 确认块折叠与代码折叠已彻底关闭
+	if a.Snapshot().FoldGutter || len(a.Snapshot().FoldedLines) != 0 || len(a.Snapshot().FoldMarkers) != 0 {
+		t.Fatalf("折叠功能应已关闭: FoldGutter=%v FoldedLines=%d FoldMarkers=%d",
+			a.Snapshot().FoldGutter, len(a.Snapshot().FoldedLines), len(a.Snapshot().FoldMarkers))
 	}
 
 	// 测试跨块查找与全部替换（当前块是新建空块，需切换到跨块模式）
@@ -119,7 +119,6 @@ func TestPersistenceSurvivesRestart(t *testing.T) {
 	a1.Doc().SetSelection(text.Range{Start: 5, End: 5})
 	a1.Doc().Insert("持久测试")
 	a1.syncDocumentState()
-	a1.ToggleBlockFold(0)
 	savedCursor := a1.Doc().ByteOffset(a1.Doc().Caret())
 	if err := a1.Close(); err != nil {
 		t.Fatalf("退出保存失败: %v", err)
@@ -142,8 +141,8 @@ func TestPersistenceSurvivesRestart(t *testing.T) {
 	if gotCursor := a2.Doc().ByteOffset(a2.Doc().Caret()); gotCursor != savedCursor {
 		t.Fatalf("重启后光标偏移不一致: got=%d want=%d", gotCursor, savedCursor)
 	}
-	if !a2.Index().Blocks[0].Collapsed {
-		t.Fatal("重启后未恢复块 0 的折叠状态")
+	if a2.Snapshot().FoldGutter || a2.Index().Blocks[0].Collapsed {
+		t.Fatal("折叠已关闭，重启后不应出现折叠状态")
 	}
 }
 
@@ -570,6 +569,115 @@ func TestMathResultPillFollowsTextAndClickCopies(t *testing.T) {
 	}
 	if a.Doc().Caret() != caretBefore {
 		t.Fatalf("点击结果胶囊不应移动编辑器光标: before=%d after=%d", caretBefore, a.Doc().Caret())
+	}
+}
+
+func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	doc := "∞∞∞markdown\nfirst line\n∞∞∞go\npackage main"
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, doc)
+	a.syncDocumentState()
+	if err := sess.ClickLabel("MainEditor"); err != nil {
+		t.Fatalf("点击编辑器失败: %v", err)
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧失败: %v", err)
+	}
+
+	// 1. 真实原生 KeyLeft：从第 2 块开头按左键，跳过隐藏分隔符顺滑落到第 1 块末尾
+	b1Start := a.Index().Blocks[1].ContentStart
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(b1Start), End: a.Doc().RuneIndex(b1Start)})
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("刷新帧失败: %v", err)
+	}
+	if err := sess.Driver().Key(gfx.KeyLeft, 0); err != nil {
+		t.Fatalf("sess.Driver().Key(KeyLeft) 失败: %v", err)
+	}
+	if got := a.Doc().ByteOffset(a.Doc().Caret()); got != a.Index().Blocks[0].ContentEnd {
+		t.Fatalf("KeyLeft 应跳过分隔符落回上一块末尾 %d，实际 %d", a.Index().Blocks[0].ContentEnd, got)
+	}
+
+	// 2. 真实原生 KeyRight：从第 1 块末尾按右键，跳过隐藏分隔符顺滑进入第 2 块开头
+	if err := sess.Driver().Key(gfx.KeyRight, 0); err != nil {
+		t.Fatalf("sess.Driver().Key(KeyRight) 失败: %v", err)
+	}
+	if got := a.Doc().ByteOffset(a.Doc().Caret()); got != a.Index().Blocks[1].ContentStart {
+		t.Fatalf("KeyRight 应跳过分隔符进入下一块开头 %d，实际 %d", a.Index().Blocks[1].ContentStart, got)
+	}
+
+	// 3. 非空块开头按真实 Backspace：不破坏隐藏分隔符
+	before := a.Doc().String()
+	if err := sess.Driver().Key(gfx.KeyBackspace, 0); err != nil {
+		t.Fatalf("sess.Driver().Key(KeyBackspace) 失败: %v", err)
+	}
+	if a.Doc().String() != before || len(a.Index().Blocks) != 2 {
+		t.Fatalf("非空块开头 Backspace 不应删除分隔符: text=%q", a.Doc().String())
+	}
+
+	// 4. 在第 1 块末尾按真实 KeyDelete：不吃掉下一块分隔符前换行符
+	b0End := a.Index().Blocks[0].ContentEnd
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(b0End), End: a.Doc().RuneIndex(b0End)})
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("刷新帧失败: %v", err)
+	}
+	if err := sess.Driver().Key(gfx.KeyDelete, 0); err != nil {
+		t.Fatalf("sess.Driver().Key(KeyDelete) 失败: %v", err)
+	}
+	if a.Doc().String() != before {
+		t.Fatalf("块尾 KeyDelete 不应破坏块分隔符: text=%q", a.Doc().String())
+	}
+
+	// 5. 清空第 2 块内容后再按真实 Backspace：删除第 2 块并回到第 1 块最后编辑点（ContentEnd）
+	b1 := a.Index().Blocks[1]
+	a.Doc().ReplaceRange(text.Range{Start: a.Doc().RuneIndex(b1.ContentStart), End: a.Doc().RuneIndex(b1.ContentEnd)}, "")
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("刷新帧失败: %v", err)
+	}
+	if err := sess.Driver().Key(gfx.KeyBackspace, 0); err != nil {
+		t.Fatalf("空块二次 Backspace 失败: %v", err)
+	}
+	if len(a.Index().Blocks) != 1 {
+		t.Fatalf("空块二次原生 Backspace 后应只剩 1 块，实际 %d (text=%q)", len(a.Index().Blocks), a.Doc().String())
+	}
+	if got := a.Doc().ByteOffset(a.Doc().Caret()); got != a.Index().Blocks[0].ContentEnd {
+		t.Fatalf("空块删除后应回到上一块最后编辑点 %d，实际 %d", a.Index().Blocks[0].ContentEnd, got)
+	}
+
+	// 6. 清空第 1 块后再按真实 Backspace：不删除第 1 块
+	b0 := a.Index().Blocks[0]
+	a.Doc().ReplaceRange(text.Range{Start: a.Doc().RuneIndex(b0.ContentStart), End: a.Doc().RuneIndex(b0.ContentEnd)}, "")
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("刷新帧失败: %v", err)
+	}
+	if err := sess.Driver().Key(gfx.KeyBackspace, 0); err != nil {
+		t.Fatalf("首块空内容 Backspace 失败: %v", err)
+	}
+	if len(a.Index().Blocks) != 1 || !strings.HasPrefix(a.Doc().String(), "∞∞∞markdown") {
+		t.Fatalf("第 1 块空内容再按 Backspace 不应删除第 1 块: %q", a.Doc().String())
+	}
+
+	// 7. 真实 KeyUp / KeyDown 跳过隐藏分隔符
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "∞∞∞markdown\nline A\n∞∞∞go\nline B")
+	a.syncDocumentState()
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(a.Index().Blocks[0].ContentStart), End: a.Doc().RuneIndex(a.Index().Blocks[0].ContentStart)})
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("刷新帧失败: %v", err)
+	}
+	if err := sess.Driver().Key(gfx.KeyDown, 0); err != nil {
+		t.Fatalf("KeyDown 失败: %v", err)
+	}
+	posDown := editorcore.PositionAt(a.Doc().String(), a.Doc().ByteOffset(a.Doc().Caret()))
+	if _, isDelim := a.Index().IsDelimiterLine(posDown.Line); isDelim {
+		t.Fatalf("KeyDown 不应停留在隐藏分隔符行: line=%d", posDown.Line)
 	}
 }
 

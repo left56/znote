@@ -12,9 +12,9 @@
 | --- | --- |
 | ![暗色主题](docs/screenshots/01-dark-workspace.png) | ![亮色主题](docs/screenshots/02-light-workspace.png) |
 
-| 查找与替换（默认当前块 / 可切跨块） | 块折叠（无类型 `⋯ 已折叠 N 行` 徽标） |
+| 查找与替换（默认当前块 / 可切跨块） | 大文本连续编辑与跨块选区（已关闭折叠） |
 | --- | --- |
-| ![查找替换](docs/screenshots/03-find-replace.png) | ![块折叠](docs/screenshots/04-block-folding.png) |
+| ![查找替换](docs/screenshots/03-find-replace.png) | ![大文本连续编辑](docs/screenshots/04-continuous-blocks.png) |
 
 | 中文 IME / Emoji / 代理对（已修复覆盖层与定位） | 性能诊断面板与实时基准数据 |
 | --- | --- |
@@ -62,7 +62,8 @@ go build -tags vivahead -o bin/screenshot-gen ./cmd/screenshot-gen
 ## 核心特性说明
 
 - **块视觉隔离与无类型画布**：编辑区隐藏原始 `∞∞∞<lang>` 分隔符行与块类型文字，改以横贯分隔线区隔；非激活块自动降对比度遮罩，左侧块导航栏仅显示序号与内容摘要（当前块类型仅在顶部工具栏下拉与底部状态栏展示）。
-- **块级操作隔离与空块二次删除**：格式化、行移动/删除/注释/缩进与首次全选均仅影响当前激活块（`Cmd+A` 第一次选中当前块，再按一次升级为全文选中）；非首块正文清空后再按 `Backspace` 会自动删除当前块并将光标移回上一块末尾。
+- **大文本连续体验与关闭折叠**：总体原则为「虽然分了块，仍视为一个大文本」。已彻底关闭块折叠与代码折叠功能（编辑器 gutter 与左侧导航栏均无折叠图标），并通过接入 Viva 原生 `window.TextInput{State, OnEvent}` 让 `Left`/`Right`/`Up`/`Down`/`Backspace`/`Delete` 在块间顺滑跨越隐藏分隔符。
+- **块级操作隔离与空块二次删除**：格式化、行移动/删除/注释/缩进与首次全选均仅影响当前激活块（`Cmd+A` 第一次选中当前块，再按一次升级为全文选中；支持 `Cmd+Shift+F` 或 `Opt+Shift+F` 格式化）；非首块正文清空后再按 `Backspace` 会自动删除当前块并将光标移回上一个块的末尾。
 - **跨块复制与粘贴**：跨块选区复制时自动补齐起始块的 `∞∞∞<lang>` 语言头，粘贴回本程序时仍保留原有的多块结构（支持单步撤销）。
 - **双模式查找与替换**：支持「当前块」（默认）和「跨块」两种范围，自动跳过隐藏的分隔符行；全部替换支持单步撤销。
 - **多光标 / 多行编辑**：支持 `Cmd+D`、`Cmd+Shift+L`、`Alt+Shift+I`、`Alt+Click`、`Cmd+Alt+↑/↓` / `Ctrl+Shift+↑/↓`、`Alt+Shift+拖动` 列选区，以及多光标 `Enter`/`Tab`/方向键/行首行尾与等行粘贴分发。

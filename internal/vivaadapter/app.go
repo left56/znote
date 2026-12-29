@@ -102,11 +102,8 @@ type App struct {
 	editorFocused         bool
 	emptyBlockSelectArmed string
 
-	// 折叠与装饰
-	foldState    components.CodeEditorFoldState
-	foldLineByID map[gfx.ID]int
-	decorations  components.CodeEditorDecorations
-	foldRanges   []components.CodeEditorFoldRange
+	// 装饰（已按需求彻底关闭块折叠与代码折叠）
+	decorations components.CodeEditorDecorations
 
 	// 多选区复用缓冲（避开每帧热路径分配）
 	selBuf       []text.Range
@@ -195,7 +192,6 @@ func NewApp(opts Options) (*App, error) {
 		mathPillByID:   make(map[gfx.ID]mathPillHit),
 		copiedMathLine: -1,
 		clipboardWrite: vivaapp.SetClipboardText,
-		foldLineByID:   make(map[gfx.ID]int),
 		showSidebar:    viewState.ShowSidebar,
 		wrap:           viewState.Wrap,
 		sampleList:     allSamples,
@@ -207,7 +203,7 @@ func NewApp(opts Options) (*App, error) {
 			LineNumbers:           true,
 			CurrentLine:           true,
 			MatchBrackets:         true,
-			FoldGutter:            true,
+			FoldGutter:            false,
 			ShowCaret:             true,
 			ScrollbarID:           codeeditor.Shown,
 			HorizontalScrollbarID: codeeditor.Shown,
@@ -237,13 +233,10 @@ func NewApp(opts Options) (*App, error) {
 	a.findBar.Pointer = a.onFindPointer
 	a.findBar.Text = a.onFindText
 
-	// 构建初始块索引并恢复状态
+	// 构建初始块索引并恢复光标记忆（折叠功能已关闭，不再恢复 FoldedBlockIDs / FoldedLines）
 	a.index = blockengine.Parse(initialText, nil)
 	if len(viewState.BlockCursors) > 0 {
 		a.cursorMem.Import(viewState.BlockCursors)
-	}
-	if len(viewState.FoldedBlockIDs) > 0 {
-		a.index.ApplyFoldedBlockIDs(viewState.FoldedBlockIDs)
 	}
 	if viewState.CursorByteOffset >= 0 && viewState.CursorByteOffset <= len(initialText) {
 		r := doc.RuneIndex(viewState.CursorByteOffset)
@@ -252,12 +245,6 @@ func NewApp(opts Options) (*App, error) {
 		doc.SetSelection(text.Range{Start: 0, End: 0})
 	}
 	a.lastText = initialText
-
-	// 恢复任意行级折叠状态
-	a.syncFoldState()
-	for _, line := range viewState.FoldedLines {
-		a.foldState.SetCollapsed(line, true)
-	}
 
 	if store != nil && !opts.DisableAutosave {
 		a.autosaver = persistence.NewAutosaver(store, 800*time.Millisecond, func(_ time.Time, saveErr error) {
@@ -343,7 +330,8 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		barWidth = 12
 	}
 	decorWidth := a.decorations.GutterWidth
-	foldLane := float32(16)
+	// 已关闭 FoldGutter，不再预留 16px 折叠列宽，保持像素级几何对齐。
+	foldLane := float32(0)
 	numberLane := float32(0)
 	if snapshot.LineNumbers {
 		lines := max(a.code.LineCount(), len(a.index.LineStarts))
@@ -396,13 +384,13 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		}
 		isActive := i == a.activeBlock
 
-		// 1. 非激活块整宽降对比度遮罩（保留左侧折叠箭头清晰可点）
+		// 1. 非激活块整宽降对比度遮罩
 		if !isActive {
 			startLine := b.StartLine
 			if b.HasDelimiter {
 				startLine = b.ContentStartLine
 			}
-			if b.ContentStart <= b.ContentEnd && startLine <= b.EndLine && !b.Collapsed {
+			if b.ContentStart <= b.ContentEnd && startLine <= b.EndLine {
 				visStart := max(startLine, firstVisLine)
 				visEnd := min(b.EndLine, lastVisLine)
 				if y0, ok0 := lineTopY(visStart); ok0 {
@@ -452,43 +440,18 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 						lineH = 1.5
 					}
 					lineY := yDelim + (lineHeight-lineH)/2
-
-					if b.Collapsed {
-						// 已折叠块只显示精简行数提示，不暴露块类型；分隔线从徽章右侧起画，避免穿过文字
-						hiddenLines := max(0, b.EndLine-b.StartLine)
-						badgeText := fmt.Sprintf("⋯ 已折叠 %d 行", hiddenLines)
-						badgeW := max(96, float32(len([]rune(badgeText)))*cellWidth*1.2)
-						badgeH := max(14, cellHeight-2)
-						badgeX := maskStartX + 4
-						badgeY := yDelim + (lineHeight-badgeH)/2
-						canvas.Fill(gfx.Rect{X: badgeX, Y: badgeY, Width: badgeW, Height: badgeH}, theme.Muted)
-						canvas.LabelCenter(badgeText, gfx.Rect{X: badgeX, Y: badgeY, Width: badgeW, Height: badgeH}, gfx.TextStyle{
-							Size:     max(10, size-2),
-							Color:    theme.MutedForeground,
-							Mono:     true,
-							MonoFace: snapshot.MonoFace,
-						})
-						lineStart := badgeX + badgeW + 8
-						canvas.Fill(gfx.Rect{
-							X:      lineStart,
-							Y:      lineY,
-							Width:  max(0, maskStartX+maskWidth-lineStart-8),
-							Height: lineH,
-						}, lineColor)
-					} else {
-						canvas.Fill(gfx.Rect{
-							X:      maskStartX + 4,
-							Y:      lineY,
-							Width:  max(0, maskWidth-12),
-							Height: lineH,
-						}, lineColor)
-					}
+					canvas.Fill(gfx.Rect{
+						X:      maskStartX + 4,
+						Y:      lineY,
+						Width:  max(0, maskWidth-12),
+						Height: lineH,
+					}, lineColor)
 				}
 			}
 		}
 
 		// 3. Math Block 行内跟随文本的可点击快速复制结果胶囊按钮
-		if b.Language == blockengine.LangMath && !b.Collapsed && b.ContentStart < b.ContentEnd {
+		if b.Language == blockengine.LangMath && b.ContentStart < b.ContentEnd {
 			results := a.evalMathBlock(b)
 			val := a.index.Text
 			rightEdge := bounds.X + bounds.Width - barWidth - 12
@@ -834,7 +797,6 @@ func (a *App) LoadSample(id string) bool {
 	a.doc.ReplaceRange(text.Range{Start: 0, End: a.doc.RuneCount()}, s.Content)
 	a.doc.SetSelection(text.Range{Start: 0, End: 0})
 	a.doc.SetSavePoint()
-	a.foldState.Reset()
 	a.index = blockengine.Parse(s.Content, nil)
 	a.lastText = s.Content
 	a.selectedSample = id
@@ -984,34 +946,6 @@ func (a *App) JumpToBlock(targetIdx int) {
 	}
 }
 
-// ToggleBlockFold 切换指定块的折叠状态。
-func (a *App) ToggleBlockFold(blockIdx int) {
-	if a.index == nil || blockIdx < 0 || blockIdx >= len(a.index.Blocks) {
-		return
-	}
-	b := &a.index.Blocks[blockIdx]
-	if !b.HasDelimiter || b.EndLine <= b.StartLine {
-		return
-	}
-	b.Collapsed = !b.Collapsed
-	a.foldState.SetCollapsed(b.StartLine, b.Collapsed)
-	a.syncDocumentState()
-	a.scheduleAutosave()
-}
-
-func (a *App) toggleFoldAtLine(line int) {
-	a.foldState.Toggle(line)
-	if a.index != nil {
-		for i := range a.index.Blocks {
-			if a.index.Blocks[i].HasDelimiter && a.index.Blocks[i].StartLine == line {
-				a.index.Blocks[i].Collapsed = a.foldState.IsCollapsed(line)
-			}
-		}
-	}
-	a.syncDocumentState()
-	a.scheduleAutosave()
-}
-
 // SaveNow 立即同步落盘当前文档与视图状态。
 func (a *App) SaveNow() error {
 	if a.store == nil {
@@ -1050,19 +984,9 @@ func (a *App) Close() error {
 }
 
 func (a *App) exportViewState() persistence.ViewState {
-	var foldedLines []int
-	if a.index != nil {
-		for i := 0; i < len(a.index.LineStarts); i++ {
-			if a.foldState.IsCollapsed(i) {
-				foldedLines = append(foldedLines, i)
-			}
-		}
-	}
 	return persistence.ViewState{
 		CursorByteOffset: a.doc.ByteOffset(a.doc.Caret()),
 		ScrollY:          a.code.ScrollY(),
-		FoldedBlockIDs:   a.index.FoldedBlockIDs(),
-		FoldedLines:      foldedLines,
 		BlockCursors:     a.cursorMem.Export(),
 		DarkTheme:        a.darkTheme,
 		Wrap:             a.wrap,
@@ -1129,77 +1053,13 @@ func (a *App) syncDocumentState() {
 		a.snapshot.ExtraCarets = nil
 	}
 
-	a.syncFoldState()
+	// 已关闭块折叠与代码折叠
+	a.snapshot.FoldGutter = false
+	a.snapshot.FoldedLines = nil
+	a.snapshot.FoldMarkers = nil
 	a.syncDecorations()
 	a.syncFindState()
 	a.snapshot.Wrap = a.wrap
-}
-
-func (a *App) syncFoldState() {
-	val := a.doc.String()
-	// 记录哪些块折叠前是收起的，在同步后保持。
-	prevBlockCollapsed := make(map[int]bool)
-	if a.index != nil {
-		for _, b := range a.index.Blocks {
-			if b.HasDelimiter && b.Collapsed {
-				prevBlockCollapsed[b.StartLine] = true
-			}
-		}
-	}
-
-	a.foldState.Sync(val, func(_ string) []components.CodeEditorFoldRange {
-		a.foldRanges = a.foldRanges[:0]
-		seenHeader := make(map[int]bool)
-		for _, bf := range blockengine.BlockFoldRanges(a.index) {
-			a.foldRanges = append(a.foldRanges, components.CodeEditorFoldRange{
-				Header:   bf.Header,
-				LastLine: bf.LastLine,
-			})
-			seenHeader[bf.Header] = true
-		}
-		// 仅对中小型文档扫描块内代码折叠，避免 1MB/10MB 大文档全量扫描拖慢编辑响应。
-		if len(val) <= 256*1024 && a.index != nil {
-			for _, b := range a.index.Blocks {
-				content := a.index.BlockContent(b)
-				for _, cf := range langservice.ScanCodeFolds(b.Language, content, b.ContentStartLine) {
-					if seenHeader[cf.Header] {
-						continue
-					}
-					a.foldRanges = append(a.foldRanges, components.CodeEditorFoldRange{
-						Header:   cf.Header,
-						LastLine: cf.LastLine,
-					})
-					seenHeader[cf.Header] = true
-				}
-			}
-		}
-		return a.foldRanges
-	})
-
-	for line := range prevBlockCollapsed {
-		a.foldState.SetCollapsed(line, true)
-	}
-
-	clear(a.foldLineByID)
-	parts := a.editorCanvas.Parts()
-	folded, markers := a.foldState.Snapshot("折叠", "展开", func(line int) gfx.ID {
-		if parts.IsZero() {
-			return gfx.ID{}
-		}
-		// Parts 0/1 保留给垂直和水平滚动条。
-		id := parts.At(100 + line*2)
-		a.foldLineByID[id] = line
-		return id
-	}, func(line int) gfx.ID {
-		if parts.IsZero() {
-			return gfx.ID{}
-		}
-		id := parts.At(101 + line*2)
-		a.foldLineByID[id] = line
-		return id
-	})
-	a.snapshot.FoldedLines = folded
-	a.snapshot.FoldMarkers = markers
 }
 
 // syncDecorations 在 gutter 最左侧绘制块指示条：
@@ -1575,33 +1435,19 @@ func (a *App) renderSidebar() {
 						textColor = a.theme.Foreground
 						badgeColor = activeBlockBarColor(a.darkTheme)
 					}
-					foldIcon := "▾"
-					if b.Collapsed {
-						foldIcon = "▸"
-					}
 					preview := b.Preview
-					if len([]rune(preview)) > 20 {
-						preview = string([]rune(preview)[:19]) + "…"
+					if len([]rune(preview)) > 24 {
+						preview = string([]rune(preview)[:23]) + "…"
 					}
 					ui.KeyInt(idx)
-					ui.Row().FillWidth().Height(26).PadX(4).Gap(4).Radius(4).Items(ui.Center).
-						Background(bg).Children(func() {
-						if b.HasDelimiter && b.EndLine > b.StartLine {
-							if ui.Button(foldIcon).XSmall().Ghost().Width(18).Clicked() {
-								a.ToggleBlockFold(idx)
-							}
-						} else {
-							ui.Spacer().Width(18)
-						}
-						itemRow := ui.Row().FillWidth().Height(24).PadX(2).Gap(5).Items(ui.Center).
-							Clip().Hit(ui.ID(), fmt.Sprintf("块 %d %s", idx+1, b.Preview))
-						if itemRow.Clicked() {
-							a.JumpToBlock(idx)
-						}
-						itemRow.Children(func() {
-							ui.Textf("%d", idx+1).FontSize(10).Mono().Weight(gfx.WeightSemibold).Color(badgeColor)
-							ui.Text(preview).FontSize(11).Color(textColor)
-						})
+					itemRow := ui.Row().FillWidth().Height(26).PadX(8).Gap(6).Radius(4).Items(ui.Center).
+						Background(bg).Clip().Hit(ui.ID(), fmt.Sprintf("块 %d %s", idx+1, b.Preview))
+					if itemRow.Clicked() {
+						a.JumpToBlock(idx)
+					}
+					itemRow.Children(func() {
+						ui.Textf("%d", idx+1).FontSize(10).Mono().Weight(gfx.WeightSemibold).Color(badgeColor)
+						ui.Text(preview).FontSize(11).Color(textColor)
 					})
 				}
 			})

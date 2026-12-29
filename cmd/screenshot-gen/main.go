@@ -105,16 +105,25 @@ func main() {
 		a.SetFindQuery("name", "user_name")
 	})
 
-	// 4. 块折叠状态展示
-	capture(filepath.Join(outDir, "04-block-folding.png"), vivaadapter.Options{
+	// 4. 关闭折叠后的连续大文本多块编辑与跨块选区展示
+	capture(filepath.Join(outDir, "04-continuous-blocks.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
 		a.SetShowSidebar(true)
-		a.ToggleBlockFold(0)
-		a.ToggleBlockFold(2)
-		a.JumpToBlock(1)
+		_ = sess.ClickLabel("MainEditor")
+		idx := a.Index()
+		if len(idx.Blocks) >= 3 {
+			startB := idx.Blocks[1].ContentStart + len("package main\n\n")
+			endB := min(idx.Blocks[2].ContentEnd, idx.Blocks[2].ContentStart+45)
+			a.Doc().SetSelection(text.Range{
+				Start: a.Doc().RuneIndex(startB),
+				End:   a.Doc().RuneIndex(endB),
+			})
+		}
+		_ = sess.Frame()
+		a.Code().SetScrollY(0)
 	})
 
 	// 5. 中英混排、Emoji 与 IME 组合态下划线展示

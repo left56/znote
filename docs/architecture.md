@@ -68,7 +68,7 @@ flowchart TB
 | `internal/mathblock` | 纯 Go 实时计算块求值引擎：支持四则运算、幂运算、取模、中英文变量、`prev`/`ans` 引用、百分比运算（`20% of 150` / `150 - 15%`）、空行重置的 `sum`/`avg` 分段汇总、常用数学函数、长度/重量/数据/时间/温度单位换算（含英文全称与复数）及变量单位延续。 | 否 |
 | `internal/persistence` | 以纯 UTF-8 文本 `scratchpad.heynote.txt` + 元数据 `scratchpad.state.json` + 崩溃恢复快照 `scratchpad.recovery.txt` 落盘；通过临时文件 + `fsync` + `rename` 实现原子写入；提供防抖 `Autosaver`。 | 否 |
 | `internal/samples` | 提供 10 个内置示例（含多语言工作区、Math Block、中英混排/IME 专项、Go/JS/JSON/SQL/YAML/Markdown、>=1MB 大文档）以及用于基准测试的 `GenerateSizedDocument(bytes)`。 | 否 |
-| `internal/vivaadapter` | 唯一依赖 Viva 的应用层模块：实现 `VivaTextBackend`（零拷贝包装 `*text.Editor`）、克制的暗/亮双主题、单画布 `codeeditor.CanvasView`（规避 `codeeditor.View` 上游命中抢占 Bug）、`paintBlockOverlays` 覆盖渲染层（非激活块遮罩、隐藏 `∞∞∞<lang>` 并绘水平分隔线、折叠行数徽标与 Math Block 跟随文本的可点击复制结果胶囊按钮）、两阶段全选、块级代码命令边界隔离、跨块复制粘贴桥接、双模式查找栏（当前块默认 / 跨块）与键盘/指针/IME 路由。 | 是 |
+| `internal/vivaadapter` | 唯一依赖 Viva 的应用层模块：实现 `VivaTextBackend`（零拷贝包装 `*text.Editor`）、克制的暗/亮双主题、单画布 `codeeditor.CanvasView`（规避 `codeeditor.View` 上游命中抢占 Bug）、`window.TextInput{State, OnEvent}` 原生文本命令桥接（确保 `Backspace`/`Delete`/方向键顺滑跨越隐藏分隔符并遵守大文本连续原则）、`paintBlockOverlays` 覆盖渲染层（非激活块遮罩、隐藏 `∞∞∞<lang>` 并绘水平分隔线、Math Block 跟随文本的可点击复制结果胶囊按钮）、两阶段全选、块级代码命令边界隔离、跨块复制粘贴与双模式查找栏（已彻底关闭块折叠与代码折叠）。 | 是 |
 | `internal/bench` | 读取本机真实硬件与 Go 运行时信息，驱动真实 `text.Editor`、`blockengine`、`langservice`、`components.CodeEditor` 与 `text/find.Session` 完成 10KB/100KB/1MB/10MB 实测。 | 是 |
 
 ## 4. 单文档多块工作流
@@ -78,12 +78,11 @@ flowchart TB
 3. **块边界视觉隔离与 Math Block 叠加层（`paintBlockOverlays`）**：先通过 `components.CodeEditorDecorations` 绘制 8px 左侧指示栏，再在 `a.code.Paint` 之后执行裁剪绘制层：
    - 对非激活块整宽叠加半透明降对比度遮罩，使当前活动块视觉焦点清晰突出；
    - 对 `∞∞∞<lang>` 分隔符行在词法着色阶段与背景色同色隐藏，并覆盖绘制横贯水平分隔线（激活块边缘高亮），不在画布或侧边栏暴露块类型名称；
-   - 已折叠块仅在分隔线左侧绘制无类型徽标 `⋯ 已折叠 N 行`，分隔线自徽章右侧起绘避免穿字；
+   - 已彻底关闭块折叠与代码折叠（`FoldGutter: false`、`FoldedLines: nil`），保持 `foldLane = 0` 与 Viva `CodeEditor` 几何严格对齐；
    - 对 `math` 块在缓存未失效时调用 `mathblock.EvaluateBlock`，紧跟各表达式行末（自动折行时对齐末折行；使用行内末 rune 起始偏移规避 Viva `YAtOffset` 行尾 `fraction=1` 偏移到下一行的问题）渲染翠绿可点击复制胶囊按钮，通过 `gfx.HitWithOptions(RoleButton, SkipFocus: true)` 暴露热区并在 `onEditorPointer` 中优先响应复制（不移动光标）。
-4. **块级操作隔离与跨块复制粘贴**：`Cmd+A` 首次选中当前激活块，再按一次升级为全文选中（查找栏聚焦时放行给原生输入框）；格式化与行移动/删除/注释/缩进命令均约束在当前激活块边界内；非首空块再按 `Backspace` 删除当前块并返回上一块末尾；跨块复制粘贴经 `ExtractCopyText` / `PlanCrossBlockPaste` 完整保留多块结构。
+4. **大文本连续编辑与原生事件接管**：`onEditorText` 使用 `window.TextInput{State: vivaapp.TextStateOf(a.doc), OnEvent: a.handleEditorTextEvent}` 接管全部原生文本事件，使 macOS 桌面端与 headless 会话一致：`Left`/`Right`/`WordLeft`/`WordRight`/`Up`/`Down` 自动跳过隐藏分隔符；非首空块再按 `Backspace` 删除当前块并返回上一块末尾；`Cmd+A` 执行两阶段全选（当前块 -> 全文）；格式化与代码命令均约束在当前激活块边界内。
 5. **双模式查找与替换**：`vivaadapter` 在 `text/find.Session` 之上封装 `FindScopeCurrentBlock`（默认）与 `FindScopeAllBlocks` 两种作用域，过滤掉命中分隔符行的结果；全部替换通过 `doc.ReplaceRangesWith` 保持单步撤销。
-6. **块折叠与代码折叠合并**：`CodeEditorFoldState` 统一合并块级折叠范围（`∞∞∞<lang>` 行至块末行）与中小型文档的块内代码折叠范围（括号/缩进/标题），并支持点击 gutter 箭头或左侧块栏切换。
-7. **状态同步陷阱规避**：由于 `ui/codeeditor.Editor.draw()` 不自动同步 `SelectionRanges` 与 `ExtraCarets`，且 `ScrollbarID` / `HorizontalScrollbarID` 必须显式赋非零值（如 `codeeditor.Shown`），均已在 `vivaadapter` 中集中处理。
+6. **状态同步陷阱规避**：由于 `ui/codeeditor.Editor.draw()` 不自动同步 `SelectionRanges` 与 `ExtraCarets`，且 `ScrollbarID` / `HorizontalScrollbarID` 必须显式赋非零值（如 `codeeditor.Shown`），均已在 `vivaadapter` 中集中处理。
 
 ## 5. 架构解耦验证
 
