@@ -85,3 +85,60 @@ func TestWorkspaceFoldersBuffersAssetsAndMigration(t *testing.T) {
 		t.Fatalf("重启后缓冲区数量 = %d, 期望 2", len(ws2.Index().Buffers))
 	}
 }
+
+func TestWorkspaceOpenTabsPersistenceAndClosePreservesBuffer(t *testing.T) {
+	dir := t.TempDir()
+	ws, err := NewWorkspaceStore(dir, "初始内容", true)
+	if err != nil {
+		t.Fatalf("NewWorkspaceStore 失败: %v", err)
+	}
+	b1, _ := ws.ActiveBuffer()
+	b2, err := ws.CreateBuffer("笔记二", "", "第二篇正文")
+	if err != nil {
+		t.Fatalf("CreateBuffer 失败: %v", err)
+	}
+	if len(ws.Index().OpenTabs) != 2 {
+		t.Fatalf("新建后 OpenTabs 数量应为 2，实际 %v", ws.Index().OpenTabs)
+	}
+
+	// 关闭 b2 标签，仅从标签栏移除，绝不删除缓冲区或磁盘内容
+	nextID, err := ws.CloseTab(b2.ID)
+	if err != nil {
+		t.Fatalf("CloseTab 失败: %v", err)
+	}
+	if nextID != b1.ID || len(ws.Index().OpenTabs) != 1 {
+		t.Fatalf("CloseTab 结果异常: next=%s tabs=%v", nextID, ws.Index().OpenTabs)
+	}
+	if ws.BufferByID(b2.ID) == nil {
+		t.Fatal("关闭标签不应删除缓冲区元数据")
+	}
+	content, err := ws.LoadBufferContent(b2.ID)
+	if err != nil || content != "第二篇正文" {
+		t.Fatalf("关闭标签不应删除磁盘正文: content=%q err=%v", content, err)
+	}
+
+	// 仅剩 1 个标签时拒绝继续关闭
+	if _, err := ws.CloseTab(b1.ID); err == nil {
+		t.Fatal("仅剩 1 个标签时 CloseTab 应返回错误")
+	}
+
+	// 重新加载后 OpenTabs 仍保持关闭状态，且 b2 完好
+	ws2, err := NewWorkspaceStore(dir, "unused", false)
+	if err != nil {
+		t.Fatalf("重启加载失败: %v", err)
+	}
+	if len(ws2.Index().OpenTabs) != 1 || ws2.Index().OpenTabs[0] != b1.ID {
+		t.Fatalf("重启后 OpenTabs 未持久化: %v", ws2.Index().OpenTabs)
+	}
+	if ws2.BufferByID(b2.ID) == nil {
+		t.Fatal("重启后已关闭标签的缓冲区应仍存在")
+	}
+
+	// 重新打开标签
+	if err := ws2.OpenTab(b2.ID); err != nil {
+		t.Fatalf("OpenTab 失败: %v", err)
+	}
+	if len(ws2.Index().OpenTabs) != 2 {
+		t.Fatalf("OpenTab 后数量应为 2: %v", ws2.Index().OpenTabs)
+	}
+}

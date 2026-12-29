@@ -464,7 +464,7 @@ func (a *App) jumpToImageLine(docLine int) {
 	r := a.doc.RuneIndex(off)
 	a.doc.SetSelection(text.Range{Start: r, End: r})
 	a.syncDocumentState()
-	a.code.Reveal(off)
+	a.revealDocByte(off)
 	a.focusEditorPending = true
 }
 

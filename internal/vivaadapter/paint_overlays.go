@@ -12,9 +12,13 @@ import (
 	"github.com/vivaui/viva/ui"
 )
 
-// paintBlockBackgrounds 按块奇偶绘制干净的纯实色邻近块背景（无激活/非激活明暗遮罩）。
+// paintBlockBackgrounds 按块奇偶绘制干净的纯实色邻近块背景（基于无空行显示投影，无激活/非激活明暗遮罩）。
 func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
-	if d.Canvas == nil || a.index == nil || len(a.index.Blocks) == 0 {
+	if d.Canvas == nil {
+		return
+	}
+	proj := a.ensureProjection()
+	if len(proj.Blocks) == 0 {
 		return
 	}
 	canvas := d.Canvas
@@ -47,23 +51,35 @@ func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeE
 	canvas.Clip(gfx.Rect{X: bounds.X, Y: bounds.Y, Width: fillW, Height: bounds.Height})
 	defer canvas.Unclip()
 
-	for i, b := range a.index.Blocks {
-		if b.EndLine < firstVisLine || b.StartLine > lastVisLine {
+	for i, pb := range proj.Blocks {
+		if pb.DispEndLine < firstVisLine || pb.DispStartLine > lastVisLine {
 			continue
 		}
-		visStart := max(b.StartLine, firstVisLine)
-		visEnd := min(b.EndLine, lastVisLine)
-		if visStart < 0 || visStart >= len(a.index.LineStarts) {
+		visStart := max(pb.DispStartLine, firstVisLine)
+		if visStart < 0 || visStart >= len(proj.LineStarts) {
 			continue
 		}
-		y0Doc, ok0 := a.code.YAtOffset(a.index.LineStarts[visStart])
+		y0Doc, ok0 := a.code.YAtOffset(proj.LineStarts[visStart])
 		if !ok0 {
 			continue
 		}
 		y0 := contentY + y0Doc - scrollY
 		y1 := y0 + lineHeight
-		if visEnd >= 0 && visEnd < len(a.index.LineStarts) {
-			if yLastDoc, ok1 := a.code.YAtOffset(a.index.LineStarts[visEnd]); ok1 {
+		if i+1 < len(proj.Blocks) {
+			nextStartLine := proj.Blocks[i+1].DispStartLine
+			if nextStartLine >= 0 && nextStartLine < len(proj.LineStarts) {
+				if yNextDoc, okN := a.code.YAtOffset(proj.LineStarts[nextStartLine]); okN {
+					y1 = contentY + yNextDoc - scrollY
+				}
+			}
+		} else {
+			// 末块使用 DispEnd（含自动折行后最后一行）确保折行内容背景完整铺满
+			endProbe := pb.DispEnd
+			if endProbe > pb.DispStart {
+				_, lastSz := utf8.DecodeLastRuneInString(proj.Text[pb.DispStart:endProbe])
+				endProbe = max(pb.DispStart, endProbe-lastSz)
+			}
+			if yLastDoc, ok1 := a.code.YAtOffset(endProbe); ok1 {
 				y1 = contentY + yLastDoc - scrollY + lineHeight
 			}
 		}
@@ -72,7 +88,7 @@ func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeE
 		if i == 0 && top > bounds.Y {
 			top = bounds.Y
 		}
-		if i == len(a.index.Blocks)-1 && bottom < contentY+contentH+8 {
+		if i == len(proj.Blocks)-1 && bottom < contentY+contentH+8 {
 			bottom = bounds.Y + bounds.Height
 		}
 		if bottom > top {
@@ -86,13 +102,17 @@ func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeE
 	}
 }
 
-// paintBlockOverlays 在单画布编辑器之上绘制：
+// paintBlockOverlays 在无空行单画布编辑器之上绘制：
 // 1. 44px 块内独立行号槽（每块均从 1 起算）与贯穿 1px 竖分隔线；
-// 2. 隐藏 ∞∞∞<lang> 分隔符原文本，填充块实色并绘制 1px 柔和横分隔线；
+// 2. 相邻块之间 1px 柔和横分隔线（块 i 第 1 行紧贴分隔线下方，零空行）；
 // 3. 图片引用行尾紧跟文本的「复制图片」与「预览」圆角小胶囊；
 // 4. Math Block 行内跟随文本的可点击翠绿结果胶囊按钮。
 func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEditorSnapshot, parts gfx.Scope) {
-	if a.index == nil || len(a.index.Blocks) == 0 || d.Canvas == nil {
+	if d.Canvas == nil || a.index == nil {
+		return
+	}
+	proj := a.ensureProjection()
+	if len(proj.Blocks) == 0 {
 		return
 	}
 	canvas := d.Canvas
@@ -128,27 +148,27 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	rightEdge := bounds.X + bounds.Width - barWidth - 12
 
 	firstVisLine, lastVisLine := a.code.VisibleLines()
-	caretLine := editorcore.PositionAt(a.index.Text, snapshot.Caret).Line
-	lineTopY := func(docLine int) (float32, bool) {
-		if docLine < 0 || docLine >= len(a.index.LineStarts) {
+	caretLine := editorcore.PositionAt(proj.Text, snapshot.Caret).Line
+	lineTopY := func(dispLine int) (float32, bool) {
+		if dispLine < 0 || dispLine >= len(proj.LineStarts) {
 			return 0, false
 		}
-		yDoc, ok := a.code.YAtOffset(a.index.LineStarts[docLine])
+		yDoc, ok := a.code.YAtOffset(proj.LineStarts[dispLine])
 		if !ok {
 			return 0, false
 		}
 		return contentY + yDoc - scrollY, true
 	}
 
-	lineEndAnchor := func(docLine int) (lineEndX, yRow float32, ok bool) {
-		val := a.index.Text
-		if docLine < 0 || docLine >= len(a.index.LineStarts) {
+	lineEndAnchor := func(dispLine int) (lineEndX, yRow float32, ok bool) {
+		val := proj.Text
+		if dispLine < 0 || dispLine >= len(proj.LineStarts) {
 			return 0, 0, false
 		}
-		lineStartB := a.index.LineStarts[docLine]
+		lineStartB := proj.LineStarts[dispLine]
 		lineEndB := len(val)
-		if docLine+1 < len(a.index.LineStarts) {
-			lineEndB = max(lineStartB, a.index.LineStarts[docLine+1]-1)
+		if dispLine+1 < len(proj.LineStarts) {
+			lineEndB = max(lineStartB, proj.LineStarts[dispLine+1]-1)
 		}
 		if lineEndB > lineStartB && val[lineEndB-1] == '\r' {
 			lineEndB--
@@ -201,57 +221,40 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	hairline := blockHairlineColor(a.darkTheme)
 	numFontSize := max(11, size*0.88)
 	now := time.Now()
-	val := a.index.Text
 
-	for i, b := range a.index.Blocks {
-		if b.EndLine < firstVisLine || b.StartLine > lastVisLine {
+	for i, pb := range proj.Blocks {
+		if pb.DispEndLine < firstVisLine || pb.DispStartLine > lastVisLine {
 			continue
 		}
-		blockBg := blockSurfaceColor(a.darkTheme, i)
 
-		// 1. 隐藏 ∞∞∞<lang> 分隔符行原文本，填充块实色并绘制 1px 横分隔线
-		if b.HasDelimiter && b.StartLine >= firstVisLine && b.StartLine <= lastVisLine {
-			if yDelim, ok := lineTopY(b.StartLine); ok {
-				if yDelim+lineHeight > contentY && yDelim < contentY+contentH {
+		// 1. 相邻块之间绘制 1px 柔和横分隔线（块 i 第 1 行紧贴其下，零空行）
+		if i > 0 && pb.DispStartLine >= firstVisLine && pb.DispStartLine <= lastVisLine {
+			if yTop, ok := lineTopY(pb.DispStartLine); ok {
+				if yTop >= contentY-1 && yTop < contentY+contentH {
 					canvas.Fill(gfx.Rect{
 						X:      bounds.X,
-						Y:      yDelim,
+						Y:      yTop,
 						Width:  max(0, bounds.Width-barWidth),
-						Height: lineHeight,
-					}, blockBg)
-					if decorWidth > 1 {
-						canvas.Fill(gfx.Rect{
-							X:      bounds.X + decorWidth - 1,
-							Y:      yDelim,
-							Width:  1,
-							Height: lineHeight,
-						}, gutterDivColor)
-					}
-					if i > 0 {
-						canvas.Fill(gfx.Rect{
-							X:      bounds.X,
-							Y:      yDelim,
-							Width:  max(0, bounds.Width-barWidth),
-							Height: 1,
-						}, hairline)
-					}
+						Height: 1,
+					}, hairline)
 				}
 			}
 		}
 
 		// 2. 绘制块内独立行号（从 1 起算）与行内图片操作胶囊
-		visContentStart := max(b.ContentStartLine, firstVisLine)
-		visContentEnd := min(b.EndLine, lastVisLine)
-		for docLine := visContentStart; docLine <= visContentEnd; docLine++ {
-			yRow, ok := lineTopY(docLine)
+		visStart := max(pb.DispStartLine, firstVisLine)
+		visEnd := min(pb.DispEndLine, lastVisLine)
+		for dispLine := visStart; dispLine <= visEnd; dispLine++ {
+			yRow, ok := lineTopY(dispLine)
 			if !ok || yRow+lineHeight <= contentY || yRow >= contentY+contentH {
 				continue
 			}
-			relLine := docLine - b.ContentStartLine + 1
+			relLine := dispLine - pb.DispStartLine + 1
+			docLine := pb.DocStartLine + (dispLine - pb.DispStartLine)
 			numStyle := gfx.TextStyle{
 				Size:     numFontSize,
 				Weight:   gfx.WeightRegular,
-				Color:    gutterNumberColor(a.darkTheme, docLine == caretLine),
+				Color:    gutterNumberColor(a.darkTheme, dispLine == caretLine),
 				Mono:     true,
 				MonoFace: snapshot.MonoFace,
 			}
@@ -268,89 +271,87 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			)
 
 			// 3. 图片引用行尾紧跟「复制图片」与「预览」紧凑胶囊按钮
-			if docLine < len(a.index.LineStarts) {
-				ls := a.index.LineStarts[docLine]
-				le := len(val)
-				if docLine+1 < len(a.index.LineStarts) {
-					le = max(ls, a.index.LineStarts[docLine+1]-1)
+			lineText := proj.LineSlice(dispLine)
+			if len(lineText) > 0 && containsImageToken(lineText) {
+				docLineStart := pb.DocStart
+				if docLine >= 0 && docLine < len(a.index.LineStarts) {
+					docLineStart = a.index.LineStarts[docLine]
 				}
-				if le > ls && val[le-1] == '\r' {
-					le--
-				}
-				if le > ls && containsImageToken(val[ls:le]) {
-					refs := extractImageRefsInLine(val[ls:le], docLine, ls)
-					if len(refs) > 0 {
-						ref := refs[0]
-						lineEndX, anchorY, okA := lineEndAnchor(docLine)
-						if okA {
-							a.drawImageRowPills(canvas, parts, docLine, ref, lineEndX, anchorY, contentX, rightEdge, lineHeight, cellHeight, size, now)
-						}
+				refs := extractImageRefsInLine(lineText, docLine, docLineStart)
+				if len(refs) > 0 {
+					lineEndX, anchorY, okA := lineEndAnchor(dispLine)
+					if okA {
+						a.drawImageRowPills(canvas, parts, docLine, refs[0], lineEndX, anchorY, contentX, rightEdge, lineHeight, cellHeight, size, now)
 					}
 				}
 			}
 		}
 
 		// 4. Math Block 行内跟随文本的可点击翠绿结果胶囊按钮
-		if b.Language == blockengine.LangMath && b.ContentStart < b.ContentEnd {
-			results := a.evalMathBlock(b)
-			for _, res := range results {
-				if !res.HasValue {
-					continue
-				}
-				docLine := b.ContentStartLine + res.LineIndex
-				if docLine < firstVisLine || docLine > lastVisLine || docLine < 0 || docLine >= len(a.index.LineStarts) {
-					continue
-				}
-				lineEndX, yRow, okA := lineEndAnchor(docLine)
-				if !okA {
-					continue
-				}
-				copied := a.copiedMathLine == docLine && now.Sub(a.copiedMathAt) < 1200*time.Millisecond
-				label := res.Formatted
-				if copied {
-					label = "✓ " + res.Formatted
-				}
-				pillStyle := gfx.TextStyle{
-					Size:     max(10, size*0.9),
-					Weight:   gfx.WeightMedium,
-					Mono:     true,
-					MonoFace: snapshot.MonoFace,
-				}
-				pillH := max(16, cellHeight)
-				pillW := max(canvas.TextWidthStyle(label, pillStyle)+14, 24)
-				pillX := lineEndX + 10
-				if pillX+pillW > rightEdge {
-					pillX = max(contentX, rightEdge-pillW)
-				}
-				pillY := yRow + (lineHeight-pillH)/2
-				pillRect := gfx.Rect{X: pillX, Y: pillY, Width: pillW, Height: pillH}
+		if pb.Language == blockengine.LangMath && pb.Index >= 0 && pb.Index < len(a.index.Blocks) {
+			b := a.index.Blocks[pb.Index]
+			if b.ContentStart < b.ContentEnd {
+				results := a.evalMathBlock(b)
+				for _, res := range results {
+					if !res.HasValue {
+						continue
+					}
+					dispLine := pb.DispStartLine + res.LineIndex
+					docLine := pb.DocStartLine + res.LineIndex
+					if dispLine < firstVisLine || dispLine > lastVisLine || dispLine < 0 || dispLine >= len(proj.LineStarts) {
+						continue
+					}
+					lineEndX, yRow, okA := lineEndAnchor(dispLine)
+					if !okA {
+						continue
+					}
+					copied := a.copiedMathLine == docLine && now.Sub(a.copiedMathAt) < 1200*time.Millisecond
+					label := res.Formatted
+					if copied {
+						label = "✓ " + res.Formatted
+					}
+					pillStyle := gfx.TextStyle{
+						Size:     max(10, size*0.9),
+						Weight:   gfx.WeightMedium,
+						Mono:     true,
+						MonoFace: snapshot.MonoFace,
+					}
+					pillH := max(16, cellHeight)
+					pillW := max(canvas.TextWidthStyle(label, pillStyle)+14, 24)
+					pillX := lineEndX + 10
+					if pillX+pillW > rightEdge {
+						pillX = max(contentX, rightEdge-pillW)
+					}
+					pillY := yRow + (lineHeight-pillH)/2
+					pillRect := gfx.Rect{X: pillX, Y: pillY, Width: pillW, Height: pillH}
 
-				var pillID gfx.ID
-				if !parts.IsZero() {
-					pillID = parts.At(1_000_000 + docLine)
-				}
-				st := canvas.StateOf(pillID)
-				bg, fg := mathPillColors(a.darkTheme, st.Hovered, st.Pressed, copied)
-				pillStyle.Color = fg
+					var pillID gfx.ID
+					if !parts.IsZero() {
+						pillID = parts.At(1_000_000 + docLine)
+					}
+					st := canvas.StateOf(pillID)
+					bg, fg := mathPillColors(a.darkTheme, st.Hovered, st.Pressed, copied)
+					pillStyle.Color = fg
 
-				canvas.Rounded(pillRect, 4, bg)
-				canvas.LabelCenter(label, pillRect, pillStyle)
-				if !pillID.IsZero() {
-					canvas.HitWithOptions(pillID, pillRect, "复制计算结果 "+res.Formatted, gfx.HitOptions{
-						Role:      gfx.RoleButton,
-						Cursor:    gfx.PointerCursorHand,
-						SkipFocus: true,
-					})
-				}
-				hit := mathPillHit{
-					id:       pillID,
-					docLine:  docLine,
-					rect:     pillRect,
-					copyText: res.Formatted,
-				}
-				a.mathPills = append(a.mathPills, hit)
-				if !pillID.IsZero() {
-					a.mathPillByID[pillID] = hit
+					canvas.Rounded(pillRect, 4, bg)
+					canvas.LabelCenter(label, pillRect, pillStyle)
+					if !pillID.IsZero() {
+						canvas.HitWithOptions(pillID, pillRect, "复制计算结果 "+res.Formatted, gfx.HitOptions{
+							Role:      gfx.RoleButton,
+							Cursor:    gfx.PointerCursorHand,
+							SkipFocus: true,
+						})
+					}
+					hit := mathPillHit{
+						id:       pillID,
+						docLine:  docLine,
+						rect:     pillRect,
+						copyText: res.Formatted,
+					}
+					a.mathPills = append(a.mathPills, hit)
+					if !pillID.IsZero() {
+						a.mathPillByID[pillID] = hit
+					}
 				}
 			}
 		}

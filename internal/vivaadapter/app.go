@@ -91,6 +91,7 @@ type App struct {
 	editorCanvas codeeditor.Canvas
 
 	index        *blockengine.DocumentIndex
+	proj         *displayProjection
 	activeBlock  int
 	cursorMem    *blockengine.BlockCursorMemory
 	selectedLang string
@@ -154,10 +155,13 @@ type App struct {
 	decorations components.CodeEditorDecorations
 
 	// 多选区复用缓冲（避开每帧热路径分配）
-	selBuf       []text.Range
-	selSpanBuf   []text.Span
-	extraCarets  []components.CodeEditorCaret
-	tokenScratch []langservice.Token
+	selBuf          []text.Range
+	selSpanBuf      []text.Span
+	extraCarets     []components.CodeEditorCaret
+	dispSelSpans    []text.Span
+	dispExtraCarets []components.CodeEditorCaret
+	dispMarks       []text.Span
+	tokenScratch    []langservice.Token
 
 	// 选区内拖拽与 Alt+Shift 列选状态
 	dragTextActive   bool
@@ -284,7 +288,7 @@ func NewApp(opts Options) (*App, error) {
 	a.editorCanvas.Pointer = a.routeEditorPointer
 	a.editorCanvas.Scroll = a.routeEditorScroll
 	a.editorCanvas.Text = a.onEditorText
-	a.snapshot.HighlightLine = a.highlightLine
+	a.snapshot.HighlightLine = a.highlightDisplayLine
 	a.snapshot.Decorations = &a.decorations
 
 	a.initFindCanvas()
@@ -328,18 +332,53 @@ func (a *App) Code() *components.CodeEditor { return &a.code }
 // Snapshot 返回当前编辑器展示快照指针（供测试核查同步状态）。
 func (a *App) Snapshot() *components.CodeEditorSnapshot { return &a.snapshot }
 
-// drawEditor 将 text.Editor 的最新状态同步到快照后交由 components.CodeEditor 绘制。
+// drawEditor 将 text.Editor 的最新状态映射为无空行显示投影后交由 components.CodeEditor 绘制。
 func (a *App) drawEditor(d *ui.DrawContext) {
+	proj := a.ensureProjection()
 	snapshot := a.snapshot
-	snapshot.Value = a.doc.String()
-	snapshot.Caret = a.doc.ByteOffset(a.doc.Caret())
+	snapshot.Value = proj.Text
+	snapshot.Caret = proj.DocByteToDisp(a.doc.ByteOffset(a.doc.Caret()))
 	selection := a.doc.Selection()
-	snapshot.SelectionStart = a.doc.ByteOffset(selection.Start)
-	snapshot.SelectionEnd = a.doc.ByteOffset(selection.End)
+	snapshot.SelectionStart = proj.DocByteToDisp(a.doc.ByteOffset(selection.Start))
+	snapshot.SelectionEnd = proj.DocByteToDisp(a.doc.ByteOffset(selection.End))
 	snapshot.CompositionStart, snapshot.CompositionEnd = 0, 0
 	if composition, ok := a.doc.Composition(); ok {
-		snapshot.CompositionStart = a.doc.ByteOffset(composition.Start)
-		snapshot.CompositionEnd = a.doc.ByteOffset(composition.End)
+		snapshot.CompositionStart = proj.DocByteToDisp(a.doc.ByteOffset(composition.Start))
+		snapshot.CompositionEnd = proj.DocByteToDisp(a.doc.ByteOffset(composition.End))
+	}
+	if len(snapshot.SelectionRanges) > 0 {
+		a.dispSelSpans = a.dispSelSpans[:0]
+		for _, sp := range snapshot.SelectionRanges {
+			a.dispSelSpans = append(a.dispSelSpans, text.Span{
+				Start: proj.DocByteToDisp(sp.Start),
+				End:   proj.DocByteToDisp(sp.End),
+			})
+		}
+		snapshot.SelectionRanges = a.dispSelSpans
+	}
+	if len(snapshot.ExtraCarets) > 0 {
+		a.dispExtraCarets = a.dispExtraCarets[:0]
+		for _, c := range snapshot.ExtraCarets {
+			c.Offset = proj.DocByteToDisp(c.Offset)
+			a.dispExtraCarets = append(a.dispExtraCarets, c)
+		}
+		snapshot.ExtraCarets = a.dispExtraCarets
+	}
+	if len(snapshot.Marks) > 0 {
+		a.dispMarks = a.dispMarks[:0]
+		for _, m := range snapshot.Marks {
+			a.dispMarks = append(a.dispMarks, text.Span{
+				Start: proj.DocByteToDisp(m.Start),
+				End:   proj.DocByteToDisp(m.End),
+			})
+		}
+		snapshot.Marks = a.dispMarks
+	}
+	if snapshot.CurrentMark.End > snapshot.CurrentMark.Start {
+		snapshot.CurrentMark = text.Span{
+			Start: proj.DocByteToDisp(snapshot.CurrentMark.Start),
+			End:   proj.DocByteToDisp(snapshot.CurrentMark.End),
+		}
 	}
 	snapshot.ID = d.Node.ID
 	snapshot.Label = d.Label
@@ -636,7 +675,7 @@ func (a *App) CreateBlockAfterActive(lang string) {
 	}
 	a.index = blockengine.CreateBlockAfter(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
 	a.markDocumentChanged()
-	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
 	a.statusNotice = "已在下方创建新块"
 }
@@ -648,7 +687,7 @@ func (a *App) CreateBlockBeforeActive(lang string) {
 	}
 	a.index = blockengine.CreateBlockBefore(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
 	a.markDocumentChanged()
-	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
 	a.statusNotice = "已在上方创建新块"
 }
@@ -660,7 +699,7 @@ func (a *App) CreateBlockAtEnd(lang string) {
 	}
 	a.index = blockengine.CreateBlockAtEnd(a.backend, a.index, lang, a.cursorMem)
 	a.markDocumentChanged()
-	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
 	a.statusNotice = "已在末尾创建新块"
 }
@@ -672,7 +711,7 @@ func (a *App) CreateBlockAtStart(lang string) {
 	}
 	a.index = blockengine.CreateBlockAtStart(a.backend, a.index, lang, a.cursorMem)
 	a.markDocumentChanged()
-	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
 	a.statusNotice = "已在开头创建新块"
 }
@@ -681,7 +720,7 @@ func (a *App) CreateBlockAtStart(lang string) {
 func (a *App) SplitActiveBlockAtCaret() {
 	a.index = blockengine.SplitBlockAtCaret(a.backend, a.index, a.activeBlock, a.cursorMem)
 	a.markDocumentChanged()
-	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
 	a.statusNotice = "已拆分当前块"
 }
@@ -872,33 +911,72 @@ func (a *App) CreateBufferInFolder(title, folderID string) string {
 		return ""
 	}
 	a.SwitchBuffer(meta.ID)
-	a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+	a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
 	a.focusEditorPending = true
 	a.statusNotice = "已创建新缓冲区: " + meta.Title
 	return meta.ID
 }
 
-// SwitchBuffer 保存当前缓冲区并切换到目标缓冲区。
-func (a *App) SwitchBuffer(targetID string) bool {
+// OpenTabs 按当前打开顺序返回标签栏显示的缓冲区元数据列表。
+func (a *App) OpenTabs() []persistence.BufferMeta {
+	if a.workspace == nil {
+		return nil
+	}
+	wsIdx := a.workspace.Index()
+	if len(wsIdx.OpenTabs) == 0 {
+		out := make([]persistence.BufferMeta, len(wsIdx.Buffers))
+		copy(out, wsIdx.Buffers)
+		return out
+	}
+	out := make([]persistence.BufferMeta, 0, len(wsIdx.OpenTabs))
+	for _, id := range wsIdx.OpenTabs {
+		if m := a.workspace.BufferByID(id); m != nil {
+			out = append(out, *m)
+		}
+	}
+	return out
+}
+
+// CloseTab 仅从顶部标签栏关闭指定标签（不删除缓冲区与磁盘文件）。
+func (a *App) CloseTab(targetID string) bool {
 	if a.workspace == nil {
 		return false
 	}
-	if a.workspace.BufferByID(targetID) == nil {
+	wasActive := a.workspace.Index().ActiveBufferID == targetID
+	if wasActive {
+		_ = a.SaveNow()
+	}
+	nextID, err := a.workspace.CloseTab(targetID)
+	if err != nil {
+		a.statusNotice = err.Error()
 		return false
 	}
-	_ = a.SaveNow()
+	if wasActive && nextID != targetID {
+		if !a.loadBufferIntoEditor(nextID) {
+			return false
+		}
+	}
+	a.statusNotice = "已关闭标签"
+	return true
+}
+
+func (a *App) loadBufferIntoEditor(targetID string) bool {
+	if a.workspace == nil {
+		return false
+	}
 	content, err := a.workspace.LoadBufferContent(targetID)
 	if err != nil {
 		a.statusNotice = err.Error()
 		return false
 	}
 	meta := a.workspace.BufferByID(targetID)
-	a.workspace.Index().ActiveBufferID = targetID
-	_ = a.workspace.SaveIndex()
-
+	if meta == nil {
+		return false
+	}
 	a.doc.ReplaceRange(text.Range{Start: 0, End: a.doc.RuneCount()}, content)
 	a.doc.SetSavePoint()
 	a.index = blockengine.Parse(content, nil)
+	a.proj = nil
 	a.lastText = content
 	if len(meta.BlockCursors) > 0 {
 		a.cursorMem.Import(meta.BlockCursors)
@@ -912,6 +990,26 @@ func (a *App) SwitchBuffer(targetID string) bool {
 		a.doc.SetSelection(text.Range{Start: 0, End: 0})
 	}
 	a.syncDocumentState()
+	return true
+}
+
+// SwitchBuffer 保存当前缓冲区、确保目标标签已打开，并切换到目标缓冲区。
+func (a *App) SwitchBuffer(targetID string) bool {
+	if a.workspace == nil {
+		return false
+	}
+	meta := a.workspace.BufferByID(targetID)
+	if meta == nil {
+		return false
+	}
+	_ = a.SaveNow()
+	_ = a.workspace.OpenTab(targetID)
+	a.workspace.Index().ActiveBufferID = targetID
+	_ = a.workspace.SaveIndex()
+
+	if !a.loadBufferIntoEditor(targetID) {
+		return false
+	}
 	a.statusNotice = "已切换至: " + meta.Title
 	return true
 }
@@ -1118,7 +1216,7 @@ func (a *App) NavigateBlock(delta int) {
 	if target, ok := blockengine.NavigateBlock(a.backend, a.index, a.activeBlock, delta, a.cursorMem); ok {
 		a.activeBlock = target
 		a.syncDocumentState()
-		a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+		a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
 		a.focusEditorPending = true
 	}
 }
@@ -1128,7 +1226,7 @@ func (a *App) JumpToBlock(targetIdx int) {
 	if blockengine.JumpToBlock(a.backend, a.index, a.activeBlock, targetIdx, a.cursorMem) {
 		a.activeBlock = targetIdx
 		a.syncDocumentState()
-		a.code.Reveal(a.doc.ByteOffset(a.doc.Caret()))
+		a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
 		a.focusEditorPending = true
 	}
 }
@@ -1227,10 +1325,12 @@ func (a *App) syncDocumentState() {
 	val := a.doc.String()
 	if val != a.lastText || a.index == nil {
 		a.index = blockengine.Parse(val, a.index)
+		a.proj = nil
 		a.lastText = val
 		a.saveState = "未保存"
 		a.scheduleAutosave()
 	}
+	a.ensureProjection()
 
 	caretByte := a.doc.ByteOffset(a.doc.Caret())
 	if b, idx := a.index.BlockAtOffset(caretByte); b != nil {
@@ -1373,7 +1473,9 @@ func (a *App) RunInlineBenchmark() {
 	a.statusNotice = "已完成 10KB~10MB 基准测试"
 }
 
-// View 声明 znote 的完整原生界面布局（对齐 Heynote 极简边框、标签条、左侧文件树与翠绿图标状态栏）。
+// View 声明 znote 的完整原生界面布局：
+// 主体从 Y=0 开始采用纯粹左右分栏（左侧通高文件树 + macOS 交通灯留白 | 1px 贯通竖线 | 右侧标题栏 Tab + 编辑区），
+// 仅在右侧 Tab 条下方绘制 1px 横分隔线，视觉与 Heynote 保持一致。
 func (a *App) View() {
 	frameStart := time.Now()
 	a.syncDocumentState()
@@ -1385,18 +1487,15 @@ func (a *App) View() {
 
 	var editorArea ui.Box
 	ui.Column().Fill().Background(a.theme.Background).Children(func() {
-		// 顶部合并原生窗口标题栏（macOS 红黄绿交通灯居中）与缓冲区标签条
-		a.renderTitleTabBar()
-		ui.Divider()
-
 		ui.Row().Fill().Children(func() {
 			if a.showSidebar {
 				a.renderSidebar()
-				ui.Divider()
+				ui.Row().Width(1).FillHeight().Background(blockHairlineColor(a.darkTheme))
 			}
 
-			// 主编辑器区（占据绝大部分窗口空间）
+			// 右侧主编辑列：顶部 36px 标题栏直接承载带关闭按钮的 Tab 条，编辑区紧接其下
 			ui.Column().Fill().Children(func() {
+				a.renderTitleTabBar()
 				editorArea = ui.Column().Fill()
 				editorArea.Children(func() {
 					a.snapshot.ShowCaret = true
@@ -1429,87 +1528,154 @@ func (a *App) View() {
 	a.lastFrameMs = float64(time.Since(frameStart).Microseconds()) / 1000.0
 }
 
-// renderTitleTabBar 将窗口自定义标题栏与缓冲区 Tab 标签条合并为统一的 36px 顶栏。
+// renderTitleTabBar 将右侧主编辑区顶部 36px 窗口标题栏与缓冲区 Tab 条合一。
+// - 侧栏展开时：macOS 红黄绿交通灯位于左侧通高侧栏内，右侧 Tab 紧贴竖分隔线起始；
+// - 侧栏收起时：左侧自动预留 ui.TitlebarInsets() 宽度的拖动占位，避免遮挡交通灯。
+// - 激活 Tab 顶部带 2px 翠绿指示条、底部无横线，与下方编辑区无缝衔接；每个 Tab 附独立 × 关闭按钮。
 func (a *App) renderTitleTabBar() {
 	const barH = float32(36)
-	sidebarBg := sidebarSurfaceColor(a.darkTheme)
+	const tabH = float32(32)
 	tabBarBg := tabBarSurfaceColor(a.darkTheme)
 	activeTabBg := blockSurfaceColor(a.darkTheme, 0)
 	borderCol := blockHairlineColor(a.darkTheme)
 	leading, trailing := ui.TitlebarInsets()
 
-	ui.Row().FillWidth().Height(barH).Background(tabBarBg).Children(func() {
-		if a.showSidebar {
-			// 左侧与侧边栏等宽区域：承载 macOS 交通灯，空白处支持拖动窗口与双击缩放
-			ui.Row().Width(216).FillHeight().Background(sidebarBg).MovesWindow()
-			ui.Row().Width(1).FillHeight().Background(borderCol)
-		} else if leading > 0 {
-			ui.Row().Width(leading).FillHeight().Background(tabBarBg).MovesWindow()
-		} else {
-			ui.Row().Width(8).FillHeight().Background(tabBarBg).MovesWindow()
+	ui.Row().FillWidth().Height(barH).Items(ui.End).Background(tabBarBg).MovesWindow().Children(func() {
+		// 左侧留白（收起侧栏时为 macOS 红黄绿交通灯预留宽度）
+		leftPad := float32(6)
+		if !a.showSidebar {
+			if leading > 0 {
+				leftPad = leading
+			} else {
+				leftPad = 8
+			}
+		}
+		ui.Column().Width(leftPad).FillHeight().Background(tabBarBg).MovesWindow().Children(func() {
+			ui.Spacer()
+			ui.Row().FillWidth().Height(1).Background(borderCol)
+		})
+
+		if a.workspace != nil {
+			wsIdx := a.workspace.Index()
+			openTabs := a.OpenTabs()
+			canClose := len(openTabs) > 1
+			canDelete := len(wsIdx.Buffers) > 1
+
+			for ti, buf := range openTabs {
+				b := buf
+				active := b.ID == wsIdx.ActiveBufferID
+				fg := a.theme.MutedForeground
+				weight := gfx.WeightRegular
+				bg := tabBarBg
+				if active {
+					fg = a.theme.Foreground
+					weight = gfx.WeightMedium
+					bg = activeTabBg
+				}
+
+				ui.KeyInt(ti)
+				// Tab 整体容器：顶部 4px 呼吸留白，主体 32px；激活态底部无横线融入编辑器
+				ui.Column().Height(barH).Justify(ui.End).Background(tabBarBg).Children(func() {
+					ui.Row().Height(tabH).Background(bg).Children(func() {
+						// 激活态左 1px 竖边框
+						if active {
+							ui.Row().Width(1).FillHeight().Background(borderCol)
+						}
+
+						ui.Column().FillHeight().Children(func() {
+							// 顶线（激活态 2px 翠绿指示条）
+							if active {
+								ui.Row().FillWidth().Height(2).Background(a.theme.Accent)
+							} else {
+								ui.Row().FillWidth().Height(1).Background(gfx.Color{})
+							}
+
+							// 标题与 × 关闭按钮拆分为并列兄弟节点，防止点击 × 冒泡触发切换标签
+							ui.Row().FillHeight().Items(ui.Center).Children(func() {
+								rightPad := float32(12)
+								if canClose {
+									rightPad = 4
+								}
+								titleHit := ui.Row().FillHeight().PadLeft(12).PadRight(rightPad).Items(ui.Center).
+									Hit(ui.ID(), "标签 "+b.Title)
+								if titleHit.Clicked() && !active {
+									a.SwitchBuffer(b.ID)
+								}
+								ui.ContextMenu(titleHit, func(menu *ui.MenuItems) {
+									if menu.Item("关闭标签").Disabled(!canClose).Clicked() {
+										a.CloseTab(b.ID)
+									}
+									if menu.Item("重命名缓冲区...").Clicked() {
+										a.OpenRenameBufferModal(b.ID)
+									}
+									if menu.Item("删除缓冲区").Disabled(!canDelete).Destructive().Clicked() {
+										a.DeleteBuffer(b.ID)
+									}
+									menu.Separator()
+									if menu.Item("新建缓冲区...").Clicked() {
+										a.CreateBuffer("")
+									}
+								})
+								titleHit.Children(func() {
+									ui.Text(b.Title).FontSize(12).Weight(weight).Color(fg)
+								})
+
+								if canClose {
+									ui.Row().FillHeight().PadRight(6).Items(ui.Center).Children(func() {
+										closeID := ui.ID()
+										closeBtn := ui.Row().Size(18, 18).Radius(4).Items(ui.Center).Justify(ui.Center)
+										if ui.Canvas() != nil && ui.Canvas().StateOf(closeID).Hovered {
+											closeBtn = closeBtn.Background(a.theme.Muted)
+										}
+										closeBtn = closeBtn.Hit(closeID, "关闭标签 "+b.Title).Tooltip("关闭标签 (⌘W)")
+										if closeBtn.Clicked() {
+											a.CloseTab(b.ID)
+										}
+										closeBtn.Children(func() {
+											ui.Icon(iconClose).Size(10, 10).Color(fg)
+										})
+									})
+								}
+							})
+
+							// 非激活态底部 1px 横分隔线；激活态无缝融入下方编辑区
+							if !active {
+								ui.Row().FillWidth().Height(1).Background(borderCol)
+							}
+						})
+
+						// 激活态右 1px 竖边框
+						if active {
+							ui.Row().Width(1).FillHeight().Background(borderCol)
+						} else {
+							ui.Row().Width(1).FillHeight().Background(tabBarBg)
+						}
+					})
+				})
+			}
 		}
 
-		// 右侧标签条区域（空白处同样支持拖动窗口）
-		ui.Row().Fill().PadX(6).Gap(2).Items(ui.End).Background(tabBarBg).MovesWindow().Children(func() {
-			if a.workspace != nil {
-				wsIdx := a.workspace.Index()
-				canDelete := len(wsIdx.Buffers) > 1
-				for bi, buf := range wsIdx.Buffers {
-					b := buf
-					active := b.ID == wsIdx.ActiveBufferID
-					ui.KeyInt(bi)
-					tab := ui.Column().Height(30).Items(ui.Center).Justify(ui.Center).Radius(4)
-					if active {
-						tab = tab.Background(activeTabBg).Border(1, borderCol)
-					} else {
-						tab = tab.Background(tabBarBg)
-					}
-					tab = tab.Hit(ui.ID(), "标签 "+b.Title)
-					if tab.Clicked() && !active {
-						a.SwitchBuffer(b.ID)
-					}
-					ui.ContextMenu(tab, func(menu *ui.MenuItems) {
-						if menu.Item("重命名缓冲区...").Clicked() {
-							a.OpenRenameBufferModal(b.ID)
-						}
-						if menu.Item("删除缓冲区").Disabled(!canDelete).Destructive().Clicked() {
-							a.DeleteBuffer(b.ID)
-						}
-						menu.Separator()
-						if menu.Item("新建缓冲区...").Clicked() {
-							a.CreateBuffer("")
-						}
-					})
-					fg := a.theme.MutedForeground
-					weight := gfx.WeightRegular
-					if active {
-						fg = a.theme.Foreground
-						weight = gfx.WeightMedium
-					}
-					tab.Children(func() {
-						if active {
-							ui.Row().FillWidth().Height(2).Background(a.theme.Accent)
-						}
-						ui.Row().FillHeight().PadX(14).Items(ui.Center).Children(func() {
-							ui.Text(b.Title).FontSize(12).Weight(weight).Color(fg)
-						})
-					})
+		// 末尾 + 新建按钮与可拖动空白区（底部延续 1px 横分隔线）
+		ui.Column().Fill().Background(tabBarBg).MovesWindow().Children(func() {
+			ui.Row().Fill().PadLeft(4).Items(ui.End).MovesWindow().Children(func() {
+				plusID := ui.ID()
+				plusBtn := ui.Row().Size(28, tabH-1).Items(ui.Center).Justify(ui.Center).Radius(4)
+				if ui.Canvas() != nil && ui.Canvas().StateOf(plusID).Hovered {
+					plusBtn = plusBtn.Background(a.theme.Muted)
 				}
-			}
-
-			// 末尾紧凑 + 图标按钮（新建缓冲区）
-			plusBtn := ui.Row().Size(28, 30).Items(ui.Center).Justify(ui.Center).Radius(4).
-				Hit(ui.ID(), "新建缓冲区").Tooltip("新建缓冲区 (⌘N)")
-			if plusBtn.Clicked() {
-				a.CreateBuffer("")
-			}
-			plusBtn.Children(func() {
-				ui.Icon(iconPlus).Size(14, 14).Color(a.theme.MutedForeground)
+				plusBtn = plusBtn.Hit(plusID, "新建缓冲区").Tooltip("新建缓冲区 (⌘N)")
+				if plusBtn.Clicked() {
+					a.CreateBuffer("")
+				}
+				plusBtn.Children(func() {
+					ui.Icon(iconPlus).Size(14, 14).Color(a.theme.MutedForeground)
+				})
+				ui.Spacer()
+				if trailing > 0 {
+					ui.Row().Width(trailing).FillHeight()
+				}
 			})
-			ui.Spacer()
-			if trailing > 0 {
-				ui.Row().Width(trailing).FillHeight()
-			}
+			ui.Row().FillWidth().Height(1).Background(borderCol)
 		})
 	})
 }
@@ -1520,8 +1686,11 @@ func (a *App) renderSidebar() {
 	borderCol := blockHairlineColor(a.darkTheme)
 
 	ui.Column().Width(216).FillHeight().Background(sidebarBg).Children(func() {
+		// 顶部 36px 为 macOS 红黄绿交通灯预留连续空白区（支持拖动窗口，下方无横分隔线）
+		ui.Row().FillWidth().Height(36).Background(sidebarBg).MovesWindow()
+
 		// 主内容区（已移除“快速定位块 / 当前块”列表，仅保留干净文件树或全局搜索）
-		ui.Column().Fill().Pad(6).Gap(4).Children(func() {
+		ui.Column().Fill().PadX(6).PadBottom(6).Gap(4).Children(func() {
 			if a.sidebarTab == SidebarTabBuffers {
 				a.renderSidebarFileTree(sidebarBg, activeBg, activeBorder, activeFg, borderCol)
 			} else {
@@ -1724,7 +1893,7 @@ func (a *App) renderSidebarSearch(sidebarBg gfx.Color) {
 						r := a.doc.RuneIndex(h.ByteOffset)
 						a.doc.SetSelection(text.Range{Start: r, End: r})
 						a.syncDocumentState()
-						a.code.Reveal(h.ByteOffset)
+						a.revealDocByte(h.ByteOffset)
 					}
 				}
 				item.Children(func() {

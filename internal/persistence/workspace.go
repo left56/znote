@@ -44,6 +44,7 @@ type BufferMeta struct {
 type WorkspaceIndex struct {
 	Version        int          `json:"version"`
 	ActiveBufferID string       `json:"active_buffer_id"`
+	OpenTabs       []string     `json:"open_tabs,omitempty"`
 	Folders        []Folder     `json:"folders"`
 	Buffers        []BufferMeta `json:"buffers"`
 	DarkTheme      bool         `json:"dark_theme"`
@@ -76,6 +77,7 @@ func NewWorkspaceStore(dir, defaultContent string, defaultDark bool) (*Workspace
 		ws.index = WorkspaceIndex{
 			Version:        1,
 			ActiveBufferID: bufID,
+			OpenTabs:       []string{bufID},
 			Folders:        []Folder{{ID: "folder-1", Name: "日常笔记", Expanded: true, Order: 0}},
 			Buffers: []BufferMeta{{
 				ID:        bufID,
@@ -108,6 +110,7 @@ func NewWorkspaceStore(dir, defaultContent string, defaultDark bool) (*Workspace
 			if ws.findBufferIndex(ws.index.ActiveBufferID) < 0 {
 				ws.index.ActiveBufferID = ws.index.Buffers[0].ID
 			}
+			ws.ensureOpenTabs()
 			return ws, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -136,6 +139,7 @@ func NewWorkspaceStore(dir, defaultContent string, defaultDark bool) (*Workspace
 	ws.index = WorkspaceIndex{
 		Version:        1,
 		ActiveBufferID: bufID,
+		OpenTabs:       []string{bufID},
 		Folders:        []Folder{{ID: "folder-1", Name: "日常笔记", Expanded: true, Order: 0}},
 		Buffers: []BufferMeta{{
 			ID:               bufID,
@@ -195,6 +199,74 @@ func (ws *WorkspaceStore) findBufferIndex(id string) int {
 		}
 	}
 	return -1
+}
+
+// ensureOpenTabs 规范化打开的标签列表：过滤无效/重复项，若为空则回填全部缓冲区，并确保包含当前激活项。
+func (ws *WorkspaceStore) ensureOpenTabs() {
+	seen := make(map[string]bool, len(ws.index.OpenTabs))
+	cleaned := make([]string, 0, len(ws.index.OpenTabs))
+	for _, id := range ws.index.OpenTabs {
+		if id == "" || seen[id] || ws.findBufferIndex(id) < 0 {
+			continue
+		}
+		seen[id] = true
+		cleaned = append(cleaned, id)
+	}
+	if len(cleaned) == 0 {
+		for _, b := range ws.index.Buffers {
+			if !seen[b.ID] {
+				seen[b.ID] = true
+				cleaned = append(cleaned, b.ID)
+			}
+		}
+	}
+	if ws.index.ActiveBufferID != "" && ws.findBufferIndex(ws.index.ActiveBufferID) >= 0 && !seen[ws.index.ActiveBufferID] {
+		cleaned = append(cleaned, ws.index.ActiveBufferID)
+	}
+	ws.index.OpenTabs = cleaned
+}
+
+// OpenTab 确保指定缓冲区出现在已打开标签列表中（若尚不存在则追加并落盘）。
+func (ws *WorkspaceStore) OpenTab(bufferID string) error {
+	if ws.BufferByID(bufferID) == nil {
+		return fmt.Errorf("未找到缓冲区: %s", bufferID)
+	}
+	ws.ensureOpenTabs()
+	for _, id := range ws.index.OpenTabs {
+		if id == bufferID {
+			return nil
+		}
+	}
+	ws.index.OpenTabs = append(ws.index.OpenTabs, bufferID)
+	return ws.SaveIndex()
+}
+
+// CloseTab 仅从打开的标签列表中移除指定标签，绝不删除缓冲区或磁盘文件。
+// 若关闭的是当前激活标签，自动切换至相邻标签并返回新的激活 ID。
+func (ws *WorkspaceStore) CloseTab(bufferID string) (string, error) {
+	ws.ensureOpenTabs()
+	if len(ws.index.OpenTabs) <= 1 {
+		return ws.index.ActiveBufferID, errors.New("至少保留一个打开的标签")
+	}
+	idx := -1
+	for i, id := range ws.index.OpenTabs {
+		if id == bufferID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ws.index.ActiveBufferID, nil
+	}
+	ws.index.OpenTabs = append(ws.index.OpenTabs[:idx], ws.index.OpenTabs[idx+1:]...)
+	if ws.index.ActiveBufferID == bufferID {
+		nextIdx := min(idx, len(ws.index.OpenTabs)-1)
+		ws.index.ActiveBufferID = ws.index.OpenTabs[nextIdx]
+	}
+	if err := ws.SaveIndex(); err != nil {
+		return ws.index.ActiveBufferID, err
+	}
+	return ws.index.ActiveBufferID, nil
 }
 
 func (ws *WorkspaceStore) findFolderIndex(id string) int {
@@ -341,6 +413,8 @@ func (ws *WorkspaceStore) CreateBuffer(title, folderID, initialContent string) (
 		UpdatedAt: now,
 	}
 	ws.index.Buffers = append(ws.index.Buffers, meta)
+	ws.ensureOpenTabs()
+	ws.index.OpenTabs = append(ws.index.OpenTabs, id)
 	if err := ws.SaveBufferContent(id, initialContent); err != nil {
 		return BufferMeta{}, err
 	}
@@ -390,10 +464,27 @@ func (ws *WorkspaceStore) DeleteBuffer(id string) error {
 	}
 	meta := ws.index.Buffers[i]
 	ws.index.Buffers = append(ws.index.Buffers[:i], ws.index.Buffers[i+1:]...)
-	if ws.index.ActiveBufferID == id {
-		nextIdx := min(i, len(ws.index.Buffers)-1)
-		ws.index.ActiveBufferID = ws.index.Buffers[nextIdx].ID
+	tabIdx := -1
+	for ti, tid := range ws.index.OpenTabs {
+		if tid == id {
+			tabIdx = ti
+			ws.index.OpenTabs = append(ws.index.OpenTabs[:ti], ws.index.OpenTabs[ti+1:]...)
+			break
+		}
 	}
+	if ws.index.ActiveBufferID == id {
+		if len(ws.index.OpenTabs) > 0 {
+			nextTab := 0
+			if tabIdx >= 0 {
+				nextTab = min(tabIdx, len(ws.index.OpenTabs)-1)
+			}
+			ws.index.ActiveBufferID = ws.index.OpenTabs[nextTab]
+		} else {
+			nextIdx := min(i, len(ws.index.Buffers)-1)
+			ws.index.ActiveBufferID = ws.index.Buffers[nextIdx].ID
+		}
+	}
+	ws.ensureOpenTabs()
 	if ws.dir == "" {
 		delete(ws.memBuffers, id)
 	} else {

@@ -22,8 +22,8 @@ import (
 // - 跨块粘贴：通过 Paste 调用 blockengine.PlanCrossBlockPaste 保留多块结构。
 func (a *App) onEditorText(_ window.TextInputContext) *window.TextInput {
 	input := &window.TextInput{
-		State:              vivaapp.TextStateOf(a.doc),
-		OnEvent:            a.handleEditorTextEvent,
+		State:              a.displayTextState(false),
+		OnEvent:            a.handleDisplayTextEvent,
 		HideNativeOverlays: true,
 		Paste:              a.handleEditorPaste,
 	}
@@ -473,6 +473,15 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		a.CreateBuffer("")
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
+	if primary && !shift && !alt && lower == "w" {
+		if a.workspace != nil && len(a.OpenTabs()) > 1 {
+			if cur, ok := a.workspace.ActiveBuffer(); ok {
+				a.CloseTab(cur.ID)
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+		}
+		return gfx.EventResult{}
+	}
 	if primary && !shift && !alt && lower == "s" {
 		a.OpenModal(ModalMoveBlock)
 		return gfx.EventResult{Handled: true, Repaint: true}
@@ -836,13 +845,15 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 
-	// 复用 Viva 网格移动键（上下行、翻页、智能行首/行尾）
+	// 复用 Viva 网格移动键（上下行、翻页、智能行首/行尾），在无空行显示投影上计算后映射回文档偏移
 	move, extend := components.TextareaMovementForKey(event.Key, event.Modifiers)
 	if move == components.TextareaMoveNone {
 		return gfx.EventResult{}
 	}
-	val := a.doc.String()
-	to := a.code.Move(val, a.doc.ByteOffset(a.doc.Caret()), move)
+	proj := a.ensureProjection()
+	dispCaret := proj.DocByteToDisp(a.doc.ByteOffset(a.doc.Caret()))
+	dispTo := a.code.Move(proj.Text, dispCaret, move)
+	to := proj.DispByteToDoc(dispTo)
 	dir := 1
 	if move == components.TextareaMoveUp || move == components.TextareaMovePageUp {
 		dir = -1
@@ -929,7 +940,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 
 		// 1. Alt+Shift+按下 开启多行矩形/列选区拖拽
 		if event.Modifiers&gfx.ModifierAlt != 0 && event.Modifiers&gfx.ModifierShift != 0 {
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := a.docOffsetAtPoint(gfx.Point{X: event.X, Y: event.Y}); ok {
 				a.columnDragActive = true
 				a.columnDragAnchor = editorcore.PositionAt(a.doc.String(), off)
 				ri := a.doc.RuneIndex(off)
@@ -941,7 +952,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 
 		// 3. Alt+Click 在点击位置添加副光标
 		if event.Modifiers&gfx.ModifierAlt != 0 {
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := a.docOffsetAtPoint(gfx.Point{X: event.X, Y: event.Y}); ok {
 				off = a.snapOffsetOffDelimiter(off, 1)
 				ri := a.doc.RuneIndex(off)
 				a.doc.AddSelection(text.Range{Start: ri, End: ri})
@@ -953,7 +964,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 		// 4. 检测是否按在已有选区内，开启编辑器内选区文本拖拽移动
 		sel := a.doc.Selection()
 		if sel.Start != sel.End && a.doc.SelectionCount() == 1 && event.Modifiers == 0 {
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := a.docOffsetAtPoint(gfx.Point{X: event.X, Y: event.Y}); ok {
 				sb := a.doc.ByteOffset(sel.Start)
 				eb := a.doc.ByteOffset(sel.End)
 				if off >= sb && off < eb {
@@ -967,7 +978,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 
 		// 5. 普通点击若落在隐藏分隔符行，吸附到正文首行
 		if event.Modifiers == 0 {
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := a.docOffsetAtPoint(gfx.Point{X: event.X, Y: event.Y}); ok {
 				snapped := a.snapOffsetOffDelimiter(off, 1)
 				if snapped != off {
 					ri := a.doc.RuneIndex(snapped)
@@ -983,7 +994,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 	if a.columnDragActive {
 		switch event.Kind {
 		case gfx.PointerMove:
-			if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			if off, ok := a.docOffsetAtPoint(gfx.Point{X: event.X, Y: event.Y}); ok {
 				curPos := editorcore.PositionAt(a.doc.String(), off)
 				sels, mainIdx := editorcore.BuildColumnSelections(a.backend, a.columnDragAnchor, curPos)
 				a.backend.SetSelections(sels, mainIdx)
@@ -1010,7 +1021,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 			a.dragTextActive = false
 			if a.dragTextMoved {
 				a.dragTextMoved = false
-				if targetOff, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+				if targetOff, ok := a.docOffsetAtPoint(gfx.Point{X: event.X, Y: event.Y}); ok {
 					targetOff = a.snapOffsetOffDelimiter(targetOff, 1)
 					if editorcore.MoveSelectedText(a.backend, targetOff) {
 						a.markDocumentChanged()
@@ -1018,7 +1029,7 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 						return gfx.EventResult{Handled: true, Repaint: true}
 					}
 				}
-			} else if off, ok := a.code.OffsetAt(gfx.Point{X: event.X, Y: event.Y}); ok {
+			} else if off, ok := a.docOffsetAtPoint(gfx.Point{X: event.X, Y: event.Y}); ok {
 				off = a.snapOffsetOffDelimiter(off, 1)
 				ri := a.doc.RuneIndex(off)
 				a.doc.SetSelection(text.Range{Start: ri, End: ri})
@@ -1052,6 +1063,10 @@ func (a *App) highlightLine(_ string, lineIndex int, line string, dst []componen
 			lang = b.Language
 		}
 	}
+	return a.highlightLineWithLang(lang, line, dst)
+}
+
+func (a *App) highlightLineWithLang(lang, line string, dst []components.CodeEditorRun) []components.CodeEditorRun {
 	a.tokenScratch = langservice.HighlightLine(lang, line, a.tokenScratch[:0])
 	for _, tok := range a.tokenScratch {
 		if tok.Kind == langservice.TokenPlain || tok.End <= tok.Start {

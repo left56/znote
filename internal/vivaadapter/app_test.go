@@ -1105,6 +1105,103 @@ func TestCustomFindOverlayOneToOneControls(t *testing.T) {
 	}
 }
 
+func TestZeroBlankLineDisplayProjectionAndTabClose(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "workspace",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧渲染失败: %v", err)
+	}
+
+	// 1. 验证显示投影完全移除 ∞∞∞ 分隔符行，每个块顶部零空行
+	proj := a.ensureProjection()
+	if strings.Contains(proj.Text, "∞∞∞") {
+		t.Fatalf("显示投影不应包含任何 ∞∞∞ 分隔符行: %q", proj.Text)
+	}
+	if len(proj.Blocks) < 3 {
+		t.Fatalf("期望至少 3 个投影块，实际 %d", len(proj.Blocks))
+	}
+	if proj.Blocks[0].DispStartLine != 0 {
+		t.Fatalf("首块应从第 0 行开始，无顶部空行，实际 %d", proj.Blocks[0].DispStartLine)
+	}
+	for i := 1; i < len(proj.Blocks); i++ {
+		wantStart := proj.Blocks[i-1].DispEndLine + 1
+		if proj.Blocks[i].DispStartLine != wantStart {
+			t.Fatalf("块 %d 与块 %d 之间存在多余空行: prevEnd=%d curStart=%d", i-1, i, proj.Blocks[i-1].DispEndLine, proj.Blocks[i].DispStartLine)
+		}
+	}
+
+	// 2. 点击第 2 块（Go 块）"package main" 位置并键入，验证映射回 a.doc 精确无误
+	goBlk := a.Index().Blocks[1]
+	targetDocByte := goBlk.ContentStart + len("package ")
+	targetDocRune := a.Doc().RuneIndex(targetDocByte)
+	a.Doc().SetSelection(text.Range{Start: targetDocRune, End: targetDocRune})
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("定位帧刷新失败: %v", err)
+	}
+	caretRect, ok := a.Code().CaretBounds()
+	if !ok {
+		t.Fatal("Go 块目标位置 CaretBounds 不可见")
+	}
+	a.Doc().SetSelection(text.Range{Start: 0, End: 0})
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("重置光标帧失败: %v", err)
+	}
+	if err := sess.Click(caretRect.X+1, caretRect.Y+caretRect.Height/2); err != nil {
+		t.Fatalf("点击 Go 块目标位置失败: %v", err)
+	}
+	if got := a.Doc().ByteOffset(a.Doc().Caret()); got != targetDocByte {
+		t.Fatalf("投影点击映射偏移错误: got=%d want=%d", got, targetDocByte)
+	}
+	if err := sess.Type("demo_"); err != nil {
+		t.Fatalf("在 Go 块内键入失败: %v", err)
+	}
+	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[1]), "package demo_main") {
+		t.Fatalf("编辑 Go 块后内容异常: %q", a.Index().BlockContent(a.Index().Blocks[1]))
+	}
+
+	// 3. 验证标题栏 Tab 关闭按钮（点击 × 仅关闭标签，不删除缓冲区）与 Cmd+W
+	secondID := a.CreateBuffer("临时笔记")
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("新建缓冲区帧刷新失败: %v", err)
+	}
+	if len(a.OpenTabs()) != 2 {
+		t.Fatalf("期望 2 个打开标签，实际 %d", len(a.OpenTabs()))
+	}
+	if err := sess.ClickLabel("关闭标签 临时笔记"); err != nil {
+		t.Fatalf("点击标签关闭按钮失败: %v", err)
+	}
+	if len(a.OpenTabs()) != 1 {
+		t.Fatalf("关闭后期望 1 个打开标签，实际 %d", len(a.OpenTabs()))
+	}
+	if a.Workspace().BufferByID(secondID) == nil {
+		t.Fatal("关闭标签不应删除左侧栏/磁盘中的缓冲区")
+	}
+	// 从左侧栏点击重新打开该缓冲区，标签应重新出现
+	if !a.SwitchBuffer(secondID) || len(a.OpenTabs()) != 2 {
+		t.Fatalf("重新打开缓冲区后期望 2 个标签，实际 %d", len(a.OpenTabs()))
+	}
+	// 测试 Cmd+W 关闭当前标签
+	res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "w"})
+	if !res.Handled || len(a.OpenTabs()) != 1 {
+		t.Fatalf("Cmd+W 应关闭当前标签: handled=%v tabs=%d", res.Handled, len(a.OpenTabs()))
+	}
+
+	// 4. 验证收起/展开侧边栏两种标题栏布局均可正常渲染
+	a.SetShowSidebar(false)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("收起侧边栏帧刷新失败: %v", err)
+	}
+	a.SetShowSidebar(true)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("展开侧边栏帧刷新失败: %v", err)
+	}
+}
+
 func lineIndexContaining(doc, substr string) int {
 	for i, line := range strings.Split(doc, "\n") {
 		if strings.Contains(line, substr) {
