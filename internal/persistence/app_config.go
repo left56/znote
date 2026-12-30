@@ -175,7 +175,7 @@ func ExpandHome(path, homeDir string) string {
 	if path == "~" {
 		return homeDir
 	}
-	if strings.HasPrefix(path, "~/") {
+	if strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
 		return filepath.Join(homeDir, path[2:])
 	}
 	return path

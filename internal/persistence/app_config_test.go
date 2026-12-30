@@ -56,8 +56,8 @@ func TestAppConfigRoundTripAndDefaults(t *testing.T) {
 }
 
 func TestResolveBufferDirPriority(t *testing.T) {
-	base := "/tmp/default-znote"
-	home := "/Users/demo"
+	base := filepath.FromSlash("/tmp/default-znote")
+	home := filepath.FromSlash("/Users/demo")
 
 	if got := ResolveBufferDir("", DefaultAppConfig(), home, "darwin"); got != "" {
 		t.Fatalf("内存模式应返回空字符串，实际 %q", got)
