@@ -40,6 +40,20 @@ func (a *App) onEditorText(_ window.TextInputContext) *window.TextInput {
 		}
 		return input
 	}
+	if a.doc.SelectionCount() == 1 {
+		sel := a.doc.Selection()
+		sb := a.doc.ByteOffset(sel.Start)
+		eb := a.doc.ByteOffset(sel.End)
+		if span, ok := a.ensureProjection().ImageCoveringDocSpan(sb, eb); ok {
+			input.CopyOverride = true
+			input.CopyText = func() string {
+				a.CopyImageAsset(span.Path)
+				return a.doc.String()[span.DocStart:span.DocEnd]
+			}
+			input.CanCut = func() bool { return true }
+			return input
+		}
+	}
 	sel := a.doc.Selection()
 	if sel.Start != sel.End && a.index != nil {
 		sb := a.doc.ByteOffset(sel.Start)
@@ -191,6 +205,27 @@ func (a *App) handleEditorTextEvent(event window.TextEvent) (window.TextState, e
 			return returnState(true)
 
 		case window.TextDeleteBackward:
+			if !composing && a.doc.SelectionCount() == 1 {
+				sel := a.doc.Selection()
+				proj := a.ensureProjection()
+				if sel.Start == sel.End {
+					caretB := a.doc.ByteOffset(sel.Start)
+					if img, ok := proj.ImageAtDocEnd(caretB); ok {
+						a.doc.ReplaceRange(text.Range{Start: img.DocStartRune, End: img.DocEndRune}, "")
+						a.ClearSelectedImage()
+						a.statusNotice = "已删除内联图片"
+						return returnState(true)
+					}
+				} else {
+					sb, eb := a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)
+					if img, ok := proj.ImageCoveringDocSpan(sb, eb); ok {
+						a.doc.ReplaceRange(text.Range{Start: img.DocStartRune, End: img.DocEndRune}, "")
+						a.ClearSelectedImage()
+						a.statusNotice = "已删除内联图片"
+						return returnState(true)
+					}
+				}
+			}
 			if !composing && a.doc.SelectionCount() == 1 && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
 				sel := a.doc.Selection()
 				if sel.Start == sel.End {
@@ -245,6 +280,19 @@ func (a *App) handleEditorTextEvent(event window.TextEvent) (window.TextState, e
 			return returnState(true)
 
 		case window.TextDeleteForward, window.TextDeleteWordForward, window.TextDeleteToLineEnd:
+			if !composing && event.Command == window.TextDeleteForward && a.doc.SelectionCount() == 1 {
+				sel := a.doc.Selection()
+				proj := a.ensureProjection()
+				if sel.Start == sel.End {
+					caretB := a.doc.ByteOffset(sel.Start)
+					if img, ok := proj.ImageAtDocStart(caretB); ok {
+						a.doc.ReplaceRange(text.Range{Start: img.DocStartRune, End: img.DocEndRune}, "")
+						a.ClearSelectedImage()
+						a.statusNotice = "已删除内联图片"
+						return returnState(true)
+					}
+				}
+			}
 			if !composing && a.doc.SelectionCount() == 1 && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
 				sel := a.doc.Selection()
 				if sel.Start == sel.End {
@@ -286,11 +334,20 @@ func (a *App) handleEditorTextEvent(event window.TextEvent) (window.TextState, e
 				editorcore.MoveAllSelectionsHorizontal(a.backend, -1, extend)
 				return returnState(false)
 			}
+			if !composing && a.doc.SelectionCount() == 1 {
+				caretB := a.doc.ByteOffset(a.doc.Caret())
+				if img, ok := a.ensureProjection().ImageAtDocEnd(caretB); ok {
+					a.doc.MoveTo(img.DocStartRune, extend)
+					a.ClearSelectedImage()
+					return returnState(false)
+				}
+			}
 			event.Apply(a.doc)
 			caretB := a.doc.ByteOffset(a.doc.Caret())
 			if snapped := a.snapOffsetOffDelimiter(caretB, -1); snapped != caretB {
 				a.doc.MoveTo(a.doc.RuneIndex(snapped), extend)
 			}
+			a.ClearSelectedImage()
 			return returnState(false)
 
 		case window.TextMoveRight, window.TextMoveRightAndModifySelection, window.TextMoveWordRight, window.TextMoveWordRightAndModifySelection:
@@ -299,11 +356,20 @@ func (a *App) handleEditorTextEvent(event window.TextEvent) (window.TextState, e
 				editorcore.MoveAllSelectionsHorizontal(a.backend, 1, extend)
 				return returnState(false)
 			}
+			if !composing && a.doc.SelectionCount() == 1 {
+				caretB := a.doc.ByteOffset(a.doc.Caret())
+				if img, ok := a.ensureProjection().ImageAtDocStart(caretB); ok {
+					a.doc.MoveTo(img.DocEndRune, extend)
+					a.ClearSelectedImage()
+					return returnState(false)
+				}
+			}
 			event.Apply(a.doc)
 			caretB := a.doc.ByteOffset(a.doc.Caret())
 			if snapped := a.snapOffsetOffDelimiter(caretB, 1); snapped != caretB {
 				a.doc.MoveTo(a.doc.RuneIndex(snapped), extend)
 			}
+			a.ClearSelectedImage()
 			return returnState(false)
 
 		case window.TextMoveLineStart, window.TextMoveLineStartAndModifySelection:
@@ -488,15 +554,31 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	if primary && !alt && (lower == "=" || lower == "+") {
-		a.ZoomFont(1)
+		if info, ok := a.SelectedImage(); ok {
+			a.ResizeSelectedImage(info.WidthPx + 40)
+		} else {
+			a.ZoomFont(1)
+		}
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	if primary && !shift && !alt && lower == "-" {
-		a.ZoomFont(-1)
+		if info, ok := a.SelectedImage(); ok {
+			a.ResizeSelectedImage(info.WidthPx - 40)
+		} else {
+			a.ZoomFont(-1)
+		}
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	if primary && !shift && !alt && lower == "0" {
-		a.ResetFontSize()
+		if info, ok := a.SelectedImage(); ok {
+			resetW := clampInt(info.OrigW, 120, 320)
+			if info.OrigW > 0 {
+				resetW = clampInt(info.OrigW, 48, 680)
+			}
+			a.ResizeSelectedImage(resetW)
+		} else {
+			a.ResetFontSize()
+		}
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	if primary && shift && !alt && lower == "x" {
@@ -528,13 +610,9 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{}
 	}
 	if primary && shift && !alt && lower == "c" {
-		if a.CopyImageAtCaretLine() {
+		if a.CopySelectedImagePNG() {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && shift && !alt && lower == "i" {
-		a.SetShowImageTray(!a.showImageTray)
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 
@@ -802,8 +880,8 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 			a.syncDocumentState()
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-		if a.previewImageOpen {
-			a.CloseImagePreview()
+		if a.selectedImgEnd > a.selectedImgStart {
+			a.ClearSelectedImage()
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 		if a.showFind {
@@ -870,6 +948,24 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 			if sel.Start == sel.End && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
 				b := a.index.Blocks[a.activeBlock]
 				caretB := a.doc.ByteOffset(sel.Start)
+				if event.Key == gfx.KeyBackspace {
+					if img, ok := a.ensureProjection().ImageAtDocEnd(caretB); ok {
+						a.doc.ReplaceRange(text.Range{Start: img.DocStartRune, End: img.DocEndRune}, "")
+						a.ClearSelectedImage()
+						a.markDocumentChanged()
+						a.statusNotice = "已删除内联图片"
+						return gfx.EventResult{Handled: true, Repaint: true}
+					}
+				}
+				if event.Key == gfx.KeyDelete {
+					if img, ok := a.ensureProjection().ImageAtDocStart(caretB); ok {
+						a.doc.ReplaceRange(text.Range{Start: img.DocStartRune, End: img.DocEndRune}, "")
+						a.ClearSelectedImage()
+						a.markDocumentChanged()
+						a.statusNotice = "已删除内联图片"
+						return gfx.EventResult{Handled: true, Repaint: true}
+					}
+				}
 				if event.Key == gfx.KeyBackspace && caretB == b.ContentStart {
 					if a.activeBlock > 0 && b.ContentStart == b.ContentEnd {
 						a.DeleteActiveBlock()
@@ -900,6 +996,19 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 	proj := a.ensureProjection()
 	dispCaret := proj.DocByteToDisp(a.doc.ByteOffset(a.doc.Caret()))
 	dispTo := a.code.Move(proj.Text, dispCaret, move)
+	if move == components.TextareaMoveUp || move == components.TextareaMoveDown {
+		for guard := 0; guard < 40 && len(proj.SpacerLines) > 0; guard++ {
+			dl := editorcore.PositionAt(proj.Text, dispTo).Line
+			if !proj.SpacerLines[dl] {
+				break
+			}
+			next := a.code.Move(proj.Text, dispTo, move)
+			if next == dispTo {
+				break
+			}
+			dispTo = next
+		}
+	}
 	to := proj.DispByteToDoc(dispTo)
 	dir := 1
 	if move == components.TextareaMoveUp || move == components.TextareaMovePageUp {
@@ -936,15 +1045,38 @@ func rectContains(r gfx.Rect, x, y float32) bool {
 	return x >= r.X && x <= r.X+r.Width && y >= r.Y && y <= r.Y+r.Height
 }
 
-// handleOverlayButtonHit 优先拦截绘制在编辑器画布上的行内胶囊按钮（图片复制/预览 与 Math 结果胶囊）。
+// handleOverlayButtonHit 优先拦截绘制在编辑器画布上的悬浮控制条、缩放锚点、内联图片、Math 胶囊与颜色色块。
 func (a *App) handleOverlayButtonHit(event gfx.PointerEvent) gfx.EventResult {
-	if pill, ok := a.imagePillByID[event.Target]; ok {
-		a.activateImagePill(pill)
+	// 1. 选中图片的右下角缩放锚点
+	if h, ok := a.imageHandleByID[event.Target]; ok {
+		a.beginImageResize(h, event.X)
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
-	for _, pill := range a.imagePills {
-		if rectContains(pill.rect, event.X, event.Y) {
-			a.activateImagePill(pill)
+	for _, img := range a.renderedImages {
+		if img.selected && rectContains(img.handleRect, event.X, event.Y) {
+			a.beginImageResize(img, event.X)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
+	// 2. 选中图片的悬浮工具条按钮（- / + / 1:1 / 复制）
+	if ah, ok := a.imageActionByID[event.Target]; ok {
+		a.execImageToolbarAction(ah)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	for _, ah := range a.imageActions {
+		if rectContains(ah.rect, event.X, event.Y) {
+			a.execImageToolbarAction(ah)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
+	// 3. 任意内联图片点击 -> 选中该图片
+	if img, ok := a.renderedImageByID[event.Target]; ok {
+		a.SelectImageAtDocStart(img.docStart)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	for _, img := range a.renderedImages {
+		if rectContains(img.rect, event.X, event.Y) {
+			a.SelectImageAtDocStart(img.docStart)
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 	}
@@ -971,21 +1103,69 @@ func (a *App) handleOverlayButtonHit(event gfx.PointerEvent) gfx.EventResult {
 	return gfx.EventResult{}
 }
 
-func (a *App) activateImagePill(pill imagePillHit) {
-	if pill.kind == ImagePillPreview {
-		a.OpenImagePreview(pill.path, pill.docLine)
-		return
-	}
-	a.CopyImageAsset(pill.path)
+func (a *App) beginImageResize(img renderedImageHit, startX float32) {
+	a.selectedImgStart = img.docStart
+	a.selectedImgEnd = img.docEnd
+	a.imgResizeActive = true
+	a.imgResizeDocStart = img.docStart
+	a.imgResizeStartX = startX
+	a.imgResizeStartWidth = img.widthPx
+	a.imgResizeWidth = img.widthPx
 }
 
-// onEditorPointer 处理编辑器画布上的覆盖按钮、Alt+Click 多光标、Alt+Shift+拖动 列选区以及选区内拖拽移动。
+func (a *App) execImageToolbarAction(ah imageActionHit) {
+	a.selectedImgStart = ah.docStart
+	a.selectedImgEnd = ah.docEnd
+	info, ok := a.SelectedImage()
+	if !ok {
+		return
+	}
+	switch ah.action {
+	case imgActionShrink:
+		a.ResizeSelectedImage(info.WidthPx - 40)
+	case imgActionGrow:
+		a.ResizeSelectedImage(info.WidthPx + 40)
+	case imgActionReset:
+		resetW := clampInt(info.OrigW, 48, 680)
+		a.ResizeSelectedImage(resetW)
+	case imgActionCopy:
+		a.CopyImageAsset(ah.path)
+	}
+}
+
+// onEditorPointer 处理编辑器画布上的图片拖拽缩放、覆盖按钮、Alt+Click 多光标、Alt+Shift+拖动 列选区以及选区内拖拽移动。
 func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
+	if a.imgResizeActive {
+		switch event.Kind {
+		case gfx.PointerMove:
+			delta := int(event.X - a.imgResizeStartX)
+			maxW := 680
+			if a.lastContentWidth > 80 {
+				maxW = min(680, max(80, int(a.lastContentWidth-24)))
+			}
+			a.imgResizeWidth = clampInt(a.imgResizeStartWidth+delta, 48, maxW)
+			a.proj = nil
+			return gfx.EventResult{Handled: true, Repaint: true}
+		case gfx.PointerUp:
+			finalW := a.imgResizeWidth
+			a.imgResizeActive = false
+			a.proj = nil
+			a.ResizeSelectedImage(finalW)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		return gfx.EventResult{Handled: true, Repaint: false}
+	}
 	if event.Kind == gfx.PointerUp && event.Button == gfx.PointerButtonPrimary {
 		if _, ok := a.mathPillByID[event.Target]; ok {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-		if _, ok := a.imagePillByID[event.Target]; ok {
+		if _, ok := a.renderedImageByID[event.Target]; ok {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		if _, ok := a.imageActionByID[event.Target]; ok {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		if _, ok := a.imageHandleByID[event.Target]; ok {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 		if _, ok := a.colorSwatchByID[event.Target]; ok {

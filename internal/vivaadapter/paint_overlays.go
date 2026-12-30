@@ -1,6 +1,7 @@
 package vivaadapter
 
 import (
+	"fmt"
 	"math"
 	"time"
 	"unicode/utf8"
@@ -73,7 +74,6 @@ func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeE
 				}
 			}
 		} else {
-			// 末块使用 DispEnd（含自动折行后最后一行）确保折行内容背景完整铺满
 			endProbe := pb.DispEnd
 			if endProbe > pb.DispStart {
 				_, lastSz := utf8.DecodeLastRuneInString(proj.Text[pb.DispStart:endProbe])
@@ -103,10 +103,11 @@ func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeE
 }
 
 // paintBlockOverlays 在无空行单画布编辑器之上绘制：
-// 1. 44px 块内独立行号槽（每块均从 1 起算）与贯穿 1px 竖分隔线；
+// 1. 44px 块内独立行号槽（每块均从 1 起算，自动跳过内联图片垂直占位行）；
 // 2. 相邻块之间 1px 柔和横分隔线（块 i 第 1 行紧贴分隔线下方，零空行）；
-// 3. 图片引用行尾紧跟文本的「复制图片」与「预览」圆角小胶囊；
-// 4. Math Block 行内跟随文本的可点击翠绿结果胶囊按钮。
+// 3. richtext 块内按原子“文字”编排的高清内联图片、选中框、拖拽缩放锚点与尺寸控制条；
+// 4. 行内颜色预览色块（#hex / rgb / hsl）；
+// 5. Math Block 行内跟随文本的可点击翠绿结果胶囊按钮。
 func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEditorSnapshot, parts gfx.Scope) {
 	if d.Canvas == nil || a.index == nil {
 		return
@@ -195,7 +196,10 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 				segStartB = off
 			}
 		}
-		cells := lineDisplayCells(val[segStartB:lineEndB], tabWidth)
+		cells := proj.displayCellsUpTo(dispLine, lineEndB, tabWidth)
+		if segStartB > lineStartB {
+			cells = proj.displayCellsUpTo(dispLine, lineEndB, tabWidth) - proj.displayCellsUpTo(dispLine, segStartB, tabWidth)
+		}
 		return textOriginX + float32(cells)*cellWidth, yRow, true
 	}
 
@@ -241,7 +245,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			}
 		}
 
-		// 2. 绘制块内独立行号（从 1 起算）与行内图片操作胶囊
+		// 2. 绘制块内独立行号（跳过内联图片垂直占位行，逻辑行号严格 1..N 连续）与行内颜色色块
 		visStart := max(pb.DispStartLine, firstVisLine)
 		visEnd := min(pb.DispEndLine, lastVisLine)
 		for dispLine := visStart; dispLine <= visEnd; dispLine++ {
@@ -251,48 +255,41 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			}
 			relLine := dispLine - pb.DispStartLine + 1
 			docLine := pb.DocStartLine + (dispLine - pb.DispStartLine)
-			numStyle := gfx.TextStyle{
-				Size:     numFontSize,
-				Weight:   gfx.WeightRegular,
-				Color:    gutterNumberColor(a.darkTheme, dispLine == caretLine),
-				Mono:     true,
-				MonoFace: snapshot.MonoFace,
+			if dispLine < len(proj.DispLineLogical) {
+				relLine = proj.DispLineLogical[dispLine]
 			}
-			canvas.LabelAligned(
-				strconvItoa(relLine),
-				gfx.Rect{
-					X:      bounds.X + 4,
-					Y:      yRow,
-					Width:  max(0, decorWidth-14),
-					Height: lineHeight,
-				},
-				numStyle,
-				gfx.AlignRight,
-			)
-
-			// 3. 图片引用行尾紧跟「复制图片」与「预览」紧凑胶囊按钮
-			lineText := proj.LineSlice(dispLine)
-			hasImgPills := false
-			if len(lineText) > 0 && containsImageToken(lineText) {
-				docLineStart := pb.DocStart
-				if docLine >= 0 && docLine < len(a.index.LineStarts) {
-					docLineStart = a.index.LineStarts[docLine]
+			if dispLine < len(proj.DispLineDocLine) {
+				docLine = proj.DispLineDocLine[dispLine]
+			}
+			if relLine > 0 {
+				numStyle := gfx.TextStyle{
+					Size:     numFontSize,
+					Weight:   gfx.WeightRegular,
+					Color:    gutterNumberColor(a.darkTheme, dispLine == caretLine),
+					Mono:     true,
+					MonoFace: snapshot.MonoFace,
 				}
-				refs := extractImageRefsInLine(lineText, docLine, docLineStart)
-				if len(refs) > 0 {
-					lineEndX, anchorY, okA := lineEndAnchor(dispLine)
-					if okA {
-						a.drawImageRowPills(canvas, parts, docLine, refs[0], lineEndX, anchorY, contentX, rightEdge, lineHeight, cellHeight, size, now)
-						hasImgPills = true
-					}
-				}
+				canvas.LabelAligned(
+					strconvItoa(relLine),
+					gfx.Rect{
+						X:      bounds.X + 4,
+						Y:      yRow,
+						Width:  max(0, decorWidth-14),
+						Height: lineHeight,
+					},
+					numStyle,
+					gfx.AlignRight,
+				)
 			}
 
-			// 3b. 行内颜色预览色块（Heynote 特色：支持 #hex / rgb() / rgba() / hsl() / hsla()）
-			if !hasImgPills && len(lineText) > 0 && supportsColorPreview(pb.Language) {
-				if colors := extractLineColors(lineText); len(colors) > 0 {
-					if lineEndX, anchorY, okA := lineEndAnchor(dispLine); okA {
-						a.drawLineColorSwatches(canvas, parts, docLine, colors, lineEndX, anchorY, contentX, rightEdge, lineHeight, now)
+			// 3. 行内颜色预览色块（仅对非占位行、且不含图片令牌的位置绘制）
+			if relLine > 0 && supportsColorPreview(pb.Language) {
+				lineText := proj.LineSlice(dispLine)
+				if len(lineText) > 0 {
+					if colors := extractLineColors(lineText); len(colors) > 0 {
+						if lineEndX, anchorY, okA := lineEndAnchor(dispLine); okA {
+							a.drawLineColorSwatches(canvas, parts, docLine, colors, lineEndX, anchorY, contentX, rightEdge, lineHeight, now)
+						}
 					}
 				}
 			}
@@ -367,91 +364,206 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			}
 		}
 	}
-}
 
-func containsImageToken(line string) bool {
-	for i := 0; i+1 < len(line); i++ {
-		if line[i] == '!' && line[i+1] == '[' {
-			return true
+	// 5. 绘制 richtext 块内的原子内联图片（与文字同排编排，支持选中框、四角缩放锚点与尺寸控制条）
+	if len(proj.Images) > 0 {
+		if a.imgCache == nil {
+			a.imgCache = newImageBitmapCache()
+		}
+		for _, img := range proj.Images {
+			if img.DispLine+img.SpacerRows < firstVisLine || img.DispLine > lastVisLine {
+				continue
+			}
+			yRow, okY := lineTopY(img.DispLine)
+			if !okY {
+				continue
+			}
+			col := proj.displayCellsUpTo(img.DispLine, img.DispStart, tabWidth)
+			imgX := textOriginX + float32(col)*cellWidth
+			imgY := yRow + 2
+			imgRect := gfx.Rect{X: imgX, Y: imgY, Width: img.DispW, Height: img.DispH}
+
+			if bmp, okBmp := a.imgCache.getForSize(a, img.Path, int(img.DispW), int(img.DispH)); okBmp && bmp.Width > 0 && bmp.Height > 0 {
+				srcRect := gfx.Rect{Width: float32(bmp.Width), Height: float32(bmp.Height)}
+				// Viva DrawBitmapShaded 的 fade 为 1 - opacity，传 0 表示完全不透明。
+				canvas.DrawBitmapShaded(bmp, srcRect, imgRect, 4, 0)
+				canvas.RoundedBorder(imgRect, 4, 1, blockHairlineColor(a.darkTheme), gfx.Color{})
+			} else {
+				canvas.RoundedBorder(imgRect, 4, 1, a.theme.Border, a.theme.Card)
+				canvas.LabelCenter("图片缺失: "+img.Path, imgRect, gfx.TextStyle{
+					Size:  11,
+					Color: a.theme.MutedForeground,
+				})
+			}
+
+			var imgID, handleID gfx.ID
+			if !parts.IsZero() {
+				imgID = parts.At(4_000_000 + img.Index*16)
+				handleID = parts.At(4_000_000 + img.Index*16 + 1)
+			}
+			if !imgID.IsZero() {
+				canvas.HitWithOptions(imgID, imgRect, "图片 "+img.Path, gfx.HitOptions{
+					Role:      gfx.RoleButton,
+					Cursor:    gfx.PointerCursorHand,
+					SkipFocus: true,
+				})
+			}
+
+			selected := a.selectedImgEnd > a.selectedImgStart &&
+				a.selectedImgStart == img.DocStart && a.selectedImgEnd == img.DocEnd
+			var handleRect gfx.Rect
+			if selected {
+				// 翠绿选中框
+				canvas.RoundedBorder(imgRect, 4, 2, a.theme.Accent, gfx.Color{})
+				// 四角缩放锚点
+				const hs = float32(8)
+				corners := []gfx.Point{
+					{X: imgRect.X - hs/2, Y: imgRect.Y - hs/2},
+					{X: imgRect.X + imgRect.Width - hs/2, Y: imgRect.Y - hs/2},
+					{X: imgRect.X - hs/2, Y: imgRect.Y + imgRect.Height - hs/2},
+					{X: imgRect.X + imgRect.Width - hs/2, Y: imgRect.Y + imgRect.Height - hs/2},
+				}
+				for _, pt := range corners {
+					r := gfx.Rect{X: pt.X, Y: pt.Y, Width: hs, Height: hs}
+					canvas.RoundedBorder(r, 2, 1.5, a.theme.Accent, gfx.RGB(255, 255, 255))
+				}
+				// 右下角主拖拽缩放热区（扩大命中面方便拖动）
+				handleRect = gfx.Rect{
+					X:      imgRect.X + imgRect.Width - 10,
+					Y:      imgRect.Y + imgRect.Height - 10,
+					Width:  18,
+					Height: 18,
+				}
+				if !handleID.IsZero() {
+					canvas.HitWithOptions(handleID, handleRect, "拖拽缩放图片", gfx.HitOptions{
+						Role:      gfx.RoleButton,
+						Cursor:    gfx.PointerCursorResizeNWSE,
+						SkipFocus: true,
+					})
+				}
+
+				// 右上角紧凑悬浮尺寸控制条：[ 240×85 ] [-] [+] [1:1] [复制]
+				a.drawSelectedImageToolbar(canvas, parts, img, imgRect, contentX, rightEdge, now)
+			}
+
+			hit := renderedImageHit{
+				id:         imgID,
+				handleID:   handleID,
+				docStart:   img.DocStart,
+				docEnd:     img.DocEnd,
+				docLine:    img.DocLine,
+				path:       img.Path,
+				widthPx:    img.WidthPx,
+				origW:      img.OrigW,
+				origH:      img.OrigH,
+				selected:   selected,
+				rect:       imgRect,
+				handleRect: handleRect,
+			}
+			a.renderedImages = append(a.renderedImages, hit)
+			if !imgID.IsZero() {
+				a.renderedImageByID[imgID] = hit
+			}
+			if !handleID.IsZero() && selected {
+				a.imageHandleByID[handleID] = hit
+			}
 		}
 	}
-	return false
 }
 
-func (a *App) drawImageRowPills(
+func (a *App) drawSelectedImageToolbar(
 	canvas *gfx.Canvas,
 	parts gfx.Scope,
-	docLine int,
-	ref ImageRef,
-	lineEndX, yRow, contentX, rightEdge, lineHeight, cellHeight, fontSize float32,
+	img inlineImageSpan,
+	imgRect gfx.Rect,
+	contentX, rightEdge float32,
 	now time.Time,
 ) {
-	copied := a.copiedImagePath == ref.Path && now.Sub(a.copiedImageAt) < 1200*time.Millisecond
-	copyLabel := "复制图片"
+	copied := a.copiedImagePath == img.Path && now.Sub(a.copiedImageAt) < 1200*time.Millisecond
+	copyLabel := "复制"
 	if copied {
-		copyLabel = "✓ 已复制"
+		copyLabel = "✓"
 	}
-	previewLabel := "预览"
-	pillStyle := gfx.TextStyle{
-		Size:   max(10, fontSize*0.84),
-		Weight: gfx.WeightMedium,
-	}
-	pillH := max(17, cellHeight)
-	copyW := max(canvas.TextWidthStyle(copyLabel, pillStyle)+14, 54)
-	prevW := max(canvas.TextWidthStyle(previewLabel, pillStyle)+12, 36)
-	gap := float32(6)
-	totalW := copyW + gap + prevW
-
-	startX := lineEndX + 10
-	if startX+totalW > rightEdge {
-		startX = max(contentX, rightEdge-totalW)
-	}
-	pillY := yRow + (lineHeight-pillH)/2
-
-	var copyID, prevID gfx.ID
-	if !parts.IsZero() {
-		copyID = parts.At(2_000_000 + docLine*2)
-		prevID = parts.At(2_000_000 + docLine*2 + 1)
+	dimText := fmt.Sprintf("%d×%d", int(img.DispW), int(img.DispH))
+	items := []struct {
+		action imageToolbarAction
+		label  string
+		tip    string
+	}{
+		{imgActionNone, dimText, ""},
+		{imgActionShrink, "−", "缩小图片 (⌘-)"},
+		{imgActionGrow, "+", "放大图片 (⌘+)"},
+		{imgActionReset, "1:1", "重置为原图尺寸"},
+		{imgActionCopy, copyLabel, "复制原图 PNG 到剪贴板"},
 	}
 
-	// 1. 「复制图片」主胶囊
-	copyRect := gfx.Rect{X: startX, Y: pillY, Width: copyW, Height: pillH}
-	cst := canvas.StateOf(copyID)
-	cbg, _, cfg := imagePillColors(a.darkTheme, cst.Hovered, cst.Pressed, copied, false)
-	pillStyle.Color = cfg
-	canvas.Rounded(copyRect, 4, cbg)
-	canvas.LabelCenter(copyLabel, copyRect, pillStyle)
-	if !copyID.IsZero() {
-		canvas.HitWithOptions(copyID, copyRect, "复制图片到剪贴板 "+ref.Path, gfx.HitOptions{
-			Role:      gfx.RoleButton,
-			Cursor:    gfx.PointerCursorHand,
-			SkipFocus: true,
-		})
+	style := gfx.TextStyle{Size: 10, Weight: gfx.WeightMedium}
+	const barH = float32(20)
+	const gap = float32(2)
+	widths := make([]float32, len(items))
+	totalW := float32(6)
+	for i, it := range items {
+		w := canvas.TextWidthStyle(it.label, style) + 10
+		if it.action == imgActionShrink || it.action == imgActionGrow {
+			w = 20
+		}
+		widths[i] = w
+		totalW += w
+		if i > 0 {
+			totalW += gap
+		}
 	}
-	chit := imagePillHit{id: copyID, kind: ImagePillCopy, docLine: docLine, path: ref.Path, rect: copyRect}
-	a.imagePills = append(a.imagePills, chit)
-	if !copyID.IsZero() {
-		a.imagePillByID[copyID] = chit
+	barX := imgRect.X + imgRect.Width - totalW - 4
+	if barX < contentX {
+		barX = contentX
 	}
+	if barX+totalW > rightEdge {
+		barX = max(contentX, rightEdge-totalW)
+	}
+	barY := imgRect.Y + 4
+	barBg := gfx.RGBA(20, 32, 26, 0.86)
+	barBorder := gfx.RGBA(82, 184, 131, 0.72)
+	canvas.RoundedBorder(gfx.Rect{X: barX, Y: barY, Width: totalW, Height: barH}, 5, 1, barBorder, barBg)
 
-	// 2. 「预览」次要胶囊
-	prevRect := gfx.Rect{X: startX + copyW + gap, Y: pillY, Width: prevW, Height: pillH}
-	pst := canvas.StateOf(prevID)
-	pbg, pborder, pfg := imagePillColors(a.darkTheme, pst.Hovered, pst.Pressed, false, true)
-	pillStyle.Color = pfg
-	canvas.RoundedBorder(prevRect, 4, 1, pborder, pbg)
-	canvas.LabelCenter(previewLabel, prevRect, pillStyle)
-	if !prevID.IsZero() {
-		canvas.HitWithOptions(prevID, prevRect, "预览图片 "+ref.Path, gfx.HitOptions{
-			Role:      gfx.RoleButton,
-			Cursor:    gfx.PointerCursorHand,
-			SkipFocus: true,
-		})
-	}
-	phit := imagePillHit{id: prevID, kind: ImagePillPreview, docLine: docLine, path: ref.Path, rect: prevRect}
-	a.imagePills = append(a.imagePills, phit)
-	if !prevID.IsZero() {
-		a.imagePillByID[prevID] = phit
+	x := barX + 3
+	for i, it := range items {
+		r := gfx.Rect{X: x, Y: barY + 2, Width: widths[i], Height: barH - 4}
+		if it.action == imgActionNone {
+			style.Color = gfx.RGBA(220, 238, 228, 0.9)
+			canvas.LabelCenter(it.label, r, style)
+		} else {
+			var id gfx.ID
+			if !parts.IsZero() {
+				id = parts.At(4_000_000 + img.Index*16 + 2 + i)
+			}
+			st := canvas.StateOf(id)
+			if st.Hovered {
+				canvas.Rounded(r, 3, gfx.RGBA(70, 168, 118, 0.45))
+			}
+			style.Color = gfx.RGB(245, 250, 247)
+			if it.action == imgActionCopy && copied {
+				style.Color = gfx.RGB(122, 232, 168)
+			}
+			canvas.LabelCenter(it.label, r, style)
+			if !id.IsZero() {
+				canvas.HitWithOptions(id, r, it.tip, gfx.HitOptions{
+					Role:      gfx.RoleButton,
+					Cursor:    gfx.PointerCursorHand,
+					SkipFocus: true,
+				})
+				ah := imageActionHit{
+					id:       id,
+					action:   it.action,
+					docStart: img.DocStart,
+					docEnd:   img.DocEnd,
+					path:     img.Path,
+					rect:     r,
+				}
+				a.imageActions = append(a.imageActions, ah)
+				a.imageActionByID[id] = ah
+			}
+		}
+		x += widths[i] + gap
 	}
 }
 

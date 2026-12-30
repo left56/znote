@@ -284,3 +284,24 @@ func TestDuplicateAndMoveBlock(t *testing.T) {
 		t.Fatalf("下移块异常: moved=%v b0=%s b1=%s", moved, idx.Blocks[0].Language, idx.Blocks[1].Language)
 	}
 }
+
+func TestRichTextLanguageAndInlineImageTokens(t *testing.T) {
+	if NormalizeLanguage("图文") != LangRichText || NormalizeLanguage("img") != LangRichText || NormalizeLanguage("text+image") != LangRichText {
+		t.Fatal("richtext 语言别名规范化失败")
+	}
+	tokStr := FormatInlineImageToken("assets/abc123.png", 260)
+	if tokStr != "[[img:assets/abc123.png|w=260]]" {
+		t.Fatalf("FormatInlineImageToken = %q", tokStr)
+	}
+	line := "前缀文字 " + tokStr + " 中间 [[img:assets/def456.png]] 后缀"
+	toks := ParseInlineImages(line)
+	if len(toks) != 2 {
+		t.Fatalf("ParseInlineImages 期望 2 个令牌，实际 %d (%+v)", len(toks), toks)
+	}
+	if toks[0].Path != "assets/abc123.png" || toks[0].Width != 260 {
+		t.Fatalf("toks[0] 解析异常: %+v", toks[0])
+	}
+	if toks[1].Path != "assets/def456.png" || toks[1].Width != 0 {
+		t.Fatalf("toks[1] 解析异常: %+v", toks[1])
+	}
+}

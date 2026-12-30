@@ -800,17 +800,17 @@ func TestHeynoteFullShortcutsAndBuffers(t *testing.T) {
 	}
 }
 
-func TestClipboardImageAndMixedPaste(t *testing.T) {
+func TestRichTextInlineImageFlowSelectResizeAndCopy(t *testing.T) {
 	a, sess := openTestSession(t, Options{
 		InitialSampleID: "cjk-ime",
-		DarkTheme:       true,
+		DarkTheme:       false,
 		DisableAutosave: true,
 	})
-	// 构造真实 4x4 RGBA PNG 图片
-	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
-	for y := 0; y < 4; y++ {
-		for x := 0; x < 4; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 50, G: 180, B: 110, A: 255})
+	// 构造真实 240x120 RGBA PNG 图片
+	img := image.NewRGBA(image.Rect(0, 0, 240, 120))
+	for y := 0; y < 120; y++ {
+		for x := 0; x < 240; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 50, G: 168, B: 110, A: 255})
 		}
 	}
 	var pngBuf bytes.Buffer
@@ -819,80 +819,121 @@ func TestClipboardImageAndMixedPaste(t *testing.T) {
 	}
 	a.SetClipboardProvider(fakeTestClipboard{
 		pngBytes: pngBuf.Bytes(),
-		text:     "图文混合说明",
+		text:     "前方文字 ",
 	})
 
-	// 粘贴图文混合内容：保存图片至 assets/ 且保留纯文本编辑，不强制篡改当前块语言
-	if !a.PasteImageOrMixed("图文混合说明") {
+	// 1. 在普通 text 块粘贴图文混合内容：应自动将块语言切换为 richtext（「图文」）
+	if !a.PasteImageOrMixed("前方文字 ") {
 		t.Fatal("PasteImageOrMixed 应返回 true")
 	}
 	curBlk := a.Index().Blocks[a.activeBlock]
-	content := a.Index().BlockContent(curBlk)
-	if !strings.Contains(content, "图文混合说明") || !strings.Contains(content, "![image](assets/") {
-		t.Fatalf("图文混合粘贴内容异常: %q", content)
+	if curBlk.Language != blockengine.LangRichText {
+		t.Fatalf("粘贴图片后应自动切换为 richtext 类型，实际 %q", curBlk.Language)
+	}
+	if !strings.Contains(a.Index().BlockContent(curBlk), "[[img:assets/") {
+		t.Fatalf("块正文应包含内联图片令牌: %q", a.Index().BlockContent(curBlk))
 	}
 
-	// 图片托盘默认必须处于收起状态
-	if a.ShowImageTray() {
-		t.Fatal("图片托盘默认应处于收起状态")
-	}
+	// 在图片后追加同一行文字与下一行文字，验证“图片即文字”整体编排
+	a.Doc().Insert(" 后方文字\n图片下方紧跟的正文行")
+	a.markDocumentChanged()
 
-	// 首帧应自动在图片引用行尾绘制「复制图片」与「预览」两个行内胶囊
 	if err := sess.Frame(); err != nil {
-		t.Fatalf("渲染含图片行内胶囊失败: %v", err)
-	}
-	pills := a.ImagePills()
-	var copyPill, prevPill *ImagePillInfo
-	for i := range pills {
-		switch pills[i].Kind {
-		case ImagePillCopy:
-			copyPill = &pills[i]
-		case ImagePillPreview:
-			prevPill = &pills[i]
-		}
-	}
-	if copyPill == nil || prevPill == nil {
-		t.Fatalf("图片引用行尾应绘制复制图片和预览两个胶囊，实际: %+v", pills)
+		t.Fatalf("首帧渲染内联图片失败: %v", err)
 	}
 
-	// 注入图片剪贴板写入器，验证点击行内「复制图片」胶囊与 ⌘+Shift+C 均能写出真实 PNG 字节
+	// 2. 验证显示投影：图片被投影为单个 PUA rune + Representations 占宽 + 垂直占位行
+	proj := a.ensureProjection()
+	if len(proj.Images) != 1 {
+		t.Fatalf("期望投影出 1 张内联图片，实际 %d", len(proj.Images))
+	}
+	if len(proj.Representations) != 1 || len(proj.Representations[0].Label) < 10 {
+		t.Fatalf("图片应通过 CodeRepresentation 预留水平列宽: %+v", proj.Representations)
+	}
+	if proj.Images[0].SpacerRows <= 0 {
+		t.Fatalf("120px 高图片应预留垂直占位行避免覆盖下方文字: %+v", proj.Images[0])
+	}
+
+	// 3. 验证编辑框内实际渲染出图片矩形，且点击图片进入选中态（含缩放锚点）
+	rendered := a.InlineImages()
+	if len(rendered) != 1 || rendered[0].Rect.Width <= 0 || rendered[0].Rect.Height <= 0 {
+		t.Fatalf("编辑框内未渲染出有效图片矩形: %+v", rendered)
+	}
+	ir := rendered[0].Rect
+	if err := sess.Click(ir.X+ir.Width/2, ir.Y+ir.Height/2); err != nil {
+		t.Fatalf("点击内联图片失败: %v", err)
+	}
+	selImg, ok := a.SelectedImage()
+	if !ok || !selImg.Selected {
+		t.Fatal("点击图片后应进入选中态")
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("渲染选中图片帧失败: %v", err)
+	}
+	selImg, ok = a.SelectedImage()
+	if !ok || selImg.HandleRect.Width <= 0 {
+		t.Fatalf("选中图片应生成右下角缩放锚点热区: %+v", selImg)
+	}
+
+	// 4. 验证拖拽右下角缩放锚点调整图片宽度（单步 Undo 可还原）
+	origWidth := selImg.WidthPx
+	hx := selImg.HandleRect.X + selImg.HandleRect.Width/2
+	hy := selImg.HandleRect.Y + selImg.HandleRect.Height/2
+	if err := sess.Press(hx, hy); err != nil {
+		t.Fatalf("按下缩放锚点失败: %v", err)
+	}
+	if err := sess.Move(hx+80, hy+20); err != nil {
+		t.Fatalf("拖动缩放锚点失败: %v", err)
+	}
+	if err := sess.Release(hx+80, hy+20); err != nil {
+		t.Fatalf("释放缩放锚点失败: %v", err)
+	}
+	resized, ok := a.SelectedImage()
+	if !ok || resized.WidthPx <= origWidth {
+		t.Fatalf("拖拽缩放后宽度应增大: orig=%d after=%+v", origWidth, resized)
+	}
+	if !strings.Contains(a.Doc().String(), "|w=") {
+		t.Fatalf("缩放后文档令牌应持久化新宽度: %q", a.Doc().String())
+	}
+
+	// 5. 验证选中图片后按 ⌘+= / ⌘+- 缩放与 ⌘+Shift+C 复制原图 PNG
+	wBeforeKey := resized.WidthPx
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "="}); !res.Handled {
+		t.Fatal("选中图片时 ⌘+= 应放大图片")
+	}
+	if after, ok := a.SelectedImage(); !ok || after.WidthPx != wBeforeKey+40 {
+		t.Fatalf("⌘+= 后宽度 = %+v, 期望 %d", after, wBeforeKey+40)
+	}
 	var copiedPNG []byte
 	a.SetClipboardImageWriter(func(data []byte) error {
 		copiedPNG = append([]byte(nil), data...)
 		return nil
 	})
-	if err := sess.Click(copyPill.Rect.X+copyPill.Rect.Width/2, copyPill.Rect.Y+copyPill.Rect.Height/2); err != nil {
-		t.Fatalf("点击行内复制图片胶囊失败: %v", err)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "c"}); !res.Handled {
+		t.Fatal("⌘+Shift+C 应复制选中图片原图")
 	}
 	if !bytes.Equal(copiedPNG, pngBuf.Bytes()) {
 		t.Fatalf("复制出的 PNG 字节不匹配: got=%d want=%d", len(copiedPNG), len(pngBuf.Bytes()))
 	}
 
-	// 测试 ⌘+Shift+C 快捷键复制当前行图片
-	copiedPNG = nil
-	a.jumpToImageLine(copyPill.DocLine)
-	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "c"}); !res.Handled {
-		t.Fatal("⌘+Shift+C 应处理复制当前行图片")
+	// 6. 验证原子键盘操作：取消选中后光标位于图片末尾按 ← 一步跨图，按 Backspace 一步删图，Undo 恢复
+	a.ClearSelectedImage()
+	imgSpan := a.ensureProjection().Images[0]
+	a.Doc().SetSelection(text.Range{Start: imgSpan.DocEndRune, End: imgSpan.DocEndRune})
+	a.syncDocumentState()
+	if res := a.onEditorKey(gfx.KeyEvent{Key: gfx.KeyBackspace}); !res.Handled {
+		t.Fatal("图片末尾 Backspace 应整张删除图片")
 	}
-	if !bytes.Equal(copiedPNG, pngBuf.Bytes()) {
-		t.Fatalf("⌘+Shift+C 未写出正确的 PNG 字节: got=%d want=%d", len(copiedPNG), len(pngBuf.Bytes()))
+	if len(a.ensureProjection().Images) != 0 {
+		t.Fatal("Backspace 后应整张删除内联图片")
 	}
-
-	// 测试展开底部图片托盘并渲染缩略图缓存
-	a.SetShowImageTray(true)
-	if err := sess.Frame(); err != nil {
-		t.Fatalf("展开底部图片托盘渲染失败: %v", err)
+	if !a.Doc().Undo() {
+		t.Fatal("Undo 应恢复刚删除的图片")
 	}
-	if len(a.imgCache.items) == 0 {
-		t.Fatal("托盘渲染后图片缓存应包含新粘贴的 PNG 缩略图")
+	a.syncDocumentState()
+	if len(a.ensureProjection().Images) != 1 {
+		t.Fatal("Undo 后应恢复 1 张内联图片")
 	}
-
-	// 测试打开与关闭大图预览弹窗
-	a.OpenImagePreview(copyPill.Path, copyPill.DocLine)
-	if err := sess.Frame(); err != nil {
-		t.Fatalf("渲染图片预览弹窗失败: %v", err)
-	}
-	a.CloseImagePreview()
 }
 
 func TestCmdEnterViaOnShortcutCreatesAndFocusesNewBlock(t *testing.T) {

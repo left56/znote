@@ -11,6 +11,7 @@ const DelimiterPrefix = "∞∞∞"
 const (
 	LangMarkdown   = "markdown"
 	LangText       = "text"
+	LangRichText   = "richtext"
 	LangGo         = "go"
 	LangJavaScript = "javascript"
 	LangTypeScript = "typescript"
@@ -54,10 +55,11 @@ const (
 	DefaultLanguage = LangMarkdown
 )
 
-// SupportedLanguages 返回按界面展示顺序排列的 41 种支持语言列表。
+// SupportedLanguages 返回按界面展示顺序排列的支持语言列表（含图文 richtext 共 42 种）。
 var SupportedLanguages = []string{
 	LangMarkdown,
 	LangText,
+	LangRichText,
 	LangMath,
 	LangJSON,
 	LangJavaScript,
@@ -133,6 +135,8 @@ func NormalizeLanguage(raw string) string {
 	switch s {
 	case "", "plain", "plaintext", "txt", "text":
 		return LangText
+	case "richtext", "text+image", "text+images", "image", "images", "img", "图文":
+		return LangRichText
 	case "go", "golang":
 		return LangGo
 	case "js", "javascript", "node", "mjs", "cjs":

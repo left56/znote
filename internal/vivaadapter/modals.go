@@ -165,14 +165,23 @@ func (a *App) commandPaletteItems() []paletteItem {
 		{title: "URL 解码", action: func() {
 			a.ApplyTextTransform("URL 解码", editorcore.URLDecode)
 		}},
-		{title: "粘贴图片或图文混合内容", action: func() {
+		{title: "粘贴图片（自动切换图文块）", action: func() {
 			clip, _ := a.clipboardRead.Text()
 			if !a.PasteImageOrMixed(clip) {
 				a.statusNotice = "剪贴板中未检测到图片"
 			}
 		}},
-		{title: "复制当前行图片到剪贴板", shortcut: "⌘+⇧+C", action: func() { a.CopyImageAtCaretLine() }},
-		{title: "展开 / 收起图片托盘", shortcut: "⌘+⇧+I", action: func() { a.SetShowImageTray(!a.showImageTray) }},
+		{title: "放大选中图片", shortcut: "⌘+=", action: func() {
+			if info, ok := a.SelectedImage(); ok {
+				a.ResizeSelectedImage(info.WidthPx + 40)
+			}
+		}},
+		{title: "缩小选中图片", shortcut: "⌘+-", action: func() {
+			if info, ok := a.SelectedImage(); ok {
+				a.ResizeSelectedImage(info.WidthPx - 40)
+			}
+		}},
+		{title: "复制选中图片原图到剪贴板", shortcut: "⌘+⇧+C", action: func() { a.CopySelectedImagePNG() }},
 		{title: "删除当前块", shortcut: "⌘+⇧+⌫", action: func() { a.DeleteActiveBlock() }},
 		{title: "跳转到下一个块", shortcut: "⌘+↓", action: func() { a.NavigateBlock(1) }},
 		{title: "跳转到上一个块", shortcut: "⌘+↑", action: func() { a.NavigateBlock(-1) }},

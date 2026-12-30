@@ -120,18 +120,26 @@ type App struct {
 	clipboardWrite func(string) error
 	clipboardRead  ClipboardProvider
 
-	// 图片资源缓存、剪贴板写入、行内复制/预览胶囊、默认收起的图片托盘与预览弹窗
+	// 内联图片缓存、剪贴板读写、选中态与拖拽缩放状态（仅在 richtext 块内生效）
 	imgCache            *imageBitmapCache
 	clipboardWriteImage func([]byte) error
 	copiedImagePath     string
 	copiedImageAt       time.Time
-	imagePills          []imagePillHit
-	imagePillByID       map[gfx.ID]imagePillHit
-	showImageTray       bool
-	imageTrayAllBlocks  bool
-	previewImagePath    string
-	previewImageLine    int
-	previewImageOpen    bool
+	renderedImages      []renderedImageHit
+	renderedImageByID   map[gfx.ID]renderedImageHit
+	imageHandleByID     map[gfx.ID]renderedImageHit
+	imageActions        []imageActionHit
+	imageActionByID     map[gfx.ID]imageActionHit
+	selectedImgStart    int
+	selectedImgEnd      int
+	imgResizeActive     bool
+	imgResizeDocStart   int
+	imgResizeStartX     float32
+	imgResizeStartWidth int
+	imgResizeWidth      int
+	lastCellWidth       float32
+	lastLineHeight      float32
+	lastContentWidth    float32
 
 	// 行内颜色预览色块（Heynote 特色：点击快速复制颜色字面量）
 	colorSwatches   []colorSwatchHit
@@ -285,7 +293,9 @@ func NewApp(opts Options) (*App, error) {
 		clipboardRead:  nativeClipboardProvider{},
 		imgCache:            newImageBitmapCache(),
 		clipboardWriteImage: vivaapp.SetClipboardImage,
-		imagePillByID:       make(map[gfx.ID]imagePillHit),
+		renderedImageByID:   make(map[gfx.ID]renderedImageHit),
+		imageHandleByID:     make(map[gfx.ID]renderedImageHit),
+		imageActionByID:     make(map[gfx.ID]imageActionHit),
 		colorSwatchByID:     make(map[gfx.ID]colorSwatchHit),
 		defaultLanguage:     defaultLang,
 		fontSize:            fontSize,
@@ -366,11 +376,31 @@ func (a *App) Code() *components.CodeEditor { return &a.code }
 // Snapshot 返回当前编辑器展示快照指针（供测试核查同步状态）。
 func (a *App) Snapshot() *components.CodeEditorSnapshot { return &a.snapshot }
 
-// drawEditor 将 text.Editor 的最新状态映射为无空行显示投影后交由 components.CodeEditor 绘制。
+// drawEditor 将 text.Editor 的最新状态映射为无空行显示投影（含 richtext 原子内联图片）后交由 components.CodeEditor 绘制。
 func (a *App) drawEditor(d *ui.DrawContext) {
-	proj := a.ensureProjection()
 	snapshot := a.snapshot
+	size := snapshot.FontSize
+	if size <= 0 {
+		size = d.Theme.Metrics.FontSizeM
+	}
+	if d.Canvas != nil {
+		cw, ch := d.Canvas.MonoCellSize(size, snapshot.MonoFace)
+		if cw > 0 && ch > 0 {
+			a.lastCellWidth = cw
+			a.lastLineHeight = max(ch, float32(int(size*1.5+0.5)))
+		}
+	}
+	barW := float32(0)
+	if !snapshot.ScrollbarID.IsZero() {
+		barW = 12
+	}
+	inset := d.Theme.Metrics.TextInsetX()
+	if avail := d.Rect.Width - a.decorations.GutterWidth - inset - barW - 12; avail > 80 {
+		a.lastContentWidth = avail
+	}
+	proj := a.ensureProjection()
 	snapshot.Value = proj.Text
+	snapshot.Representations = proj.Representations
 	snapshot.Caret = proj.DocByteToDisp(a.doc.ByteOffset(a.doc.Caret()))
 	selection := a.doc.Selection()
 	snapshot.SelectionStart = proj.DocByteToDisp(a.doc.ByteOffset(selection.Start))
@@ -514,12 +544,18 @@ func (a *App) evalMathBlock(b blockengine.Block) []mathblock.LineResult {
 }
 
 func (a *App) routeEditorPointer(event gfx.PointerEvent) gfx.EventResult {
+	if a.imgResizeActive {
+		return a.onEditorPointer(event)
+	}
 	if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonPrimary {
 		if res := a.handleOverlayButtonHit(event); res.Handled {
 			return res
 		}
 	}
 	if result := a.code.Pointer(event); result.Handled {
+		if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonPrimary {
+			a.ClearSelectedImage()
+		}
 		return result
 	}
 	return a.onEditorPointer(event)
@@ -1769,8 +1805,11 @@ func (a *App) View() {
 	a.editorFocused = false
 	a.mathPills = a.mathPills[:0]
 	clear(a.mathPillByID)
-	a.imagePills = a.imagePills[:0]
-	clear(a.imagePillByID)
+	a.renderedImages = a.renderedImages[:0]
+	clear(a.renderedImageByID)
+	clear(a.imageHandleByID)
+	a.imageActions = a.imageActions[:0]
+	clear(a.imageActionByID)
 	a.colorSwatches = a.colorSwatches[:0]
 	clear(a.colorSwatchByID)
 
@@ -1790,10 +1829,6 @@ func (a *App) View() {
 					a.snapshot.ShowCaret = true
 					codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
 				})
-				if a.showImageTray {
-					ui.Divider()
-					a.renderImageTray()
-				}
 			})
 
 			if a.showDiagnostics {
@@ -1812,7 +1847,6 @@ func (a *App) View() {
 	if a.showFind {
 		a.renderFloatingFindOverlay()
 	}
-	a.renderImagePreviewModal()
 	a.renderActiveModal()
 	a.lastFrameMs = float64(time.Since(frameStart).Microseconds()) / 1000.0
 }
@@ -2302,14 +2336,6 @@ func (a *App) renderStatusBar() {
 			ui.Text(langName).FontSize(11).Color(fg)
 		})
 
-		imgCount := len(a.CollectImageRefs(true))
-		imgTip := "展开 / 收起图片托盘 (⌘⇧I)"
-		if imgCount > 0 {
-			imgTip = fmt.Sprintf("图片托盘 (%d 张) (⌘⇧I)", imgCount)
-		}
-		if statusIconButton(iconImage, "切换图片托盘", imgTip, a.showImageTray, fg, hoverBg).Clicked() {
-			a.SetShowImageTray(!a.showImageTray)
-		}
 		if statusIconButton(iconFormat, "格式化当前块", "格式化当前块 (⌥⇧F)", false, fg, hoverBg).Clicked() {
 			a.FormatActiveBlock()
 		}

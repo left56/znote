@@ -1,6 +1,7 @@
 package vivaadapter
 
 import (
+	"math"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -12,6 +13,58 @@ import (
 	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/window"
 )
+
+const (
+	puaImageBase = rune(0xE000)
+	puaImageMax  = rune(0xF8FF)
+)
+
+type projSegKind uint8
+
+const (
+	segText projSegKind = iota
+	segImage
+	segSpacer
+)
+
+type projSeg struct {
+	Kind          projSegKind
+	DocStart      int
+	DocEnd        int
+	DocStartRune  int
+	DocEndRune    int
+	DispStart     int
+	DispEnd       int
+	DispStartRune int
+	DispEndRune   int
+}
+
+// inlineImageSpan 记录单张内联图片在原始文档与显示投影中的完整几何与偏移信息。
+type inlineImageSpan struct {
+	Index      int
+	BlockIndex int
+	DocLine    int
+	DispLine   int
+	PUARune    rune
+
+	DocStart      int
+	DocEnd        int
+	DocStartRune  int
+	DocEndRune    int
+	DispStart     int
+	DispEnd       int
+	DispStartRune int
+	DispEndRune   int
+
+	Path       string
+	OrigW      int
+	OrigH      int
+	WidthPx    int
+	DispW      float32
+	DispH      float32
+	Cols       int
+	SpacerRows int
+}
 
 // displayBlock 描述单个块在原始文档（a.doc）与无空行显示投影（proj.Text）之间的双向映射。
 type displayBlock struct {
@@ -33,19 +86,75 @@ type displayBlock struct {
 	DispEndRune   int
 }
 
-// displayProjection 是去除所有 ∞∞∞<lang>\n 分隔符行后的连续显示文本投影层。
-// 块 i 的第 1 行紧贴块 i-1 末行，中间仅由单个 '\n' 分隔，彻底消除块首多余空行，
-// 同时保持 a.doc（*text.Editor）作为唯一真实文档模型与撤销栈来源。
+// displayProjection 是去除所有 ∞∞∞<lang>\n 分隔符行、并将 richtext 块内 [[img:...]]
+// 令牌投影为原子 PUA 字符 + 垂直占位行的连续显示投影层。
 type displayProjection struct {
 	SourceText string
 	Text       string
 	LineStarts []int
 	Blocks     []displayBlock
 	TotalRunes int
+
+	// Segs 保存全部投影分段（含 segSpacer），RealSegs 仅保存非占位分段用于 O(log S) doc->disp 映射。
+	Segs     []projSeg
+	RealSegs []projSeg
+
+	// 内联图片（仅在 richtext 块内生成，其余语言零开销）。
+	Images          []inlineImageSpan
+	Representations []components.CodeRepresentation
+	RepCols         map[rune]int
+	SpacerLines     map[int]bool
+	DispLineLogical []int // 每个 dispLine 对应的块内 1-based 逻辑行号；占位行为 0
+	DispLineDocLine []int // 每个 dispLine 对应的原始文档 0-based docLine
+
+	// 布局与拖拽缩放失效签名
+	CellWidth        float32
+	LineHeight       float32
+	MaxContentW      float32
+	ResizeTokenStart int
+	ResizeWidth      int
 }
 
-// buildDisplayProjection 基于当前文档与块索引构建无分隔符空行的显示投影。
-func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex) *displayProjection {
+type projLayoutOpts struct {
+	cellWidth        float32
+	lineHeight       float32
+	maxContentW      float32
+	resizeTokenStart int
+	resizeWidth      int
+	imageDims        func(path string) (w, h int, ok bool)
+}
+
+func defaultProjLayoutOpts() projLayoutOpts {
+	return projLayoutOpts{
+		cellWidth:        8.4,
+		lineHeight:       21,
+		maxContentW:      860,
+		resizeTokenStart: -1,
+	}
+}
+
+func (p *displayProjection) matchesLayout(opts projLayoutOpts) bool {
+	if p == nil {
+		return false
+	}
+	return math.Abs(float64(p.CellWidth-opts.cellWidth)) < 0.05 &&
+		math.Abs(float64(p.LineHeight-opts.lineHeight)) < 0.05 &&
+		math.Abs(float64(p.MaxContentW-opts.maxContentW)) < 1.0 &&
+		p.ResizeTokenStart == opts.resizeTokenStart &&
+		p.ResizeWidth == opts.resizeWidth
+}
+
+// buildDisplayProjection 基于当前文档、块索引与布局参数构建无分隔符空行且支持原子内联图片的显示投影。
+func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, opts projLayoutOpts) *displayProjection {
+	if opts.cellWidth <= 0 {
+		opts.cellWidth = 8.4
+	}
+	if opts.lineHeight <= 0 {
+		opts.lineHeight = 21
+	}
+	if opts.maxContentW <= 0 {
+		opts.maxContentW = 860
+	}
 	src := ""
 	if doc != nil {
 		src = doc.String()
@@ -53,11 +162,37 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex) *d
 	if idx == nil || len(idx.Blocks) == 0 {
 		totalRunes := utf8.RuneCountInString(src)
 		lineStarts := buildDispLineStarts(src)
+		logical := make([]int, len(lineStarts))
+		docLines := make([]int, len(lineStarts))
+		for i := range lineStarts {
+			logical[i] = i + 1
+			docLines[i] = i
+		}
+		seg := projSeg{
+			Kind:          segText,
+			DocStart:      0,
+			DocEnd:        len(src),
+			DocStartRune:  0,
+			DocEndRune:    totalRunes,
+			DispStart:     0,
+			DispEnd:       len(src),
+			DispStartRune: 0,
+			DispEndRune:   totalRunes,
+		}
 		return &displayProjection{
-			SourceText: src,
-			Text:       src,
-			LineStarts: lineStarts,
-			TotalRunes: totalRunes,
+			SourceText:       src,
+			Text:             src,
+			LineStarts:       lineStarts,
+			TotalRunes:       totalRunes,
+			Segs:             []projSeg{seg},
+			RealSegs:         []projSeg{seg},
+			DispLineLogical:  logical,
+			DispLineDocLine:  docLines,
+			CellWidth:        opts.cellWidth,
+			LineHeight:       opts.lineHeight,
+			MaxContentW:      opts.maxContentW,
+			ResizeTokenStart: opts.resizeTokenStart,
+			ResizeWidth:      opts.resizeWidth,
 			Blocks: []displayBlock{{
 				Index:         0,
 				Language:      blockengine.DefaultLanguage,
@@ -80,9 +215,32 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex) *d
 	var b strings.Builder
 	b.Grow(len(idx.Text))
 	blocks := make([]displayBlock, 0, len(idx.Blocks))
+	segs := make([]projSeg, 0, len(idx.Blocks)*2)
+	realSegs := make([]projSeg, 0, len(idx.Blocks)*2)
+	var images []inlineImageSpan
+	var reps []components.CodeRepresentation
+	var repCols map[rune]int
+	var spacerLines map[int]bool
+	dispLineLogical := make([]int, 0, max(1, len(idx.LineStarts)))
+	dispLineDocLine := make([]int, 0, max(1, len(idx.LineStarts)))
+
 	dispByte := 0
 	dispRune := 0
 	dispLine := 0
+
+	appendSeg := func(s projSeg) {
+		segs = append(segs, s)
+		if s.Kind != segSpacer {
+			realSegs = append(realSegs, s)
+		}
+	}
+
+	docRuneAt := func(byteOff int) int {
+		if doc != nil {
+			return doc.RuneIndex(byteOff)
+		}
+		return utf8.RuneCountInString(idx.Text[:clampInt(byteOff, 0, len(idx.Text))])
+	}
 
 	for i, blk := range idx.Blocks {
 		if i > 0 {
@@ -94,22 +252,284 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex) *d
 		cs := clampInt(blk.ContentStart, 0, len(idx.Text))
 		ce := clampInt(blk.ContentEnd, cs, len(idx.Text))
 		raw := idx.Text[cs:ce]
-		rawRunes := utf8.RuneCountInString(raw)
-		lineSpan := blk.EndLine - blk.ContentStartLine
-		if lineSpan < 0 {
-			lineSpan = strings.Count(raw, "\n")
-		}
-		docStartRune := 0
-		docEndRune := 0
-		if doc != nil {
-			docStartRune = doc.RuneIndex(cs)
-			docEndRune = doc.RuneIndex(ce)
+		docStartRune := docRuneAt(cs)
+		docEndRune := docRuneAt(ce)
+		blkDispStart := dispByte
+		blkDispRuneStart := dispRune
+		blkDispLineStart := dispLine
+
+		if blk.Language != blockengine.LangRichText || !blockengine.ContainsInlineImage(raw) {
+			rawRunes := docEndRune - docStartRune
+			lineSpan := blk.EndLine - blk.ContentStartLine
+			if lineSpan < 0 {
+				lineSpan = strings.Count(raw, "\n")
+			}
+			b.WriteString(raw)
+			if len(raw) > 0 {
+				appendSeg(projSeg{
+					Kind:          segText,
+					DocStart:      cs,
+					DocEnd:        ce,
+					DocStartRune:  docStartRune,
+					DocEndRune:    docEndRune,
+					DispStart:     dispByte,
+					DispEnd:       dispByte + len(raw),
+					DispStartRune: dispRune,
+					DispEndRune:   dispRune + rawRunes,
+				})
+			} else {
+				appendSeg(projSeg{
+					Kind:          segText,
+					DocStart:      cs,
+					DocEnd:        ce,
+					DocStartRune:  docStartRune,
+					DocEndRune:    docEndRune,
+					DispStart:     dispByte,
+					DispEnd:       dispByte,
+					DispStartRune: dispRune,
+					DispEndRune:   dispRune,
+				})
+			}
+			for li := 0; li <= lineSpan; li++ {
+				dispLineLogical = append(dispLineLogical, li+1)
+				dispLineDocLine = append(dispLineDocLine, blk.ContentStartLine+li)
+			}
+			dispByte += len(raw)
+			dispRune += rawRunes
+			dispLine += lineSpan
 		} else {
-			docStartRune = utf8.RuneCountInString(idx.Text[:cs])
-			docEndRune = docStartRune + rawRunes
+			// richtext 块且包含 [[img:...]]：逐行扫描并展开为原子 PUA 字符 + 垂直占位行
+			lines := strings.Split(raw, "\n")
+			docOff := cs
+			docR := docStartRune
+			for li, line := range lines {
+				if li > 0 {
+					b.WriteByte('\n')
+					appendSeg(projSeg{
+						Kind:          segText,
+						DocStart:      docOff,
+						DocEnd:        docOff + 1,
+						DocStartRune:  docR,
+						DocEndRune:    docR + 1,
+						DispStart:     dispByte,
+						DispEnd:       dispByte + 1,
+						DispStartRune: dispRune,
+						DispEndRune:   dispRune + 1,
+					})
+					docOff++
+					docR++
+					dispByte++
+					dispRune++
+					dispLine++
+				}
+				docLine := blk.ContentStartLine + li
+				dispLineLogical = append(dispLineLogical, li+1)
+				dispLineDocLine = append(dispLineDocLine, docLine)
+
+				toks := blockengine.ParseInlineImages(line)
+				if len(toks) == 0 {
+					lr := utf8.RuneCountInString(line)
+					b.WriteString(line)
+					appendSeg(projSeg{
+						Kind:          segText,
+						DocStart:      docOff,
+						DocEnd:        docOff + len(line),
+						DocStartRune:  docR,
+						DocEndRune:    docR + lr,
+						DispStart:     dispByte,
+						DispEnd:       dispByte + len(line),
+						DispStartRune: dispRune,
+						DispEndRune:   dispRune + lr,
+					})
+					docOff += len(line)
+					docR += lr
+					dispByte += len(line)
+					dispRune += lr
+					continue
+				}
+
+				// 该逻辑行含 1 张或多张内联图片
+				cursor := 0
+				lineImgStartIdx := len(images)
+				maxLineDispH := opts.lineHeight
+
+				for _, tok := range toks {
+					if tok.Start > cursor {
+						chunk := line[cursor:tok.Start]
+						cr := utf8.RuneCountInString(chunk)
+						b.WriteString(chunk)
+						appendSeg(projSeg{
+							Kind:          segText,
+							DocStart:      docOff,
+							DocEnd:        docOff + len(chunk),
+							DocStartRune:  docR,
+							DocEndRune:    docR + cr,
+							DispStart:     dispByte,
+							DispEnd:       dispByte + len(chunk),
+							DispStartRune: dispRune,
+							DispEndRune:   dispRune + cr,
+						})
+						docOff += len(chunk)
+						docR += cr
+						dispByte += len(chunk)
+						dispRune += cr
+					}
+
+					rawTok := line[tok.Start:tok.End]
+					tr := utf8.RuneCountInString(rawTok)
+					pua := puaImageBase + rune(len(images))
+					if pua > puaImageMax {
+						// 超出 PUA 容量兜底为普通文本
+						b.WriteString(rawTok)
+						appendSeg(projSeg{
+							Kind:          segText,
+							DocStart:      docOff,
+							DocEnd:        docOff + len(rawTok),
+							DocStartRune:  docR,
+							DocEndRune:    docR + tr,
+							DispStart:     dispByte,
+							DispEnd:       dispByte + len(rawTok),
+							DispStartRune: dispRune,
+							DispEndRune:   dispRune + tr,
+						})
+						docOff += len(rawTok)
+						docR += tr
+						dispByte += len(rawTok)
+						dispRune += tr
+						cursor = tok.End
+						continue
+					}
+
+					origW, origH := 240, 120
+					if opts.imageDims != nil {
+						if w, h, ok := opts.imageDims(tok.Path); ok && w > 0 && h > 0 {
+							origW, origH = w, h
+						}
+					}
+					widthPx := tok.Width
+					if opts.resizeTokenStart == docOff && opts.resizeWidth > 0 {
+						widthPx = opts.resizeWidth
+					}
+					if widthPx <= 0 {
+						widthPx = clampInt(origW, 120, 320)
+					}
+					maxW := max(80, int(opts.maxContentW-24))
+					widthPx = clampInt(widthPx, 48, min(680, maxW))
+					dispW := float32(widthPx)
+					dispH := max(opts.lineHeight, float32(math.Round(float64(dispW)*float64(origH)/float64(max(1, origW)))))
+					cols := max(2, int(math.Ceil(float64(dispW)/float64(opts.cellWidth))))
+					if dispH > maxLineDispH {
+						maxLineDispH = dispH
+					}
+
+					var puaBuf [utf8.UTFMax]byte
+					puaLen := utf8.EncodeRune(puaBuf[:], pua)
+					b.Write(puaBuf[:puaLen])
+
+					appendSeg(projSeg{
+						Kind:          segImage,
+						DocStart:      docOff,
+						DocEnd:        docOff + len(rawTok),
+						DocStartRune:  docR,
+						DocEndRune:    docR + tr,
+						DispStart:     dispByte,
+						DispEnd:       dispByte + puaLen,
+						DispStartRune: dispRune,
+						DispEndRune:   dispRune + 1,
+					})
+					if repCols == nil {
+						repCols = make(map[rune]int)
+					}
+					repCols[pua] = cols
+					reps = append(reps, components.CodeRepresentation{
+						Character: pua,
+						Label:     strings.Repeat(" ", cols),
+						Blob:      false,
+					})
+					images = append(images, inlineImageSpan{
+						Index:         len(images),
+						BlockIndex:    i,
+						DocLine:       docLine,
+						DispLine:      dispLine,
+						PUARune:       pua,
+						DocStart:      docOff,
+						DocEnd:        docOff + len(rawTok),
+						DocStartRune:  docR,
+						DocEndRune:    docR + tr,
+						DispStart:     dispByte,
+						DispEnd:       dispByte + puaLen,
+						DispStartRune: dispRune,
+						DispEndRune:   dispRune + 1,
+						Path:          tok.Path,
+						OrigW:         origW,
+						OrigH:         origH,
+						WidthPx:       widthPx,
+						DispW:         dispW,
+						DispH:         dispH,
+						Cols:          cols,
+					})
+
+					docOff += len(rawTok)
+					docR += tr
+					dispByte += puaLen
+					dispRune++
+					cursor = tok.End
+				}
+
+				if cursor < len(line) {
+					tail := line[cursor:]
+					tr := utf8.RuneCountInString(tail)
+					b.WriteString(tail)
+					appendSeg(projSeg{
+						Kind:          segText,
+						DocStart:      docOff,
+						DocEnd:        docOff + len(tail),
+						DocStartRune:  docR,
+						DocEndRune:    docR + tr,
+						DispStart:     dispByte,
+						DispEnd:       dispByte + len(tail),
+						DispStartRune: dispRune,
+						DispEndRune:   dispRune + tr,
+					})
+					docOff += len(tail)
+					docR += tr
+					dispByte += len(tail)
+					dispRune += tr
+				}
+
+				// 为该行图片在下方预留垂直占位空行（保证图片不压住下一行文字）
+				spacerRows := max(0, int(math.Ceil(float64(maxLineDispH+6)/float64(opts.lineHeight)))-1)
+				for idxImg := lineImgStartIdx; idxImg < len(images); idxImg++ {
+					images[idxImg].SpacerRows = spacerRows
+				}
+				if spacerRows > 0 {
+					if spacerLines == nil {
+						spacerLines = make(map[int]bool)
+					}
+					for s := 0; s < spacerRows; s++ {
+						b.WriteByte('\n')
+						appendSeg(projSeg{
+							Kind:          segSpacer,
+							DocStart:      docOff,
+							DocEnd:        docOff,
+							DocStartRune:  docR,
+							DocEndRune:    docR,
+							DispStart:     dispByte,
+							DispEnd:       dispByte + 1,
+							DispStartRune: dispRune,
+							DispEndRune:   dispRune + 1,
+						})
+						dispByte++
+						dispRune++
+						dispLine++
+						spacerLines[dispLine] = true
+						dispLineLogical = append(dispLineLogical, 0)
+						dispLineDocLine = append(dispLineDocLine, docLine)
+					}
+				}
+			}
 		}
 
-		b.WriteString(raw)
 		blocks = append(blocks, displayBlock{
 			Index:         i,
 			Language:      blk.Language,
@@ -119,25 +539,35 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex) *d
 			DocEndLine:    blk.EndLine,
 			DocStartRune:  docStartRune,
 			DocEndRune:    docEndRune,
-			DispStart:     dispByte,
-			DispEnd:       dispByte + len(raw),
-			DispStartLine: dispLine,
-			DispEndLine:   dispLine + lineSpan,
-			DispStartRune: dispRune,
-			DispEndRune:   dispRune + rawRunes,
+			DispStart:     blkDispStart,
+			DispEnd:       dispByte,
+			DispStartLine: blkDispLineStart,
+			DispEndLine:   dispLine,
+			DispStartRune: blkDispRuneStart,
+			DispEndRune:   dispRune,
 		})
-		dispByte += len(raw)
-		dispRune += rawRunes
-		dispLine += lineSpan
 	}
 
 	dispText := b.String()
 	return &displayProjection{
-		SourceText: src,
-		Text:       dispText,
-		LineStarts: buildDispLineStarts(dispText),
-		Blocks:     blocks,
-		TotalRunes: dispRune,
+		SourceText:       src,
+		Text:             dispText,
+		LineStarts:       buildDispLineStarts(dispText),
+		Blocks:           blocks,
+		TotalRunes:       dispRune,
+		Segs:             segs,
+		RealSegs:         realSegs,
+		Images:           images,
+		Representations:  reps,
+		RepCols:          repCols,
+		SpacerLines:      spacerLines,
+		DispLineLogical:  dispLineLogical,
+		DispLineDocLine:  dispLineDocLine,
+		CellWidth:        opts.cellWidth,
+		LineHeight:       opts.lineHeight,
+		MaxContentW:      opts.maxContentW,
+		ResizeTokenStart: opts.resizeTokenStart,
+		ResizeWidth:      opts.resizeWidth,
 	}
 }
 
@@ -164,84 +594,111 @@ func clampInt(v, lo, hi int) int {
 }
 
 // DocByteToDisp 将原始文档字节偏移映射为显示投影字节偏移。
-// 若 docByte 落在隐藏的 ∞∞∞<lang>\n 分隔符行内，吸附至该块正文首字节。
+// 跳过隐藏分隔符行（吸附到正文首字节），并跳过垂直占位行（保持在逻辑行末尾）。
 func (p *displayProjection) DocByteToDisp(docByte int) int {
-	if p == nil || len(p.Blocks) == 0 {
+	if p == nil || len(p.RealSegs) == 0 {
 		return 0
 	}
 	docByte = clampInt(docByte, 0, len(p.SourceText))
-	// 二分查找第一个 DocEnd >= docByte 的块
-	i := sort.Search(len(p.Blocks), func(i int) bool {
-		return p.Blocks[i].DocEnd >= docByte
+	i := sort.Search(len(p.RealSegs), func(i int) bool {
+		return p.RealSegs[i].DocEnd >= docByte
 	})
-	if i >= len(p.Blocks) {
+	if i >= len(p.RealSegs) {
 		return len(p.Text)
 	}
-	pb := p.Blocks[i]
-	if docByte <= pb.DocStart {
-		return pb.DispStart
+	seg := p.RealSegs[i]
+	if docByte <= seg.DocStart {
+		return seg.DispStart
 	}
-	return pb.DispStart + (docByte - pb.DocStart)
+	if seg.Kind == segImage {
+		if docByte >= seg.DocEnd {
+			return seg.DispEnd
+		}
+		return seg.DispStart
+	}
+	return seg.DispStart + (docByte - seg.DocStart)
 }
 
 // DispByteToDoc 将显示投影字节偏移映射回原始文档字节偏移。
 func (p *displayProjection) DispByteToDoc(dispByte int) int {
-	if p == nil || len(p.Blocks) == 0 {
+	if p == nil || len(p.Segs) == 0 {
 		return 0
 	}
 	dispByte = clampInt(dispByte, 0, len(p.Text))
-	i := sort.Search(len(p.Blocks), func(i int) bool {
-		return p.Blocks[i].DispEnd >= dispByte
+	i := sort.Search(len(p.Segs), func(i int) bool {
+		return p.Segs[i].DispEnd >= dispByte
 	})
-	if i >= len(p.Blocks) {
+	if i >= len(p.Segs) {
 		return len(p.SourceText)
 	}
-	pb := p.Blocks[i]
-	if dispByte <= pb.DispStart {
-		return pb.DocStart
+	seg := p.Segs[i]
+	switch seg.Kind {
+	case segSpacer:
+		return seg.DocEnd
+	case segImage:
+		if dispByte >= seg.DispEnd {
+			return seg.DocEnd
+		}
+		return seg.DocStart
+	default:
+		if dispByte <= seg.DispStart {
+			return seg.DocStart
+		}
+		return seg.DocStart + (dispByte - seg.DispStart)
 	}
-	return pb.DocStart + (dispByte - pb.DispStart)
 }
 
 // DocRuneToDisp 将原始文档 rune 下标映射为显示投影 rune 下标。
 func (p *displayProjection) DocRuneToDisp(docRune int) int {
-	if p == nil || len(p.Blocks) == 0 {
+	if p == nil || len(p.RealSegs) == 0 || docRune < 0 {
 		return 0
 	}
-	if docRune < 0 {
-		return 0
-	}
-	i := sort.Search(len(p.Blocks), func(i int) bool {
-		return p.Blocks[i].DocEndRune >= docRune
+	i := sort.Search(len(p.RealSegs), func(i int) bool {
+		return p.RealSegs[i].DocEndRune >= docRune
 	})
-	if i >= len(p.Blocks) {
+	if i >= len(p.RealSegs) {
 		return p.TotalRunes
 	}
-	pb := p.Blocks[i]
-	if docRune <= pb.DocStartRune {
-		return pb.DispStartRune
+	seg := p.RealSegs[i]
+	if docRune <= seg.DocStartRune {
+		return seg.DispStartRune
 	}
-	return pb.DispStartRune + (docRune - pb.DocStartRune)
+	if seg.Kind == segImage {
+		if docRune >= seg.DocEndRune {
+			return seg.DispEndRune
+		}
+		return seg.DispStartRune
+	}
+	return seg.DispStartRune + (docRune - seg.DocStartRune)
 }
 
 // DispRuneToDoc 将显示投影 rune 下标映射回原始文档 rune 下标。
 func (p *displayProjection) DispRuneToDoc(dispRune int) int {
-	if p == nil || len(p.Blocks) == 0 {
+	if p == nil || len(p.Segs) == 0 {
 		return 0
 	}
 	dispRune = clampInt(dispRune, 0, p.TotalRunes)
-	i := sort.Search(len(p.Blocks), func(i int) bool {
-		return p.Blocks[i].DispEndRune >= dispRune
+	i := sort.Search(len(p.Segs), func(i int) bool {
+		return p.Segs[i].DispEndRune >= dispRune
 	})
-	if i >= len(p.Blocks) {
-		last := p.Blocks[len(p.Blocks)-1]
-		return last.DocEndRune
+	if i >= len(p.Segs) {
+		return p.Segs[len(p.Segs)-1].DocEndRune
 	}
-	pb := p.Blocks[i]
-	if dispRune <= pb.DispStartRune {
-		return pb.DocStartRune
+	seg := p.Segs[i]
+	switch seg.Kind {
+	case segSpacer:
+		return seg.DocEndRune
+	case segImage:
+		if dispRune >= seg.DispEndRune {
+			return seg.DocEndRune
+		}
+		return seg.DocStartRune
+	default:
+		if dispRune <= seg.DispStartRune {
+			return seg.DispStartRune
+		}
+		return seg.DocStartRune + (dispRune - seg.DispStartRune)
 	}
-	return pb.DocStartRune + (dispRune - pb.DispStartRune)
 }
 
 // DispUTF16ToDispRune 将显示投影上的 UTF-16 码元偏移换算为 display rune 下标（正确处理代理对）。
@@ -316,7 +773,96 @@ func (p *displayProjection) LineSlice(dispLine int) string {
 	return p.Text[ls:le]
 }
 
-// ensureProjection 返回与当前 a.doc 内容严格同步的缓存 displayProjection。
+// displayCellsUpTo 计算第 dispLine 行内从行首到 targetDispByte 的精确等宽列数（支持中文双宽、Tab 与内联图片宽度）。
+func (p *displayProjection) displayCellsUpTo(dispLine, targetDispByte, tabWidth int) int {
+	if p == nil || dispLine < 0 || dispLine >= len(p.LineStarts) {
+		return 0
+	}
+	if tabWidth <= 0 {
+		tabWidth = 4
+	}
+	ls := p.LineStarts[dispLine]
+	end := clampInt(targetDispByte, ls, len(p.Text))
+	col := 0
+	for _, r := range p.Text[ls:end] {
+		if r == '\t' {
+			col += tabWidth - (col % tabWidth)
+			continue
+		}
+		if p.RepCols != nil {
+			if w, ok := p.RepCols[r]; ok {
+				col += w
+				continue
+			}
+		}
+		col += text.CellWidth(r)
+	}
+	return col
+}
+
+// ImageAtDocStart 查找起始字节恰好等于 docByte 的内联图片。
+func (p *displayProjection) ImageAtDocStart(docByte int) (inlineImageSpan, bool) {
+	if p == nil {
+		return inlineImageSpan{}, false
+	}
+	for _, img := range p.Images {
+		if img.DocStart == docByte {
+			return img, true
+		}
+	}
+	return inlineImageSpan{}, false
+}
+
+// ImageAtDocEnd 查找结束字节恰好等于 docByte 的内联图片。
+func (p *displayProjection) ImageAtDocEnd(docByte int) (inlineImageSpan, bool) {
+	if p == nil {
+		return inlineImageSpan{}, false
+	}
+	for _, img := range p.Images {
+		if img.DocEnd == docByte {
+			return img, true
+		}
+	}
+	return inlineImageSpan{}, false
+}
+
+// ImageCoveringDocSpan 查找恰好覆盖 [startB, endB] 的单张内联图片。
+func (p *displayProjection) ImageCoveringDocSpan(startB, endB int) (inlineImageSpan, bool) {
+	if p == nil || startB >= endB {
+		return inlineImageSpan{}, false
+	}
+	for _, img := range p.Images {
+		if img.DocStart == startB && img.DocEnd == endB {
+			return img, true
+		}
+	}
+	return inlineImageSpan{}, false
+}
+
+func (a *App) currentProjLayoutOpts() projLayoutOpts {
+	opts := defaultProjLayoutOpts()
+	if a.lastCellWidth > 0 {
+		opts.cellWidth = a.lastCellWidth
+	}
+	if a.lastLineHeight > 0 {
+		opts.lineHeight = a.lastLineHeight
+	}
+	if a.lastContentWidth > 0 {
+		opts.maxContentW = a.lastContentWidth
+	}
+	if a.imgResizeActive {
+		opts.resizeTokenStart = a.imgResizeDocStart
+		opts.resizeWidth = a.imgResizeWidth
+	}
+	if a.imgCache != nil {
+		opts.imageDims = func(path string) (int, int, bool) {
+			return a.imgCache.dimensions(a, path)
+		}
+	}
+	return opts
+}
+
+// ensureProjection 返回与当前 a.doc 内容及排版/缩放参数严格同步的缓存 displayProjection。
 func (a *App) ensureProjection() *displayProjection {
 	val := a.doc.String()
 	if a.index == nil || a.index.Text != val {
@@ -324,8 +870,9 @@ func (a *App) ensureProjection() *displayProjection {
 		a.lastText = val
 		a.proj = nil
 	}
-	if a.proj == nil || a.proj.SourceText != val {
-		a.proj = buildDisplayProjection(a.doc, a.index)
+	opts := a.currentProjLayoutOpts()
+	if a.proj == nil || a.proj.SourceText != val || !a.proj.matchesLayout(opts) {
+		a.proj = buildDisplayProjection(a.doc, a.index, opts)
 	}
 	return a.proj
 }

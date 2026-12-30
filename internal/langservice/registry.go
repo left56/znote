@@ -25,6 +25,12 @@ var specs = map[string]LanguageSpec{
 		ShortName:   "TXT",
 		CodeOptions: editorcore.CodeOptions{TabWidth: 4, AutoIndent: true},
 	},
+	blockengine.LangRichText: {
+		ID:          blockengine.LangRichText,
+		DisplayName: "图文",
+		ShortName:   "IMG",
+		CodeOptions: editorcore.CodeOptions{TabWidth: 4, AutoIndent: true},
+	},
 	blockengine.LangMarkdown: {
 		ID:          blockengine.LangMarkdown,
 		DisplayName: "Markdown",
@@ -269,6 +275,7 @@ var specs = map[string]LanguageSpec{
 
 var langAliases = map[string][]string{
 	blockengine.LangText:       {"plain", "plaintext", "txt"},
+	blockengine.LangRichText:   {"richtext", "text", "image", "images", "img", "plain", "图文"},
 	blockengine.LangMarkdown:   {"md"},
 	blockengine.LangMath:       {"calc", "calculator"},
 	blockengine.LangGo:         {"golang"},

@@ -164,12 +164,12 @@ func TestExtended41LanguagesHighlightDetectFormatAndAliases(t *testing.T) {
 				line = `# title`
 			case blockengine.LangShell:
 				line = `export A=1`
-			case blockengine.LangText:
+			case blockengine.LangText, blockengine.LangRichText:
 				line = `plain text`
 			}
 		}
 		buf = HighlightLine(lang, line, buf)
-		if lang != blockengine.LangText && len(buf) == 0 {
+		if lang != blockengine.LangText && lang != blockengine.LangRichText && len(buf) == 0 {
 			t.Errorf("扩展语言 %s 未输出高亮 Token (line=%q)", lang, line)
 		}
 		prevEnd := 0
@@ -214,6 +214,12 @@ func TestExtended41LanguagesHighlightDetectFormatAndAliases(t *testing.T) {
 	// 别名模糊检索与 JSON 压缩
 	if !MatchesQuery(blockengine.LangPython, "py") || !MatchesQuery(blockengine.LangRust, "rs") || !MatchesQuery(blockengine.LangCPP, "c++") || !MatchesQuery(blockengine.LangCSharp, "c#") {
 		t.Fatal("MatchesQuery 别名检索失败")
+	}
+	if !MatchesQuery(blockengine.LangRichText, "图文") || !MatchesQuery(blockengine.LangRichText, "img") || !MatchesQuery(blockengine.LangRichText, "richtext") {
+		t.Fatal("richtext 别名检索失败")
+	}
+	if got := HighlightLine(blockengine.LangRichText, "普通文字 [[img:assets/a.png|w=200]]", buf); len(got) != 0 {
+		t.Fatalf("richtext 应保持 Plain Text 无代码高亮干扰，实际 %+v", got)
 	}
 	minified, err := MinifyJSON("{\n  \"a\": 1,\n  \"b\": [2, 3]\n}")
 	if err != nil || minified != `{"a":1,"b":[2,3]}` {

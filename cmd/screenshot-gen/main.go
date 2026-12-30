@@ -238,7 +238,7 @@ func main() {
 		a.JumpToBlock(0)
 	})
 
-	// 8. 纯文本粘贴多张图片：行内「复制图片 / 预览」胶囊 + 手动展开的底部「图片托盘」
+	// 8. 全新「图文 (richtext)」块：编辑框内直接渲染图片（文字与图片同行混排）+ 选中态翠绿框/缩放锚点/尺寸条
 	capture(filepath.Join(outDir, "08-markdown-render-and-image.png"), vivaadapter.Options{
 		InitialSampleID: "workspace",
 		DarkTheme:       false,
@@ -248,11 +248,16 @@ func main() {
 		a.JumpToBlock(0)
 		a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(a.Index().Blocks[0].ContentEnd), End: a.Doc().RuneIndex(a.Index().Blocks[0].ContentEnd)})
 		a.SetClipboardProvider(fakeShotClipboard{pngBytes: makeDemoDiagramPNG(0)})
-		a.PasteImageOrMixed("\n接口报错截图：")
-		a.Doc().Insert("\n")
+		a.PasteImageOrMixed("\n架构草图：")
+		a.Doc().Insert("  ← 图片即文字，同行编排\n")
 		a.SetClipboardProvider(fakeShotClipboard{pngBytes: makeDemoDiagramPNG(1)})
-		a.PasteImageOrMixed("修改前后对比图：")
-		a.SetShowImageTray(true)
+		a.PasteImageOrMixed("选中缩放：")
+		a.Doc().Insert("\n下方正文自动避让，零重叠、可直接编辑。")
+		_ = sess.Frame()
+		imgs := a.InlineImages()
+		if len(imgs) >= 2 {
+			a.SelectImageAtDocStart(imgs[1].DocStart)
+		}
 		_ = sess.Frame()
 		a.Code().SetScrollY(0)
 	})
