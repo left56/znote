@@ -14,6 +14,7 @@ DATA_DIR ?=
 ARGS ?=
 RACE ?= 0
 PUBLISH ?= 0
+DRAFT ?= 0
 TEST_PKG ?= ./...
 
 GO_ENV := CGO_ENABLED=$(CGO_ENABLED)
@@ -40,7 +41,7 @@ TEST_RUN_FLAGS := --data-dir $(if $(DATA_DIR),$(DATA_DIR),.znote-data) --theme $
 
 .PHONY: help \
 	build build-test build-screenshot build-all \
-	package-test release-bin release-app release release-upload-mac \
+	package-test release-bin release-app release release-all release-upload-mac release-upload-all \
 	run run-test run-release open-app \
 	test test-short test-race cover screenshots \
 	fmt vet check clean clean-data
@@ -57,6 +58,7 @@ help: ## 显示可用命令与参数说明
 	@echo "  RACE=1             构建测试二进制时启用竞态检测 (-race)"
 	@echo "  VERSION=<ver>      指定打包版本号（默认: $(VERSION)）"
 	@echo "  PUBLISH=1          release-upload-mac 上传后直接取消草稿并发布 Release"
+	@echo "  DRAFT=1            release-upload-all 创建草稿 Release（默认直接发布）"
 	@echo "  TEST_PKG=<pkg>     指定测试包范围（默认: $(TEST_PKG)）"
 	@echo "  ARGS=\"...\"         附加传递给应用的额外命令行参数"
 
@@ -209,6 +211,102 @@ release-upload-mac: release ## 在本地打包 macOS Release 并上传到 GitHub
 	@if [ "$(PUBLISH)" = "1" ]; then \
 		echo "取消草稿状态并正式发布 Release $(VERSION)..."; \
 		gh release edit "$(VERSION)" --draft=false; \
+	fi
+
+release-all: ## 本地打包全部 6 平台 Release（macOS arm64/amd64 + Linux amd64/arm64 + Windows amd64/arm64）
+	@rm -rf $(DIST_DIR)/.stage
+	@mkdir -p $(DIST_DIR)/.stage
+	@if [ "$(GOOS)" = "darwin" ]; then \
+		for arch in arm64 amd64; do \
+			echo "==> Building darwin/$$arch..."; \
+			stage="$(DIST_DIR)/.stage/darwin-$$arch"; \
+			mkdir -p "$$stage/$(APP_NAME).app/Contents/MacOS"; \
+			CGO_ENABLED=1 GOOS=darwin GOARCH="$$arch" $(GO) build $(RELEASE_BUILD_FLAGS) -o "$$stage/$(APP_NAME)" ./cmd/znote; \
+			cp "$$stage/$(APP_NAME)" "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)"; \
+			chmod +x "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)"; \
+			printf '%s\n' \
+				'<?xml version="1.0" encoding="UTF-8"?>' \
+				'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+				'<plist version="1.0">' \
+				'<dict>' \
+				'	<key>CFBundleDevelopmentRegion</key>' \
+				'	<string>zh_CN</string>' \
+				'	<key>CFBundleDisplayName</key>' \
+				'	<string>znote</string>' \
+				'	<key>CFBundleExecutable</key>' \
+				'	<string>$(APP_NAME)</string>' \
+				'	<key>CFBundleIdentifier</key>' \
+				'	<string>com.left56.znote</string>' \
+				'	<key>CFBundleInfoDictionaryVersion</key>' \
+				'	<string>6.0</string>' \
+				'	<key>CFBundleName</key>' \
+				'	<string>znote</string>' \
+				'	<key>CFBundlePackageType</key>' \
+				'	<string>APPL</string>' \
+				'	<key>CFBundleShortVersionString</key>' \
+				'	<string>$(PLIST_VERSION)</string>' \
+				'	<key>CFBundleVersion</key>' \
+				'	<string>$(PLIST_VERSION)</string>' \
+				'	<key>LSMinimumSystemVersion</key>' \
+				'	<string>12.0</string>' \
+				'	<key>NSHighResolutionCapable</key>' \
+				'	<true/>' \
+				'	<key>NSSupportsAutomaticGraphicsSwitching</key>' \
+				'	<true/>' \
+				'</dict>' \
+				'</plist>' > "$$stage/$(APP_NAME).app/Contents/Info.plist"; \
+			if command -v codesign >/dev/null 2>&1; then \
+				codesign --force --sign - "$$stage/$(APP_NAME).app" 2>/dev/null || echo "警告: ad-hoc codesign 未成功，跳过签名"; \
+			fi; \
+			cp README.md "$$stage/README.md"; \
+			cp internal/fonts/assets/LICENSE.txt "$$stage/LICENSE-MapleMono.txt"; \
+			COPYFILE_DISABLE=1 tar -czf "$(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-$$arch.tar.gz" -C "$$stage" $(APP_NAME) $(APP_NAME).app README.md LICENSE-MapleMono.txt; \
+		done; \
+	else \
+		echo "当前宿主机非 macOS，跳过 darwin 构建"; \
+	fi
+	@for arch in amd64 arm64; do \
+		echo "==> Building linux/$$arch..."; \
+		stem="$(APP_NAME)-$(VERSION)-linux-$$arch"; \
+		stage="$(DIST_DIR)/.stage/$$stem"; \
+		mkdir -p "$$stage"; \
+		CGO_ENABLED=0 GOOS=linux GOARCH="$$arch" $(GO) build $(RELEASE_BUILD_FLAGS) -o "$$stage/$(APP_NAME)" ./cmd/znote; \
+		cp README.md "$$stage/README.md"; \
+		cp internal/fonts/assets/LICENSE.txt "$$stage/LICENSE-MapleMono.txt"; \
+		tar -czf "$(DIST_DIR)/$$stem.tar.gz" -C "$(DIST_DIR)/.stage" "$$stem"; \
+	done
+	@for arch in amd64 arm64; do \
+		echo "==> Building windows/$$arch..."; \
+		stem="$(APP_NAME)-$(VERSION)-windows-$$arch"; \
+		stage="$(DIST_DIR)/.stage/$$stem"; \
+		mkdir -p "$$stage"; \
+		CGO_ENABLED=0 GOOS=windows GOARCH="$$arch" $(GO) build -trimpath -ldflags="-s -w -H=windowsgui" -o "$$stage/$(APP_NAME).exe" ./cmd/znote; \
+		cp README.md "$$stage/README.md"; \
+		cp internal/fonts/assets/LICENSE.txt "$$stage/LICENSE-MapleMono.txt"; \
+		(cd "$(DIST_DIR)/.stage" && zip -qr "../$$stem.zip" "$$stem"); \
+	done
+	@rm -rf $(DIST_DIR)/.stage
+	@cd $(DIST_DIR) && shasum -a 256 $(APP_NAME)-$(VERSION)-*.tar.gz $(APP_NAME)-$(VERSION)-*.zip > SHA256SUMS.txt
+	@ls -lh $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.tar.gz $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.zip $(DIST_DIR)/SHA256SUMS.txt
+
+release-upload-all: release-all ## 本地打包全 6 平台并上传到 GitHub Release（默认直接发布，DRAFT=1 设为草稿）
+	@if ! command -v gh >/dev/null 2>&1; then \
+		echo "错误: 未检测到 GitHub CLI (gh)，请先运行 brew install gh && gh auth login"; \
+		exit 1; \
+	fi
+	@if [ -z "$(VERSION)" ] || [ "$(VERSION)" = "dev" ]; then \
+		echo "错误: 请通过 VERSION=vX.Y.Z 指定发布标签（例如 make release-upload-all VERSION=v0.1.0）"; \
+		exit 1; \
+	fi
+	@if gh release view "$(VERSION)" >/dev/null 2>&1; then \
+		echo "向已有 Release $(VERSION) 上传全平台构建产物..."; \
+		gh release upload "$(VERSION)" $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.tar.gz $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.zip $(DIST_DIR)/SHA256SUMS.txt --clobber; \
+	else \
+		draft_flag=""; \
+		if [ "$(DRAFT)" = "1" ]; then draft_flag="--draft"; fi; \
+		echo "创建 Release $(VERSION) 并上传全平台构建产物..."; \
+		gh release create "$(VERSION)" $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.tar.gz $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.zip $(DIST_DIR)/SHA256SUMS.txt \
+			$$draft_flag --title "$(VERSION)" --generate-notes; \
 	fi
 
 ##@ 运行应用

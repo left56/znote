@@ -278,23 +278,30 @@ make clean-data
 仓库内置两条 GitHub Actions 工作流（均基于 Viva UI 的 `CGO_ENABLED=0` 纯 Go 交叉构建）：
 
 - **[.github/workflows/ci.yml](.github/workflows/ci.yml)**：在推送 `main` / `master`、发起 PR 或手动触发时，于 Ubuntu 与 Windows 上运行 `gofmt`、`go vet`、单元测试及四目标交叉检查，并构建上传 `linux/amd64`、`linux/arm64`（`.tar.gz`）与 `windows/amd64`、`windows/arm64`（`.zip`）客户端 Artifact（保留 14 天）。
-- **[.github/workflows/release.yml](.github/workflows/release.yml)**：在推送 `v*` 标签（或手动触发）时，验证并构建上述 4 个 Linux / Windows 客户端及 `SHA256SUMS-linux-windows.txt`，自动写入对应的 GitHub **Draft Release**，等待本地上传 macOS 包。
+- **[.github/workflows/release.yml](.github/workflows/release.yml)**：已调整为**仅手动触发**（`workflow_dispatch`），需要时可由 CI 构建 Linux / Windows 客户端并写入 Draft Release（避免与本地全平台打包重复构建）。
 
-**完整发版流程（Linux/Windows 由 CI 构建，macOS 由本地打包上传）：**
+**推荐：在本地 macOS 一键打全 6 平台包并发布 Release：**
 
 ```bash
-# 1. 打标签并推送，触发 CI 自动编译并创建/更新草稿 Release
-git tag v0.1.0
-git push origin v0.1.0
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin main v0.1.0
 
-# 2. 在本地 macOS（Apple Silicon 或 Intel）打包并上传（需先安装并登录 gh CLI）
-make release-upload-mac VERSION=v0.1.0
+# 仅打包全 6 平台（darwin arm64/amd64 + linux amd64/arm64 + windows amd64/arm64）到 dist/
+make release-all VERSION=v0.1.0
 
-# 3. 确认各平台包齐全后直接正式发布（也可在步骤 2 中一步完成）
+# 一键打包并上传发布到 GitHub Release（加 DRAFT=1 可先创建草稿）
+make release-upload-all VERSION=v0.1.0
+```
+
+**备选：CI 构建 Linux/Windows + 本地上传 macOS：**
+
+```bash
+# 1. 在 GitHub Actions 手动运行 release.yml（输入 tag=v0.1.0）
+# 2. 本地打包 macOS 并上传
 make release-upload-mac VERSION=v0.1.0 PUBLISH=1
 ```
 
-> 说明：CI 生成的校验文件为 `SHA256SUMS-linux-windows.txt`，本地 macOS 生成并上传的为 `SHA256SUMS-darwin-<arch>.txt`，两者互不覆盖，可按任意顺序执行上传。
+> 说明：备选方案中 CI 生成 `SHA256SUMS-linux-windows.txt`，本地 macOS 生成 `SHA256SUMS-darwin-<arch>.txt`，两者互不覆盖。
 
 ---
 
