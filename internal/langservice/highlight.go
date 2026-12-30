@@ -26,11 +26,11 @@ func HighlightLine(language, line string, dst []Token) []Token {
 	switch blockengine.NormalizeLanguage(language) {
 	case blockengine.LangGo:
 		return highlightCLike(line, dst, goKeywords, goTypes, "//")
-	case blockengine.LangJavaScript:
+	case blockengine.LangJavaScript, blockengine.LangJSX:
 		return highlightCLike(line, dst, jsKeywords, jsTypes, "//")
-	case blockengine.LangTypeScript:
+	case blockengine.LangTypeScript, blockengine.LangTSX:
 		return highlightCLike(line, dst, tsKeywords, tsTypes, "//")
-	case blockengine.LangHTML:
+	case blockengine.LangHTML, blockengine.LangXML, blockengine.LangVue:
 		return highlightHTML(line, dst)
 	case blockengine.LangCSS:
 		return highlightCSS(line, dst)
@@ -40,12 +40,62 @@ func HighlightLine(language, line string, dst []Token) []Token {
 		return highlightSQL(line, dst)
 	case blockengine.LangYAML:
 		return highlightYAML(line, dst)
+	case blockengine.LangTOML:
+		return highlightTOML(line, dst)
+	case blockengine.LangINI:
+		return highlightINI(line, dst)
+	case blockengine.LangCSV:
+		return highlightCSV(line, dst)
 	case blockengine.LangMarkdown:
 		return highlightMarkdown(line, dst)
 	case blockengine.LangShell:
 		return highlightShell(line, dst)
+	case blockengine.LangDockerfile:
+		return highlightDockerfile(line, dst)
+	case blockengine.LangGraphQL:
+		return highlightHashLang(line, dst, graphqlKeywords, graphqlTypes, false, false)
+	case blockengine.LangMermaid:
+		return highlightMermaid(line, dst)
+	case blockengine.LangDiff:
+		return highlightDiff(line, dst)
+	case blockengine.LangHTTP:
+		return highlightHTTP(line, dst)
 	case blockengine.LangMath:
 		return highlightMath(line, dst)
+	case blockengine.LangC:
+		return highlightPreprocessorOrCLike(line, dst, cKeywords, cTypes, false)
+	case blockengine.LangCPP:
+		return highlightPreprocessorOrCLike(line, dst, cppKeywords, cppTypes, false)
+	case blockengine.LangCSharp:
+		return highlightPreprocessorOrCLike(line, dst, csharpKeywords, csharpTypes, false)
+	case blockengine.LangRust:
+		return highlightPreprocessorOrCLike(line, dst, rustKeywords, rustTypes, false)
+	case blockengine.LangJava:
+		return highlightCLike(line, dst, javaKeywords, javaTypes, "//")
+	case blockengine.LangKotlin:
+		return highlightCLike(line, dst, kotlinKeywords, kotlinTypes, "//")
+	case blockengine.LangSwift:
+		return highlightCLike(line, dst, swiftKeywords, swiftTypes, "//")
+	case blockengine.LangDart:
+		return highlightCLike(line, dst, dartKeywords, dartTypes, "//")
+	case blockengine.LangScala:
+		return highlightCLike(line, dst, scalaKeywords, scalaTypes, "//")
+	case blockengine.LangGroovy:
+		return highlightCLike(line, dst, groovyKeywords, groovyTypes, "//")
+	case blockengine.LangPHP:
+		return highlightPreprocessorOrCLike(line, dst, phpKeywords, phpTypes, true)
+	case blockengine.LangPython:
+		return highlightHashLang(line, dst, pythonKeywords, pythonTypes, true, false)
+	case blockengine.LangRuby:
+		return highlightHashLang(line, dst, rubyKeywords, rubyTypes, true, true)
+	case blockengine.LangLua:
+		return highlightCLike(line, dst, luaKeywords, nil, "--")
+	case blockengine.LangElixir:
+		return highlightHashLang(line, dst, elixirKeywords, elixirTypes, true, true)
+	case blockengine.LangErlang:
+		return highlightErlang(line, dst)
+	case blockengine.LangClojure:
+		return highlightClojure(line, dst)
 	default:
 		return dst
 	}

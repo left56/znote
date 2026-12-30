@@ -5,7 +5,9 @@ import (
 	"strings"
 
 	"github.com/left56/znote/internal/blockengine"
+	"github.com/left56/znote/internal/editorcore"
 	"github.com/left56/znote/internal/langservice"
+	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
 )
@@ -22,6 +24,7 @@ const (
 	ModalNewFolder
 	ModalRenameBuffer
 	ModalRenameFolder
+	ModalSettings
 )
 
 type paletteItem struct {
@@ -89,21 +92,79 @@ func (a *App) CloseModal() {
 }
 
 // SetModalQuery 设置弹窗筛选关键词（供测试驱动）。
+// 在笔记选择器（⌘+P）中以 '>' 开头输入时自动切换至命令面板（对齐 Heynote 官方文档）。
 func (a *App) SetModalQuery(q string) {
+	if a.activeModal == ModalBufferPicker && strings.HasPrefix(q, ">") {
+		a.activeModal = ModalCommandPalette
+		a.modalQuery = strings.TrimLeft(strings.TrimPrefix(q, ">"), " ")
+		a.modalSelected = 0
+		return
+	}
 	a.modalQuery = q
 	a.modalSelected = 0
 }
 
 func (a *App) commandPaletteItems() []paletteItem {
 	return []paletteItem{
-		{title: "在当前块下方添加新块", shortcut: "⌘+Enter", action: func() { a.CreateBlockAfterActive(blockengine.DefaultLanguage) }},
-		{title: "在当前块上方添加新块", shortcut: "⌥+Enter", action: func() { a.CreateBlockBeforeActive(blockengine.DefaultLanguage) }},
-		{title: "在缓冲区末尾添加新块", shortcut: "⌘+⇧+Enter", action: func() { a.CreateBlockAtEnd(blockengine.DefaultLanguage) }},
-		{title: "在缓冲区开头添加新块", shortcut: "⌥+⇧+Enter", action: func() { a.CreateBlockAtStart(blockengine.DefaultLanguage) }},
+		{title: "在当前块下方添加新块", shortcut: "⌘+Enter", action: func() { a.CreateBlockAfterActive("") }},
+		{title: "在当前块上方添加新块", shortcut: "⌥+Enter", action: func() { a.CreateBlockBeforeActive("") }},
+		{title: "在缓冲区末尾添加新块", shortcut: "⌘+⇧+Enter", action: func() { a.CreateBlockAtEnd("") }},
+		{title: "在缓冲区开头添加新块", shortcut: "⌥+⇧+Enter", action: func() { a.CreateBlockAtStart("") }},
 		{title: "在光标位置拆分当前块", shortcut: "⌘+⌥+Enter", action: func() { a.SplitActiveBlockAtCaret() }},
+		{title: "复制当前块（在下方创建副本）", action: func() { a.DuplicateActiveBlock() }},
+		{title: "上移当前块", action: func() { a.MoveActiveBlock(-1) }},
+		{title: "下移当前块", action: func() { a.MoveActiveBlock(1) }},
+		{title: "清空当前块内容", action: func() { a.ClearActiveBlock() }},
+		{title: "复制当前块纯内容", action: func() { a.CopyActiveBlockContent() }},
 		{title: "更改块语言", shortcut: "⌘+L", action: func() { a.OpenModal(ModalLanguagePicker) }},
 		{title: "自动检测当前块语言", action: func() { a.DetectActiveBlockLanguage() }},
 		{title: "格式化当前块", shortcut: "⌥+⇧+F", action: func() { a.FormatActiveBlock() }},
+		{title: "压缩 JSON 为单行", action: func() {
+			a.ApplyTextTransform("压缩 JSON", langservice.MinifyJSON)
+		}},
+		{title: "切换待办复选框", shortcut: "⌘+⇧+X", action: func() { a.ToggleMarkdownCheckboxActive() }},
+		{title: "行升序排列", action: func() {
+			a.ApplyTextTransform("行升序排列", func(s string) (string, error) { return editorcore.SortLines(s, false), nil })
+		}},
+		{title: "行降序排列", action: func() {
+			a.ApplyTextTransform("行降序排列", func(s string) (string, error) { return editorcore.SortLines(s, true), nil })
+		}},
+		{title: "去除重复行", action: func() {
+			a.ApplyTextTransform("去除重复行", func(s string) (string, error) { return editorcore.DeduplicateLines(s), nil })
+		}},
+		{title: "反转行顺序", action: func() {
+			a.ApplyTextTransform("反转行顺序", func(s string) (string, error) { return editorcore.ReverseLines(s), nil })
+		}},
+		{title: "删除空白行", action: func() {
+			a.ApplyTextTransform("删除空白行", func(s string) (string, error) { return editorcore.RemoveEmptyLines(s), nil })
+		}},
+		{title: "去除每行首尾空白", action: func() {
+			a.ApplyTextTransform("去除首尾空白", func(s string) (string, error) { return editorcore.TrimLines(s), nil })
+		}},
+		{title: "合并多行为单行", action: func() {
+			a.ApplyTextTransform("合并为单行", func(s string) (string, error) { return editorcore.JoinLines(s, " "), nil })
+		}},
+		{title: "转换为大写 (UPPERCASE)", action: func() {
+			a.ApplyTextTransform("转大写", func(s string) (string, error) { return editorcore.TransformCase(s, editorcore.CaseUpper), nil })
+		}},
+		{title: "转换为小写 (lowercase)", action: func() {
+			a.ApplyTextTransform("转小写", func(s string) (string, error) { return editorcore.TransformCase(s, editorcore.CaseLower), nil })
+		}},
+		{title: "转换为词首大写 (Title Case)", action: func() {
+			a.ApplyTextTransform("词首大写", func(s string) (string, error) { return editorcore.TransformCase(s, editorcore.CaseTitle), nil })
+		}},
+		{title: "Base64 编码", action: func() {
+			a.ApplyTextTransform("Base64 编码", func(s string) (string, error) { return editorcore.Base64Encode(s), nil })
+		}},
+		{title: "Base64 解码", action: func() {
+			a.ApplyTextTransform("Base64 解码", editorcore.Base64Decode)
+		}},
+		{title: "URL 编码", action: func() {
+			a.ApplyTextTransform("URL 编码", func(s string) (string, error) { return editorcore.URLEncode(s), nil })
+		}},
+		{title: "URL 解码", action: func() {
+			a.ApplyTextTransform("URL 解码", editorcore.URLDecode)
+		}},
 		{title: "粘贴图片或图文混合内容", action: func() {
 			clip, _ := a.clipboardRead.Text()
 			if !a.PasteImageOrMixed(clip) {
@@ -118,14 +179,20 @@ func (a *App) commandPaletteItems() []paletteItem {
 		{title: "创建新的笔记缓冲区", shortcut: "⌘+N", action: func() { a.CreateBuffer("") }},
 		{title: "打开笔记选择器", shortcut: "⌘+P", action: func() { a.OpenModal(ModalBufferPicker) }},
 		{title: "将当前块移动到另一个（或新）缓冲区", shortcut: "⌘+S", action: func() { a.OpenModal(ModalMoveBlock) }},
+		{title: "全局跨缓冲区搜索", shortcut: "⌘+⇧+F", action: func() { a.SetShowSidebar(true); a.SetSidebarTab(SidebarTabSearch) }},
 		{title: "新建文件夹", action: func() { a.OpenModal(ModalNewFolder) }},
 		{title: "重命名当前缓冲区", action: func() { a.OpenModal(ModalRenameBuffer) }},
 		{title: "查找 / 替换（默认当前块）", shortcut: "⌘+F", action: func() { a.openFindBar(false) }},
 		{title: "全选当前块（再按一次全选全文）", shortcut: "⌘+A", action: func() { a.SelectAll() }},
 		{title: "在上方添加额外光标", shortcut: "⌘+⌥+↑", action: func() { a.AddCursorVertical(true) }},
 		{title: "在下方添加额外光标", shortcut: "⌘+⌥+↓", action: func() { a.AddCursorVertical(false) }},
+		{title: "向上复制当前行", shortcut: "⌥+⇧+↑", action: func() { a.applyBlockScopedCodeCommand(components.CodeEditorDuplicateLinesUp) }},
+		{title: "向下复制当前行", shortcut: "⌥+⇧+↓", action: func() { a.applyBlockScopedCodeCommand(components.CodeEditorDuplicateLinesDown) }},
+		{title: "放大字号", shortcut: "⌘+=", action: func() { a.ZoomFont(1) }},
+		{title: "缩小字号", shortcut: "⌘+-", action: func() { a.ZoomFont(-1) }},
+		{title: "重置字号", shortcut: "⌘+0", action: func() { a.ResetFontSize() }},
+		{title: "打开偏好设置", shortcut: "⌘+,", action: func() { a.OpenModal(ModalSettings) }},
 		{title: "切换暗色 / 亮色主题", action: func() { a.SetDarkTheme(!a.darkTheme) }},
-		{title: "切换侧边栏到全局搜索", action: func() { a.SetShowSidebar(true); a.SetSidebarTab(SidebarTabSearch) }},
 		{title: "切换侧边栏到缓冲区列表", action: func() { a.SetShowSidebar(true); a.SetSidebarTab(SidebarTabBuffers) }},
 		{title: "显示 / 隐藏左侧导航栏", shortcut: "⌘+B", action: func() { a.SetShowSidebar(!a.showSidebar) }},
 		{title: "显示 / 隐藏性能诊断面板", shortcut: "⌘+⇧+B", action: func() { a.showDiagnostics = !a.showDiagnostics }},
@@ -157,18 +224,27 @@ func (a *App) currentModalItems() []paletteItem {
 		}
 
 	case ModalLanguagePicker:
+		curLang := ""
+		if a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+			curLang = a.index.Blocks[a.activeBlock].Language
+		}
 		for _, lang := range blockengine.SupportedLanguages {
 			l := lang
-			name := langservice.DisplayName(l)
-			if match(name, l) {
-				out = append(out, paletteItem{
-					title:    name,
-					subtitle: l,
-					action: func() {
-						a.ChangeActiveBlockLanguage(l)
-					},
-				})
+			if !langservice.MatchesQuery(l, a.modalQuery) {
+				continue
 			}
+			name := langservice.DisplayName(l)
+			sub := l
+			if l == curLang {
+				sub = l + " · 当前"
+			}
+			out = append(out, paletteItem{
+				title:    name,
+				subtitle: sub,
+				action: func() {
+					a.ChangeActiveBlockLanguage(l)
+				},
+			})
 		}
 
 	case ModalBufferPicker:
@@ -329,11 +405,30 @@ func (a *App) renderActiveModal() {
 	case ModalRenameFolder:
 		title = "重命名文件夹"
 		placeholder = "输入新的文件夹名称…"
+	case ModalSettings:
+		title = "偏好设置"
+	}
+
+	if a.activeModal == ModalSettings {
+		closed := ui.Modal(&a.modalOpen, title, ui.ModalSpec{Width: 460}, func() {
+			a.renderSettingsModalBody()
+		}, func() {
+			if ui.Button("完成").Small().Clicked() {
+				a.CloseModal()
+			}
+		})
+		if closed || !a.modalOpen {
+			a.CloseModal()
+		}
+		return
 	}
 
 	closed := ui.Modal(&a.modalOpen, title, ui.ModalSpec{Width: 480}, func() {
 		ui.Column().FillWidth().Gap(8).Children(func() {
 			ui.TextField(&a.modalQuery, title, placeholder).FillWidth()
+			if a.activeModal == ModalBufferPicker && strings.HasPrefix(a.modalQuery, ">") {
+				a.SetModalQuery(a.modalQuery)
+			}
 			if a.activeModal == ModalNewFolder || a.activeModal == ModalRenameBuffer || a.activeModal == ModalRenameFolder {
 				return
 			}
@@ -396,4 +491,87 @@ func (a *App) renderActiveModal() {
 	if closed || !a.modalOpen {
 		a.CloseModal()
 	}
+}
+
+func (a *App) renderSettingsModalBody() {
+	toggleRow := func(label, desc string, on bool, toggle func()) {
+		ui.Row().FillWidth().PadY(6).Items(ui.Center).Children(func() {
+			ui.Column().Fill().Gap(1).Children(func() {
+				ui.Text(label).FontSize(13).Weight(gfx.WeightMedium).Color(a.theme.Foreground)
+				ui.Text(desc).FontSize(11).Muted()
+			})
+			btnText := "已关闭"
+			if on {
+				btnText = "已开启"
+			}
+			btn := ui.Button(btnText).XSmall()
+			if !on {
+				btn = btn.Outline()
+			}
+			if btn.Clicked() {
+				toggle()
+			}
+		})
+	}
+
+	defaultLangChoices := []string{
+		blockengine.LangMarkdown,
+		blockengine.LangText,
+		blockengine.LangMath,
+		blockengine.LangJSON,
+		blockengine.LangGo,
+		blockengine.LangPython,
+		blockengine.LangJavaScript,
+	}
+
+	ui.Column().FillWidth().Gap(6).Children(func() {
+		toggleRow("暗色主题", "在松炭暗底与松纸亮底间切换", a.darkTheme, func() {
+			a.SetDarkTheme(!a.darkTheme)
+		})
+		ui.Divider()
+		ui.Row().FillWidth().PadY(6).Items(ui.Center).Gap(6).Children(func() {
+			ui.Column().Fill().Gap(1).Children(func() {
+				ui.Text("编辑器字号").FontSize(13).Weight(gfx.WeightMedium).Color(a.theme.Foreground)
+				ui.Text("快捷键 ⌘+= / ⌘+- / ⌘+0").FontSize(11).Muted()
+			})
+			if ui.Button("-").XSmall().Outline().Clicked() {
+				a.ZoomFont(-1)
+			}
+			ui.Textf("%.0fpx", a.FontSize()).FontSize(12).Mono().Color(a.theme.Foreground)
+			if ui.Button("+").XSmall().Outline().Clicked() {
+				a.ZoomFont(1)
+			}
+			if ui.Button("重置").XSmall().Ghost().Clicked() {
+				a.ResetFontSize()
+			}
+		})
+		ui.Divider()
+		ui.Row().FillWidth().PadY(6).Items(ui.Center).Gap(6).Children(func() {
+			ui.Column().Fill().Gap(1).Children(func() {
+				ui.Text("默认新块语言").FontSize(13).Weight(gfx.WeightMedium).Color(a.theme.Foreground)
+				ui.Text("当前: " + langservice.DisplayName(a.DefaultLanguage())).FontSize(11).Muted()
+			})
+			if ui.Button("切换").XSmall().Outline().Clicked() {
+				cur := a.DefaultLanguage()
+				next := defaultLangChoices[0]
+				for i, c := range defaultLangChoices {
+					if c == cur {
+						next = defaultLangChoices[(i+1)%len(defaultLangChoices)]
+						break
+					}
+				}
+				a.SetDefaultLanguage(next)
+			}
+		})
+		ui.Divider()
+		toggleRow("自动折行", "长行超出窗口宽度时自动换行显示", a.wrap, func() {
+			a.SetWrap(!a.wrap)
+		})
+		toggleRow("自动闭合括号与引号", "输入 ( [ { \" ' 时自动补全成对符号", a.autoCloseBrackets, func() {
+			a.SetAutoCloseBrackets(!a.autoCloseBrackets)
+		})
+		toggleRow("空块粘贴自动识别语言", "粘贴代码或 JSON 到空默认块时自动切换语言", a.autoDetectOnPaste, func() {
+			a.SetAutoDetectOnPaste(!a.autoDetectOnPaste)
+		})
+	})
 }

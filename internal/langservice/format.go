@@ -29,13 +29,18 @@ func Format(language, content string) (string, error) {
 		}
 		return buf.String(), nil
 
-	case blockengine.LangJavaScript, blockengine.LangTypeScript:
+	case blockengine.LangJavaScript, blockengine.LangTypeScript,
+		blockengine.LangJSX, blockengine.LangTSX,
+		blockengine.LangC, blockengine.LangCPP, blockengine.LangCSharp,
+		blockengine.LangRust, blockengine.LangJava, blockengine.LangKotlin,
+		blockengine.LangSwift, blockengine.LangDart, blockengine.LangScala,
+		blockengine.LangGroovy, blockengine.LangPHP, blockengine.LangGraphQL:
 		return formatBraceIndent(content, "  "), nil
 
 	case blockengine.LangCSS:
 		return formatCSS(content), nil
 
-	case blockengine.LangHTML:
+	case blockengine.LangHTML, blockengine.LangXML, blockengine.LangVue:
 		return formatHTML(content), nil
 
 	case blockengine.LangMarkdown:
@@ -291,4 +296,13 @@ func trimTrailingSpacesPerLine(content string) string {
 		lines[i] = strings.TrimRight(lines[i], " \t")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// MinifyJSON 将合法 JSON 文本压缩为单行紧凑格式。
+func MinifyJSON(content string) (string, error) {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(strings.TrimSpace(content))); err != nil {
+		return "", fmt.Errorf("JSON 压缩失败: %w", err)
+	}
+	return buf.String(), nil
 }

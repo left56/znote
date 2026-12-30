@@ -106,6 +106,20 @@ func (a *App) handleEditorPaste(clipText string) bool {
 	eb := a.doc.ByteOffset(sel.End)
 	rs, re, insertText, caretRel, ok := blockengine.PlanCrossBlockPaste(a.index, sb, eb, clipText)
 	if !ok {
+		// 空默认块（markdown/text）粘贴代码或数据文本时自动识别并切换块语言
+		if a.autoDetectOnPaste && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+			b := a.index.Blocks[a.activeBlock]
+			if b.ContentStart == b.ContentEnd && (b.Language == blockengine.LangMarkdown || b.Language == blockengine.LangText) {
+				detected := langservice.Detect(clipText)
+				if detected != blockengine.LangText && detected != blockengine.LangMarkdown && detected != b.Language {
+					a.doc.ReplaceRange(sel, clipText)
+					a.markDocumentChanged()
+					a.ChangeActiveBlockLanguage(detected)
+					a.statusNotice = "已自动识别语言: " + langservice.DisplayName(detected)
+					return true
+				}
+			}
+		}
 		return false
 	}
 	a.doc.ReplaceRange(text.Range{Start: a.doc.RuneIndex(rs), End: a.doc.RuneIndex(re)}, insertText)
@@ -469,6 +483,26 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		a.OpenModal(ModalLanguagePicker)
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
+	if primary && !shift && !alt && lower == "," {
+		a.OpenModal(ModalSettings)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !alt && (lower == "=" || lower == "+") {
+		a.ZoomFont(1)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !shift && !alt && lower == "-" {
+		a.ZoomFont(-1)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && !shift && !alt && lower == "0" {
+		a.ResetFontSize()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if primary && shift && !alt && lower == "x" {
+		a.ToggleMarkdownCheckboxActive()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
 	if primary && !shift && !alt && lower == "n" {
 		a.CreateBuffer("")
 		return gfx.EventResult{Handled: true, Repaint: true}
@@ -504,7 +538,12 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 
-	// 查找与替换（Cmd+F / Cmd+Opt+F / Alt+B 切换范围）
+	// 查找与替换（Cmd+F / Cmd+Opt+F / Cmd+Shift+F 全局跨缓冲区搜索 / Alt+B 切换范围）
+	if primary && shift && !alt && lower == "f" {
+		a.SetShowSidebar(true)
+		a.SetSidebarTab(SidebarTabSearch)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
 	if primary && !shift && !alt && lower == "f" {
 		a.openFindBar(false)
 		return gfx.EventResult{Handled: true, Repaint: true}
@@ -712,6 +751,14 @@ func (a *App) OnGlobalKey(event gfx.KeyEvent) gfx.EventResult {
 		if a.AddCursorVertical(false) {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
+	case !primary && alt && shift && event.Key == gfx.KeyUp:
+		if a.applyBlockScopedCodeCommand(components.CodeEditorDuplicateLinesUp) {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	case !primary && alt && shift && event.Key == gfx.KeyDown:
+		if a.applyBlockScopedCodeCommand(components.CodeEditorDuplicateLinesDown) {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
 	}
 	return gfx.EventResult{}
 }
@@ -911,6 +958,16 @@ func (a *App) handleOverlayButtonHit(event gfx.PointerEvent) gfx.EventResult {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 	}
+	if sw, ok := a.colorSwatchByID[event.Target]; ok {
+		a.copyColorSwatch(sw)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	for _, sw := range a.colorSwatches {
+		if rectContains(sw.rect, event.X, event.Y) {
+			a.copyColorSwatch(sw)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
 	return gfx.EventResult{}
 }
 
@@ -929,6 +986,9 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 		if _, ok := a.imagePillByID[event.Target]; ok {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		if _, ok := a.colorSwatchByID[event.Target]; ok {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 	}

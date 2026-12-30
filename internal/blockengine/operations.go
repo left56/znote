@@ -478,6 +478,91 @@ func JumpToBlock(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx
 	return true
 }
 
+// DuplicateBlock 在指定块正下方复制一份相同语言与正文的副本块，并将光标移入新块正文开头。
+func DuplicateBlock(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx int, mem *BlockCursorMemory) *DocumentIndex {
+	if backend == nil || idx == nil || curBlockIdx < 0 || curBlockIdx >= len(idx.Blocks) {
+		return idx
+	}
+	b := idx.Blocks[curBlockIdx]
+	if mem != nil {
+		mem.Save(&b, backend.ByteOffset(backend.Caret()))
+	}
+	content := idx.BlockContent(b)
+	val := backend.String()
+	insertAt := b.ContentEnd
+	prefix := "\n"
+	if insertAt > 0 && insertAt <= len(val) && val[insertAt-1] == '\n' {
+		prefix = ""
+	}
+	delim := FormatDelimiterLine(b.Language) + "\n"
+	ins := prefix + delim + content
+	posR := backend.RuneIndex(insertAt)
+	backend.ReplaceRange(editorcore.Range{Start: posR, End: posR}, ins)
+	newContentStartB := insertAt + len(prefix) + len(delim)
+	newR := backend.RuneIndex(newContentStartB)
+	backend.SetSelection(editorcore.Range{Start: newR, End: newR})
+	return Parse(backend.String(), idx)
+}
+
+// MoveBlock 将指定块与上一块（delta=-1）或下一块（delta=+1）整块互换位置。
+// 保留双方语言标识符与正文内容，并将光标保持在被移动块内。
+func MoveBlock(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx, delta int, mem *BlockCursorMemory) (*DocumentIndex, bool) {
+	if backend == nil || idx == nil || len(idx.Blocks) < 2 {
+		return idx, false
+	}
+	if delta != -1 && delta != 1 {
+		return idx, false
+	}
+	targetIdx := curBlockIdx + delta
+	if curBlockIdx < 0 || curBlockIdx >= len(idx.Blocks) || targetIdx < 0 || targetIdx >= len(idx.Blocks) {
+		return idx, false
+	}
+	cur := idx.Blocks[curBlockIdx]
+	relCaret := max(0, backend.ByteOffset(backend.Caret())-cur.ContentStart)
+
+	// 统一按 (first, second) 升序序列化两块后互换
+	firstIdx := min(curBlockIdx, targetIdx)
+	secondIdx := max(curBlockIdx, targetIdx)
+	first := idx.Blocks[firstIdx]
+	second := idx.Blocks[secondIdx]
+
+	spanStart := first.ContentStart
+	if first.HasDelimiter {
+		spanStart = first.DelimiterStart
+	}
+	spanEnd := second.ContentEnd
+
+	serialize := func(b Block) string {
+		return FormatDelimiterLine(b.Language) + "\n" + idx.BlockContent(b)
+	}
+	firstRaw := serialize(first)
+	secondRaw := serialize(second)
+	replacement := secondRaw + "\n" + firstRaw
+
+	sr := backend.RuneIndex(spanStart)
+	er := backend.RuneIndex(spanEnd)
+	backend.ReplaceRange(editorcore.Range{Start: sr, End: er}, replacement)
+
+	var newDelimStart int
+	if delta == -1 {
+		// 当前块是原来的 second，互换后移至 spanStart
+		newDelimStart = spanStart
+	} else {
+		// 当前块是原来的 first，互换后移至 secondRaw + "\n" 之后
+		newDelimStart = spanStart + len(secondRaw) + 1
+	}
+	newContentStart := newDelimStart + len(FormatDelimiterLine(cur.Language)) + 1
+	newCaretB := min(newContentStart+relCaret, newContentStart+len(idx.BlockContent(cur)))
+	nr := backend.RuneIndex(newCaretB)
+	backend.SetSelection(editorcore.Range{Start: nr, End: nr})
+
+	next := Parse(backend.String(), idx)
+	if mem != nil && targetIdx < len(next.Blocks) {
+		mem.Save(&next.Blocks[targetIdx], newCaretB)
+	}
+	return next, true
+}
+
 // NavigateBlock 相对当前块向前/向后跳转 delta 个块（如 -1 上一块，+1 下一块）。
 func NavigateBlock(backend editorcore.TextBackend, idx *DocumentIndex, curBlockIdx, delta int, mem *BlockCursorMemory) (int, bool) {
 	if idx == nil || len(idx.Blocks) == 0 {

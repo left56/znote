@@ -161,6 +161,26 @@ func evalLine(expr string, vars map[string]float64, varUnits map[string]string, 
 			sum += v
 		}
 		return sum / float64(len(segment)), "", true
+	case "median":
+		if len(segment) == 0 {
+			return 0, "", false
+		}
+		sorted := make([]float64, len(segment))
+		copy(sorted, segment)
+		for i := 1; i < len(sorted); i++ {
+			k := sorted[i]
+			j := i - 1
+			for j >= 0 && sorted[j] > k {
+				sorted[j+1] = sorted[j]
+				j--
+			}
+			sorted[j+1] = k
+		}
+		mid := len(sorted) / 2
+		if len(sorted)%2 == 1 {
+			return sorted[mid], "", true
+		}
+		return (sorted[mid-1] + sorted[mid]) / 2, "", true
 	}
 
 	// 支持 "20% of 150"
@@ -220,12 +240,19 @@ func splitUnitConversion(expr string) (lhs, srcUnit, dstUnit string, ok bool) {
 	if before == "" || dstUnit == "" || strings.ContainsAny(dstUnit, " \t") {
 		return "", "", "", false
 	}
-	// 从 before 末尾切出源单位（如 "2.5 km" -> "2.5", "km"；或 "100kg" -> "100", "kg"）
+	// 从 before 末尾切出源单位（如 "2.5 km" -> "2.5", "km"；"100m2" -> "100", "m2"）
 	unitStart := len(before)
 	for unitStart > 0 {
 		r, size := utf8.DecodeLastRuneInString(before[:unitStart])
 		if unicode.IsLetter(r) || r == '°' {
 			unitStart -= size
+		} else if (r == '2' || r == '3') && unitStart-size > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(before[:unitStart-size])
+			if unicode.IsLetter(prev) {
+				unitStart -= size
+			} else {
+				break
+			}
 		} else {
 			break
 		}
@@ -271,11 +298,67 @@ var unitGroups = []unitGroup{
 		"d": 86400, "day": 86400, "days": 86400,
 		"week": 604800, "weeks": 604800,
 	}},
+	// 体积（基准: l）
+	{factors: map[string]float64{
+		"ml": 0.001, "l": 1, "liter": 1, "liters": 1,
+		"floz": 0.0295735296, "cup": 0.2365882365, "cups": 0.2365882365,
+		"pt": 0.473176473, "pint": 0.473176473, "pints": 0.473176473,
+		"qt": 0.946352946, "quart": 0.946352946, "quarts": 0.946352946,
+		"gal": 3.785411784, "gallon": 3.785411784, "gallons": 3.785411784,
+	}},
+	// 面积（基准: m2）
+	{factors: map[string]float64{
+		"mm2": 1e-6, "cm2": 1e-4, "m2": 1, "km2": 1e6,
+		"ft2": 0.09290304, "yd2": 0.83612736,
+		"acre": 4046.8564224, "acres": 4046.8564224,
+		"ha": 10000, "hectare": 10000, "hectares": 10000,
+	}},
+	// 速度（基准: mps）
+	{factors: map[string]float64{
+		"mps": 1, "kmh": 1.0 / 3.6, "kph": 1.0 / 3.6,
+		"mph": 0.44704, "knot": 0.5144444444, "knots": 0.5144444444,
+	}},
+}
+
+// currencyToUSD 是离线内置参考汇率表（相对于 USD 的近似汇率，无网络依赖）。
+// 如需实时汇率，用户可后续在应用设置中接入外部数据源。
+var currencyToUSD = map[string]float64{
+	"usd": 1.0,
+	"eur": 1.08,
+	"cny": 1.0 / 7.25,
+	"rmb": 1.0 / 7.25,
+	"jpy": 1.0 / 155.0,
+	"gbp": 1.27,
+	"hkd": 1.0 / 7.80,
+	"twd": 1.0 / 32.5,
+	"krw": 1.0 / 1380.0,
+	"aud": 0.66,
+	"cad": 0.72,
+	"chf": 1.13,
+	"sgd": 0.74,
+	"inr": 1.0 / 84.0,
+	"sek": 1.0 / 10.6,
+	"nok": 1.0 / 10.9,
+	"btc": 95000.0,
+	"eth": 3400.0,
+}
+
+func normalizeCurrencyCode(code string) string {
+	lower := strings.ToLower(code)
+	if lower == "rmb" {
+		return "CNY"
+	}
+	return strings.ToUpper(lower)
 }
 
 func convertUnit(val float64, src, dst string) (float64, string, bool) {
 	s := strings.ToLower(strings.TrimPrefix(src, "°"))
 	d := strings.ToLower(strings.TrimPrefix(dst, "°"))
+	if sf, ok1 := currencyToUSD[s]; ok1 {
+		if df, ok2 := currencyToUSD[d]; ok2 {
+			return val * sf / df, normalizeCurrencyCode(d), true
+		}
+	}
 	if s == d {
 		return val, d, true
 	}
@@ -675,11 +758,48 @@ func callBuiltin(name string, args []float64) (float64, bool) {
 			return 0, false
 		}
 		return math.Log(args[0]), true
-	case "log":
+	case "log", "log10":
 		if len(args) != 1 || args[0] <= 0 {
 			return 0, false
 		}
 		return math.Log10(args[0]), true
+	case "log2":
+		if len(args) != 1 || args[0] <= 0 {
+			return 0, false
+		}
+		return math.Log2(args[0]), true
+	case "exp":
+		if len(args) != 1 {
+			return 0, false
+		}
+		return math.Exp(args[0]), true
+	case "sign":
+		if len(args) != 1 {
+			return 0, false
+		}
+		switch {
+		case args[0] > 0:
+			return 1, true
+		case args[0] < 0:
+			return -1, true
+		default:
+			return 0, true
+		}
+	case "trunc":
+		if len(args) != 1 {
+			return 0, false
+		}
+		return math.Trunc(args[0]), true
+	case "deg":
+		if len(args) != 1 {
+			return 0, false
+		}
+		return args[0] * 180 / math.Pi, true
+	case "rad":
+		if len(args) != 1 {
+			return 0, false
+		}
+		return args[0] * math.Pi / 180, true
 	case "pow":
 		if len(args) != 2 {
 			return 0, false

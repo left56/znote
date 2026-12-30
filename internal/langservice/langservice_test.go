@@ -100,3 +100,123 @@ func TestFormatAndFold(t *testing.T) {
 		t.Fatal("期望 JSON 扫描出折叠区间")
 	}
 }
+
+func TestExtended41LanguagesHighlightDetectFormatAndAliases(t *testing.T) {
+	if len(blockengine.SupportedLanguages) < 40 {
+		t.Fatalf("SupportedLanguages 数量应至少为 40，实际 %d", len(blockengine.SupportedLanguages))
+	}
+
+	samples := map[string]string{
+		blockengine.LangPython:     `@decorator def greet(name: str): return "你好"`,
+		blockengine.LangRust:       `#[derive(Debug)] pub fn hello() -> String { println!("hi") }`,
+		blockengine.LangJava:       `public class App { String s = "中文"; }`,
+		blockengine.LangKotlin:     `data class User(val id: Int, val name: String)`,
+		blockengine.LangSwift:      `guard let url = URL(string: "https://a.b") else { return }`,
+		blockengine.LangDart:       `class Card extends Widget { final String title = "hi"; }`,
+		blockengine.LangScala:      `case class Point(x: Int, y: Int) // note`,
+		blockengine.LangGroovy:     `def msg = "gradle" // comment`,
+		blockengine.LangC:          `#include <stdio.h>`,
+		blockengine.LangCPP:        `std::vector<int> nums = {1, 2, 3}; // cpp`,
+		blockengine.LangCSharp:     `public record Note(string Title); // cs`,
+		blockengine.LangPHP:        `<?php $user = "znote"; echo $user; ?>`,
+		blockengine.LangRuby:       `def greet(name); puts :ok; end # rb`,
+		blockengine.LangLua:        `local name = "lua" -- comment`,
+		blockengine.LangElixir:     `defmodule App do IO.puts(:ok) end`,
+		blockengine.LangErlang:     `-module(app). % Var = 1`,
+		blockengine.LangClojure:    `(defn greet [x] :ok) ; clj`,
+		blockengine.LangJSX:        `const el = <div>Hello</div>; // jsx`,
+		blockengine.LangTSX:        `const el: any = <div>Hello</div>; // tsx`,
+		blockengine.LangVue:        `<template><div v-if="ok">hi</div></template>`,
+		blockengine.LangXML:        `<?xml version="1.0"?><root><item>1</item></root>`,
+		blockengine.LangTOML:       `[package]`,
+		blockengine.LangINI:        `host = localhost`,
+		blockengine.LangCSV:        `id,name,score`,
+		blockengine.LangDockerfile: `FROM golang:1.23-alpine`,
+		blockengine.LangGraphQL:    `query GetUser($id: ID!) { user { name } }`,
+		blockengine.LangMermaid:    `flowchart LR A --> B`,
+		blockengine.LangDiff:       `+added line with 中文`,
+		blockengine.LangHTTP:       `GET https://api.example.com/v1/users HTTP/1.1`,
+		blockengine.LangMath:       `budget = 100 EUR in USD`,
+	}
+
+	var buf []Token
+	for _, lang := range blockengine.SupportedLanguages {
+		line, ok := samples[lang]
+		if !ok {
+			switch lang {
+			case blockengine.LangGo:
+				line = `func main() { return }`
+			case blockengine.LangJavaScript:
+				line = `const a = 1;`
+			case blockengine.LangTypeScript:
+				line = `const a: number = 1;`
+			case blockengine.LangHTML:
+				line = `<div>hi</div>`
+			case blockengine.LangCSS:
+				line = `.a { color: #fff; }`
+			case blockengine.LangJSON:
+				line = `{"a": 1}`
+			case blockengine.LangSQL:
+				line = `SELECT 1 FROM t;`
+			case blockengine.LangYAML:
+				line = `name: znote`
+			case blockengine.LangMarkdown:
+				line = `# title`
+			case blockengine.LangShell:
+				line = `export A=1`
+			case blockengine.LangText:
+				line = `plain text`
+			}
+		}
+		buf = HighlightLine(lang, line, buf)
+		if lang != blockengine.LangText && len(buf) == 0 {
+			t.Errorf("扩展语言 %s 未输出高亮 Token (line=%q)", lang, line)
+		}
+		prevEnd := 0
+		for _, tok := range buf {
+			if tok.Start < prevEnd || tok.End <= tok.Start || tok.End > len(line) {
+				t.Errorf("扩展语言 %s Token 区间非法: %+v", lang, tok)
+			}
+			if !utf8.RuneStart(line[tok.Start]) || (tok.End < len(line) && !utf8.RuneStart(line[tok.End])) {
+				t.Errorf("扩展语言 %s 破坏 UTF-8 边界: %+v", lang, tok)
+			}
+			prevEnd = tok.End
+		}
+	}
+
+	// 检测新增语言识别
+	detectCases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"Python", "def hello(name):\n    print(name)\n", blockengine.LangPython},
+		{"Rust", "#[derive(Debug)]\npub fn run() {\n    println!(\"ok\");\n}\n", blockengine.LangRust},
+		{"Java", "public class Main {\n  public static void main(String[] args) {}\n}", blockengine.LangJava},
+		{"CPP", "#include <iostream>\nint main() { std::cout << 1; }", blockengine.LangCPP},
+		{"CSharp", "using System;\nConsole.WriteLine(\"hi\");", blockengine.LangCSharp},
+		{"PHP", "<?php\n$a = 1;\necho $a;", blockengine.LangPHP},
+		{"XML", "<?xml version=\"1.0\"?>\n<note><a>1</a></note>", blockengine.LangXML},
+		{"Dockerfile", "FROM alpine:3.19\nWORKDIR /app\nCOPY . .\n", blockengine.LangDockerfile},
+		{"HTTP", "GET https://example.com/api HTTP/1.1\nAuthorization: Bearer xyz\n", blockengine.LangHTTP},
+		{"GraphQL", "query GetUser {\n  user { id name }\n}\n", blockengine.LangGraphQL},
+		{"Mermaid", "flowchart LR\n  A --> B\n", blockengine.LangMermaid},
+		{"Diff", "diff --git a/a.go b/a.go\n+hello\n-world\n", blockengine.LangDiff},
+		{"TOML", "[server]\ntitle = \"znote\"\n", blockengine.LangTOML},
+		{"CSV", "id,name,age\n1,Alice,30\n2,Bob,25\n", blockengine.LangCSV},
+	}
+	for _, tc := range detectCases {
+		if got := Detect(tc.text); got != tc.want {
+			t.Errorf("%s: Detect = %q, 期望 %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 别名模糊检索与 JSON 压缩
+	if !MatchesQuery(blockengine.LangPython, "py") || !MatchesQuery(blockengine.LangRust, "rs") || !MatchesQuery(blockengine.LangCPP, "c++") || !MatchesQuery(blockengine.LangCSharp, "c#") {
+		t.Fatal("MatchesQuery 别名检索失败")
+	}
+	minified, err := MinifyJSON("{\n  \"a\": 1,\n  \"b\": [2, 3]\n}")
+	if err != nil || minified != `{"a":1,"b":[2,3]}` {
+		t.Fatalf("MinifyJSON = %q err=%v", minified, err)
+	}
+}

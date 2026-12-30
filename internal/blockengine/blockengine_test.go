@@ -253,3 +253,34 @@ func TestBlockCreateBeforeEndsSplitAndExtract(t *testing.T) {
 		t.Fatalf("移除后块数量应为 4，实际 %d", len(idx.Blocks))
 	}
 }
+
+func TestDuplicateAndMoveBlock(t *testing.T) {
+	b := editorcore.NewMemoryBackend("∞∞∞markdown\nfirst\n∞∞∞go\npackage main\n∞∞∞json\n{\"ok\":true}")
+	idx := Parse(b.String(), nil)
+	mem := NewBlockCursorMemory()
+
+	// 复制第 2 块（Go）
+	idx = DuplicateBlock(b, idx, 1, mem)
+	if len(idx.Blocks) != 4 {
+		t.Fatalf("复制块后应有 4 块，实际 %d", len(idx.Blocks))
+	}
+	if idx.Blocks[2].Language != LangGo || idx.BlockContent(idx.Blocks[2]) != "package main" {
+		t.Fatalf("复制块内容异常: %+v %q", idx.Blocks[2], idx.BlockContent(idx.Blocks[2]))
+	}
+
+	// 将第 1 块（index 1）上移到 index 0
+	var moved bool
+	idx, moved = MoveBlock(b, idx, 1, -1, mem)
+	if !moved || idx.Blocks[0].Language != LangGo || idx.Blocks[1].Language != LangMarkdown {
+		t.Fatalf("上移块异常: moved=%v b0=%s b1=%s", moved, idx.Blocks[0].Language, idx.Blocks[1].Language)
+	}
+	// 顶块继续上移应返回 false
+	if _, ok := MoveBlock(b, idx, 0, -1, mem); ok {
+		t.Fatal("首块上移应返回 false")
+	}
+	// 将顶块下移回 index 1
+	idx, moved = MoveBlock(b, idx, 0, 1, mem)
+	if !moved || idx.Blocks[0].Language != LangMarkdown || idx.Blocks[1].Language != LangGo {
+		t.Fatalf("下移块异常: moved=%v b0=%s b1=%s", moved, idx.Blocks[0].Language, idx.Blocks[1].Language)
+	}
+}

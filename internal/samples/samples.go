@@ -264,10 +264,51 @@ const sampleHTMLCSS = `∞∞∞html
 }
 `
 
+const samplePolyglot = `∞∞∞python
+# Python 示例：支持 @decorator、"""docstring""" 与别名 py 检索
+@dataclass
+class NoteItem:
+    title: str
+    done: bool = False
+
+def summarize(items: list[NoteItem]) -> str:
+    return f"已完成 {sum(1 for i in items if i.done)} 项"
+∞∞∞rust
+#[derive(Debug, Clone)]
+pub struct Scratch {
+    pub title: String,
+    pub lines: usize,
+}
+
+pub fn render_status(s: &Scratch) -> String {
+    format!("{}: {} lines", s.title, s.lines)
+}
+∞∞∞css
+.heynote-theme {
+  accent: #3f9f6d;
+  surface: rgb(245, 248, 246);
+  highlight: hsl(149, 44%, 44%);
+  muted: rgba(34, 43, 38, 0.72);
+}
+∞∞∞http
+### 查询工作区状态
+GET https://api.heynote.local/v1/buffers HTTP/1.1
+Authorization: Bearer demo-token
+Content-Type: application/json
+∞∞∞math
+// 离线参考汇率换算（支持 USD / EUR / CNY / JPY / GBP / HKD 等）
+budget = 100 EUR in USD
+budget * 2
+100 USD to CNY
+120 kmh in mph
+5 m2 in ft2
+`
+
 // All 返回内置示例列表（不含动态生成的 1MB 大文档以外的高开销项；1MB 文档按需缓存）。
 func All() []Sample {
 	return []Sample{
 		{ID: "workspace", Title: "多语言工作区", Description: "包含 Markdown/Go/JSON/SQL/YAML/Shell/Math 的综合示例", Content: sampleMixedWorkspace},
+		{ID: "polyglot", Title: "多语言与高级特性", Description: "Python/Rust/CSS 行内颜色预览/HTTP/汇率 Math Block", Content: samplePolyglot},
 		{ID: "math", Title: "Math 计算块", Description: "实时表达式、中文变量、百分比、分段汇总与单位换算", Content: sampleMath},
 		{ID: "html-css", Title: "HTML / CSS", Description: "前端标签与样式语法高亮与格式化", Content: sampleHTMLCSS},
 		{ID: "cjk-ime", Title: "中英混排 / IME", Description: "中文、Emoji、ZWJ 簇与 UTF-16 代理对专项样本", Content: sampleCJKIME},

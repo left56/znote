@@ -270,4 +270,16 @@ func main() {
 		_ = sess.Frame()
 		_ = sess.Rest()
 	})
+
+	// 10. Heynote 文档扩展：Python/Rust/CSS 行内颜色预览色块 + HTTP + 汇率换算 Math Block
+	capture(filepath.Join(outDir, "10-polyglot-colors-currency.png"), vivaadapter.Options{
+		InitialSampleID: "polyglot",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	}, func(a *vivaadapter.App, sess *headless.Session) {
+		a.SetShowSidebar(false)
+		a.JumpToBlock(2)
+		_ = sess.Frame()
+		a.Code().SetScrollY(0)
+	})
 }

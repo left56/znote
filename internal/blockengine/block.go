@@ -7,38 +7,96 @@ import "strings"
 // DelimiterPrefix 是块分隔符行的固定前缀（与 Heynote 的 ∞∞∞ 保持一致）。
 const DelimiterPrefix = "∞∞∞"
 
-// 支持的 12 种规范化语言标识符（默认使用 Markdown 作为隐式首块语言）。
+// 支持的 41 种规范化语言标识符（全面对齐 Heynote 官方文档，默认使用 Markdown）。
 const (
 	LangMarkdown   = "markdown"
 	LangText       = "text"
 	LangGo         = "go"
 	LangJavaScript = "javascript"
 	LangTypeScript = "typescript"
+	LangJSX        = "jsx"
+	LangTSX        = "tsx"
+	LangVue        = "vue"
 	LangHTML       = "html"
 	LangCSS        = "css"
+	LangXML        = "xml"
 	LangJSON       = "json"
 	LangSQL        = "sql"
 	LangYAML       = "yaml"
+	LangTOML       = "toml"
+	LangINI        = "ini"
+	LangCSV        = "csv"
 	LangShell      = "shell"
+	LangDockerfile = "dockerfile"
+	LangGraphQL    = "graphql"
+	LangMermaid    = "mermaid"
+	LangDiff       = "diff"
+	LangHTTP       = "http"
 	LangMath       = "math"
+	LangPython     = "python"
+	LangRust       = "rust"
+	LangJava       = "java"
+	LangKotlin     = "kotlin"
+	LangSwift      = "swift"
+	LangDart       = "dart"
+	LangScala      = "scala"
+	LangGroovy     = "groovy"
+	LangC          = "c"
+	LangCPP        = "cpp"
+	LangCSharp     = "csharp"
+	LangPHP        = "php"
+	LangRuby       = "ruby"
+	LangLua        = "lua"
+	LangElixir     = "elixir"
+	LangErlang     = "erlang"
+	LangClojure    = "clojure"
 	// DefaultLanguage 是无显式分隔符或新建块时的默认语言。
 	DefaultLanguage = LangMarkdown
 )
 
-// SupportedLanguages 返回按界面展示顺序排列的支持语言列表。
+// SupportedLanguages 返回按界面展示顺序排列的 41 种支持语言列表。
 var SupportedLanguages = []string{
 	LangMarkdown,
 	LangText,
-	LangGo,
+	LangMath,
+	LangJSON,
 	LangJavaScript,
 	LangTypeScript,
+	LangJSX,
+	LangTSX,
 	LangHTML,
 	LangCSS,
-	LangJSON,
+	LangVue,
+	LangXML,
+	LangGo,
+	LangPython,
+	LangRust,
 	LangSQL,
 	LangYAML,
+	LangTOML,
+	LangINI,
+	LangCSV,
 	LangShell,
-	LangMath,
+	LangDockerfile,
+	LangHTTP,
+	LangGraphQL,
+	LangMermaid,
+	LangDiff,
+	LangC,
+	LangCPP,
+	LangCSharp,
+	LangJava,
+	LangKotlin,
+	LangSwift,
+	LangDart,
+	LangScala,
+	LangGroovy,
+	LangPHP,
+	LangRuby,
+	LangLua,
+	LangElixir,
+	LangErlang,
+	LangClojure,
 }
 
 // Block 表示单文档中的一个逻辑内容块。
@@ -81,22 +139,80 @@ func NormalizeLanguage(raw string) string {
 		return LangJavaScript
 	case "ts", "typescript", "mts", "cts":
 		return LangTypeScript
+	case "jsx", "react":
+		return LangJSX
+	case "tsx":
+		return LangTSX
+	case "vue", "sfc":
+		return LangVue
 	case "html", "htm":
 		return LangHTML
-	case "css", "scss", "less":
+	case "css", "scss", "sass", "less":
 		return LangCSS
-	case "json", "jsonc":
+	case "xml", "svg", "plist", "xhtml":
+		return LangXML
+	case "json", "jsonc", "json5":
 		return LangJSON
-	case "sql", "sqlite", "postgres", "mysql":
+	case "sql", "sqlite", "postgres", "postgresql", "mysql", "mariadb":
 		return LangSQL
 	case "yml", "yaml":
 		return LangYAML
+	case "toml":
+		return LangTOML
+	case "ini", "conf", "cfg", "properties", "env", "dotenv":
+		return LangINI
+	case "csv", "tsv":
+		return LangCSV
 	case "md", "markdown":
 		return LangMarkdown
-	case "sh", "bash", "zsh", "shell":
+	case "sh", "bash", "zsh", "shell", "fish", "console":
 		return LangShell
+	case "docker", "dockerfile":
+		return LangDockerfile
+	case "gql", "graphql":
+		return LangGraphQL
+	case "mermaid", "mmd":
+		return LangMermaid
+	case "diff", "patch":
+		return LangDiff
+	case "http", "rest", "curl":
+		return LangHTTP
 	case "math", "calc", "calculator":
 		return LangMath
+	case "py", "python", "python3", "py3":
+		return LangPython
+	case "rs", "rust":
+		return LangRust
+	case "java":
+		return LangJava
+	case "kt", "kts", "kotlin":
+		return LangKotlin
+	case "swift":
+		return LangSwift
+	case "dart":
+		return LangDart
+	case "scala", "sc":
+		return LangScala
+	case "groovy", "gradle":
+		return LangGroovy
+	case "c":
+		return LangC
+	case "cpp", "c++", "cc", "cxx", "h", "hpp", "hh":
+		return LangCPP
+	case "cs", "c#", "csharp", "dotnet":
+		return LangCSharp
+	case "php":
+		return LangPHP
+	case "rb", "ruby":
+		return LangRuby
+	case "lua":
+		return LangLua
+	case "ex", "exs", "elixir":
+		return LangElixir
+	case "erl", "hrl", "erlang":
+		return LangErlang
+	case "clj", "cljs", "cljc", "edn", "clojure":
+		return LangClojure
 	default:
 		return LangText
 	}

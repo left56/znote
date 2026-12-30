@@ -141,4 +141,23 @@ func TestWorkspaceOpenTabsPersistenceAndClosePreservesBuffer(t *testing.T) {
 	if len(ws2.Index().OpenTabs) != 2 {
 		t.Fatalf("OpenTab 后数量应为 2: %v", ws2.Index().OpenTabs)
 	}
+
+	// 偏好设置持久化验证
+	ac := false
+	ad := false
+	ws2.Index().DefaultLanguage = "python"
+	ws2.Index().FontSize = 16
+	ws2.Index().AutoCloseBrackets = &ac
+	ws2.Index().AutoDetectOnPaste = &ad
+	if err := ws2.SaveIndex(); err != nil {
+		t.Fatalf("SaveIndex 失败: %v", err)
+	}
+	ws3, err := NewWorkspaceStore(dir, "unused", false)
+	if err != nil {
+		t.Fatalf("第三次加载失败: %v", err)
+	}
+	idx := ws3.Index()
+	if idx.DefaultLanguage != "python" || idx.FontSize != 16 || *idx.AutoCloseBrackets || *idx.AutoDetectOnPaste {
+		t.Fatalf("偏好设置重启未恢复: %+v", idx)
+	}
 }

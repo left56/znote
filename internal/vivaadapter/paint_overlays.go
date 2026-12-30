@@ -272,6 +272,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 
 			// 3. 图片引用行尾紧跟「复制图片」与「预览」紧凑胶囊按钮
 			lineText := proj.LineSlice(dispLine)
+			hasImgPills := false
 			if len(lineText) > 0 && containsImageToken(lineText) {
 				docLineStart := pb.DocStart
 				if docLine >= 0 && docLine < len(a.index.LineStarts) {
@@ -282,6 +283,16 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 					lineEndX, anchorY, okA := lineEndAnchor(dispLine)
 					if okA {
 						a.drawImageRowPills(canvas, parts, docLine, refs[0], lineEndX, anchorY, contentX, rightEdge, lineHeight, cellHeight, size, now)
+						hasImgPills = true
+					}
+				}
+			}
+
+			// 3b. 行内颜色预览色块（Heynote 特色：支持 #hex / rgb() / rgba() / hsl() / hsla()）
+			if !hasImgPills && len(lineText) > 0 && supportsColorPreview(pb.Language) {
+				if colors := extractLineColors(lineText); len(colors) > 0 {
+					if lineEndX, anchorY, okA := lineEndAnchor(dispLine); okA {
+						a.drawLineColorSwatches(canvas, parts, docLine, colors, lineEndX, anchorY, contentX, rightEdge, lineHeight, now)
 					}
 				}
 			}

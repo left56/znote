@@ -42,16 +42,41 @@ type BufferMeta struct {
 
 // WorkspaceIndex 是多缓冲区与文件夹工作区的总索引文件（workspace.json）。
 type WorkspaceIndex struct {
-	Version        int          `json:"version"`
-	ActiveBufferID string       `json:"active_buffer_id"`
-	OpenTabs       []string     `json:"open_tabs,omitempty"`
-	Folders        []Folder     `json:"folders"`
-	Buffers        []BufferMeta `json:"buffers"`
-	DarkTheme      bool         `json:"dark_theme"`
-	Wrap           bool         `json:"wrap"`
-	ShowSidebar    bool         `json:"show_sidebar"`
-	CleanExit      bool         `json:"clean_exit"`
-	NextSeq        int          `json:"next_seq"`
+	Version           int          `json:"version"`
+	ActiveBufferID    string       `json:"active_buffer_id"`
+	OpenTabs          []string     `json:"open_tabs,omitempty"`
+	Folders           []Folder     `json:"folders"`
+	Buffers           []BufferMeta `json:"buffers"`
+	DarkTheme         bool         `json:"dark_theme"`
+	Wrap              bool         `json:"wrap"`
+	ShowSidebar       bool         `json:"show_sidebar"`
+	DefaultLanguage   string       `json:"default_language,omitempty"`
+	FontSize          float32      `json:"font_size,omitempty"`
+	AutoCloseBrackets *bool        `json:"auto_close_brackets,omitempty"`
+	AutoDetectOnPaste *bool        `json:"auto_detect_on_paste,omitempty"`
+	CleanExit         bool         `json:"clean_exit"`
+	NextSeq           int          `json:"next_seq"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func (ws *WorkspaceStore) normalizePreferences() {
+	if strings.TrimSpace(ws.index.DefaultLanguage) == "" {
+		ws.index.DefaultLanguage = "markdown"
+	}
+	if ws.index.FontSize <= 0 {
+		ws.index.FontSize = 14
+	} else if ws.index.FontSize < 11 {
+		ws.index.FontSize = 11
+	} else if ws.index.FontSize > 24 {
+		ws.index.FontSize = 24
+	}
+	if ws.index.AutoCloseBrackets == nil {
+		ws.index.AutoCloseBrackets = boolPtr(true)
+	}
+	if ws.index.AutoDetectOnPaste == nil {
+		ws.index.AutoDetectOnPaste = boolPtr(true)
+	}
 }
 
 // WorkspaceStore 管理文件夹、多缓冲区及粘贴的图片资源（assets/）。
@@ -94,6 +119,7 @@ func NewWorkspaceStore(dir, defaultContent string, defaultDark bool) (*Workspace
 			NextSeq:     2,
 		}
 		ws.memBuffers[bufID] = defaultContent
+		ws.normalizePreferences()
 		return ws, nil
 	}
 
@@ -111,6 +137,7 @@ func NewWorkspaceStore(dir, defaultContent string, defaultDark bool) (*Workspace
 				ws.index.ActiveBufferID = ws.index.Buffers[0].ID
 			}
 			ws.ensureOpenTabs()
+			ws.normalizePreferences()
 			return ws, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -156,6 +183,7 @@ func NewWorkspaceStore(dir, defaultContent string, defaultDark bool) (*Workspace
 		CleanExit:   true,
 		NextSeq:     2,
 	}
+	ws.normalizePreferences()
 	if err := ws.SaveBufferContent(bufID, initialContent); err != nil {
 		return nil, err
 	}

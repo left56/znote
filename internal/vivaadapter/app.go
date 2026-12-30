@@ -133,6 +133,18 @@ type App struct {
 	previewImageLine    int
 	previewImageOpen    bool
 
+	// 行内颜色预览色块（Heynote 特色：点击快速复制颜色字面量）
+	colorSwatches   []colorSwatchHit
+	colorSwatchByID map[gfx.ID]colorSwatchHit
+	copiedColorText string
+	copiedColorAt   time.Time
+
+	// 用户偏好设置（持久化在 workspace.json）
+	defaultLanguage   string
+	fontSize          float32
+	autoCloseBrackets bool
+	autoDetectOnPaste bool
+
 	// 全局弹窗状态（命令面板 / 笔记选择器 / 语言选择器 / 移动块 / 文件夹 / 重命名）
 	activeModal   ModalKind
 	modalOpen     bool
@@ -211,6 +223,22 @@ func NewApp(opts Options) (*App, error) {
 		wrap = idxState.Wrap
 		showSidebar = idxState.ShowSidebar
 	}
+	defaultLang := blockengine.DefaultLanguage
+	if idxState.DefaultLanguage != "" {
+		defaultLang = blockengine.NormalizeLanguage(idxState.DefaultLanguage)
+	}
+	fontSize := idxState.FontSize
+	if fontSize < 11 || fontSize > 24 {
+		fontSize = 14
+	}
+	autoCloseBrackets := true
+	if idxState.AutoCloseBrackets != nil {
+		autoCloseBrackets = *idxState.AutoCloseBrackets
+	}
+	autoDetectOnPaste := true
+	if idxState.AutoDetectOnPaste != nil {
+		autoDetectOnPaste = *idxState.AutoDetectOnPaste
+	}
 
 	activeMeta, _ := ws.ActiveBuffer()
 	initialText, err := ws.LoadBufferContent(activeMeta.ID)
@@ -258,6 +286,11 @@ func NewApp(opts Options) (*App, error) {
 		imgCache:            newImageBitmapCache(),
 		clipboardWriteImage: vivaapp.SetClipboardImage,
 		imagePillByID:       make(map[gfx.ID]imagePillHit),
+		colorSwatchByID:     make(map[gfx.ID]colorSwatchHit),
+		defaultLanguage:     defaultLang,
+		fontSize:            fontSize,
+		autoCloseBrackets:   autoCloseBrackets,
+		autoDetectOnPaste:   autoDetectOnPaste,
 		showSidebar:    showSidebar,
 		wrap:           wrap,
 		sampleList:     allSamples,
@@ -275,6 +308,7 @@ func NewApp(opts Options) (*App, error) {
 			ScrollbarID:           codeeditor.Shown,
 			HorizontalScrollbarID: codeeditor.Shown,
 			Wrap:                  wrap,
+			FontSize:              fontSize,
 			TabWidth:              4,
 		},
 	}
@@ -668,10 +702,250 @@ func (a *App) LoadSample(id string) bool {
 	return true
 }
 
+// DefaultLanguage 返回新建块的默认语言标识符。
+func (a *App) DefaultLanguage() string {
+	if a.defaultLanguage == "" {
+		return blockengine.DefaultLanguage
+	}
+	return a.defaultLanguage
+}
+
+// SetDefaultLanguage 设置新建块的默认语言标识符并持久化。
+func (a *App) SetDefaultLanguage(lang string) {
+	norm := blockengine.NormalizeLanguage(lang)
+	a.defaultLanguage = norm
+	a.savePrefs()
+	a.statusNotice = "默认新块语言: " + langservice.DisplayName(norm)
+}
+
+// FontSize 返回当前编辑器字号（px）。
+func (a *App) FontSize() float32 {
+	if a.fontSize <= 0 {
+		return 14
+	}
+	return a.fontSize
+}
+
+// SetFontSize 设置编辑器字号（夹紧在 11..24px）并持久化。
+func (a *App) SetFontSize(sz float32) {
+	if sz < 11 {
+		sz = 11
+	} else if sz > 24 {
+		sz = 24
+	}
+	a.fontSize = sz
+	a.snapshot.FontSize = sz
+	a.savePrefs()
+	a.statusNotice = fmt.Sprintf("字号已调整为 %.0fpx", sz)
+}
+
+// ZoomFont 相对增减编辑器字号。
+func (a *App) ZoomFont(delta float32) {
+	a.SetFontSize(a.FontSize() + delta)
+}
+
+// ResetFontSize 重置编辑器字号为默认 14px。
+func (a *App) ResetFontSize() {
+	a.SetFontSize(14)
+}
+
+// AutoCloseBrackets 返回是否启用自动闭合括号与引号。
+func (a *App) AutoCloseBrackets() bool { return a.autoCloseBrackets }
+
+// SetAutoCloseBrackets 设置是否启用自动闭合括号并持久化。
+func (a *App) SetAutoCloseBrackets(on bool) {
+	a.autoCloseBrackets = on
+	a.syncDocumentState()
+	a.savePrefs()
+}
+
+// AutoDetectOnPaste 返回是否启用空默认块粘贴时自动识别语言。
+func (a *App) AutoDetectOnPaste() bool { return a.autoDetectOnPaste }
+
+// SetAutoDetectOnPaste 设置是否启用空默认块粘贴时自动识别语言并持久化。
+func (a *App) SetAutoDetectOnPaste(on bool) {
+	a.autoDetectOnPaste = on
+	a.savePrefs()
+}
+
+func (a *App) savePrefs() {
+	if a.workspace == nil {
+		return
+	}
+	idx := a.workspace.Index()
+	idx.DefaultLanguage = a.defaultLanguage
+	idx.FontSize = a.fontSize
+	ac := a.autoCloseBrackets
+	ad := a.autoDetectOnPaste
+	idx.AutoCloseBrackets = &ac
+	idx.AutoDetectOnPaste = &ad
+	_ = a.workspace.SaveIndex()
+}
+
+// DuplicateActiveBlock 在当前活动块下方复制一份相同语言与内容的块。
+func (a *App) DuplicateActiveBlock() {
+	if a.index == nil || len(a.index.Blocks) == 0 {
+		return
+	}
+	a.index = blockengine.DuplicateBlock(a.backend, a.index, a.activeBlock, a.cursorMem)
+	a.markDocumentChanged()
+	a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
+	a.focusEditorPending = true
+	a.statusNotice = "已复制当前块"
+}
+
+// MoveActiveBlock 将当前块上移（delta=-1）或下移（delta=+1）一整块。
+func (a *App) MoveActiveBlock(delta int) bool {
+	if a.index == nil || len(a.index.Blocks) < 2 {
+		return false
+	}
+	next, ok := blockengine.MoveBlock(a.backend, a.index, a.activeBlock, delta, a.cursorMem)
+	if !ok {
+		return false
+	}
+	a.index = next
+	a.markDocumentChanged()
+	a.revealDocByte(a.doc.ByteOffset(a.doc.Caret()))
+	a.focusEditorPending = true
+	if delta < 0 {
+		a.statusNotice = "已上移当前块"
+	} else {
+		a.statusNotice = "已下移当前块"
+	}
+	return true
+}
+
+// ClearActiveBlock 清空当前活动块正文（保留块与语言标记）。
+func (a *App) ClearActiveBlock() {
+	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return
+	}
+	b := a.index.Blocks[a.activeBlock]
+	if b.ContentStart == b.ContentEnd {
+		return
+	}
+	sr, er := a.doc.RuneIndex(b.ContentStart), a.doc.RuneIndex(b.ContentEnd)
+	a.doc.ReplaceRange(text.Range{Start: sr, End: er}, "")
+	a.doc.SetSelection(text.Range{Start: sr, End: sr})
+	a.markDocumentChanged()
+	a.statusNotice = "已清空当前块"
+}
+
+// CopyActiveBlockContent 复制当前活动块的纯正文（不含分隔符行）到剪贴板。
+func (a *App) CopyActiveBlockContent() bool {
+	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return false
+	}
+	content := a.index.BlockContent(a.index.Blocks[a.activeBlock])
+	if a.clipboardWrite != nil {
+		if err := a.clipboardWrite(content); err != nil {
+			a.statusNotice = "复制失败: " + err.Error()
+			return false
+		}
+	}
+	a.statusNotice = "已复制当前块内容"
+	return true
+}
+
+// ApplyTextTransform 对当前选区（若有）或当前激活块正文（若无选区）应用纯文本转换（单步可撤销）。
+func (a *App) ApplyTextTransform(label string, fn func(string) (string, error)) bool {
+	if a.index == nil || len(a.index.Blocks) == 0 || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return false
+	}
+	b := a.index.Blocks[a.activeBlock]
+	sel := a.doc.Selection()
+	val := a.doc.String()
+	var sr, er text.Range
+	hasSelection := a.doc.SelectionCount() == 1 && sel.Start != sel.End
+	var sb, eb int
+	if hasSelection {
+		sb = a.doc.ByteOffset(sel.Start)
+		eb = a.doc.ByteOffset(sel.End)
+		if eb < sb {
+			sb, eb = eb, sb
+		}
+		sb = max(sb, b.ContentStart)
+		eb = min(eb, b.ContentEnd)
+		sr.Start = a.doc.RuneIndex(sb)
+		sr.End = a.doc.RuneIndex(eb)
+	} else {
+		sb, eb = b.ContentStart, b.ContentEnd
+		sr.Start = a.doc.RuneIndex(sb)
+		sr.End = a.doc.RuneIndex(eb)
+	}
+	_ = er
+	if eb <= sb || eb > len(val) {
+		a.statusNotice = "当前没有可转换的文本"
+		return false
+	}
+	out, err := fn(val[sb:eb])
+	if err != nil {
+		a.statusNotice = err.Error()
+		return false
+	}
+	if out == val[sb:eb] {
+		a.statusNotice = label + "：内容无变化"
+		return true
+	}
+	a.doc.ReplaceRange(sr, out)
+	if hasSelection {
+		newEnd := a.doc.RuneIndex(sb + len(out))
+		a.doc.SetSelection(text.Range{Start: sr.Start, End: newEnd})
+	} else {
+		a.doc.SetSelection(text.Range{Start: sr.Start, End: sr.Start})
+	}
+	a.markDocumentChanged()
+	a.statusNotice = "已执行：" + label
+	return true
+}
+
+// ToggleMarkdownCheckboxActive 切换当前行（或选区所在行）的 Markdown 复选框（- [ ] ↔ - [x]）。
+func (a *App) ToggleMarkdownCheckboxActive() bool {
+	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return false
+	}
+	b := a.index.Blocks[a.activeBlock]
+	val := a.doc.String()
+	sel := a.doc.Selection()
+	sb, eb := a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)
+	if eb < sb {
+		sb, eb = eb, sb
+	}
+	startLine := max(b.ContentStartLine, editorcore.PositionAt(val, sb).Line)
+	endCheck := eb
+	if eb > sb && eb <= len(val) && val[eb-1] == '\n' {
+		endCheck = eb - 1
+	}
+	endLine := min(b.EndLine, editorcore.PositionAt(val, endCheck).Line)
+	ls, _ := editorcore.LineByteRange(val, startLine)
+	_, le := editorcore.LineByteRange(val, endLine)
+	ls = max(ls, b.ContentStart)
+	le = min(le, b.ContentEnd)
+	if le < ls || le > len(val) {
+		return false
+	}
+	orig := val[ls:le]
+	next := editorcore.ToggleMarkdownCheckbox(orig)
+	if next == orig {
+		return false
+	}
+	sr, er := a.doc.RuneIndex(ls), a.doc.RuneIndex(le)
+	a.doc.ReplaceRange(text.Range{Start: sr, End: er}, next)
+	if sel.Start == sel.End {
+		newEnd := a.doc.RuneIndex(ls + len(next))
+		a.doc.SetSelection(text.Range{Start: newEnd, End: newEnd})
+	} else {
+		a.doc.SetSelection(text.Range{Start: sr, End: a.doc.RuneIndex(ls + len(next))})
+	}
+	a.markDocumentChanged()
+	a.statusNotice = "已切换复选框状态"
+	return true
+}
+
 // CreateBlockAfterActive 在当前活动块下方创建新块（⌘+Enter）。
 func (a *App) CreateBlockAfterActive(lang string) {
 	if lang == "" {
-		lang = blockengine.DefaultLanguage
+		lang = a.DefaultLanguage()
 	}
 	a.index = blockengine.CreateBlockAfter(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
 	a.markDocumentChanged()
@@ -683,7 +957,7 @@ func (a *App) CreateBlockAfterActive(lang string) {
 // CreateBlockBeforeActive 在当前活动块上方创建新块（⌥+Enter）。
 func (a *App) CreateBlockBeforeActive(lang string) {
 	if lang == "" {
-		lang = blockengine.DefaultLanguage
+		lang = a.DefaultLanguage()
 	}
 	a.index = blockengine.CreateBlockBefore(a.backend, a.index, a.activeBlock, lang, a.cursorMem)
 	a.markDocumentChanged()
@@ -695,7 +969,7 @@ func (a *App) CreateBlockBeforeActive(lang string) {
 // CreateBlockAtEnd 在缓冲区末尾添加新块（⌘+Shift+Enter）。
 func (a *App) CreateBlockAtEnd(lang string) {
 	if lang == "" {
-		lang = blockengine.DefaultLanguage
+		lang = a.DefaultLanguage()
 	}
 	a.index = blockengine.CreateBlockAtEnd(a.backend, a.index, lang, a.cursorMem)
 	a.markDocumentChanged()
@@ -707,7 +981,7 @@ func (a *App) CreateBlockAtEnd(lang string) {
 // CreateBlockAtStart 在缓冲区开头添加新块（⌥+Shift+Enter）。
 func (a *App) CreateBlockAtStart(lang string) {
 	if lang == "" {
-		lang = blockengine.DefaultLanguage
+		lang = a.DefaultLanguage()
 	}
 	a.index = blockengine.CreateBlockAtStart(a.backend, a.index, lang, a.cursorMem)
 	a.markDocumentChanged()
@@ -1250,6 +1524,12 @@ func (a *App) SaveNow() error {
 		idx.DarkTheme = a.darkTheme
 		idx.Wrap = a.wrap
 		idx.ShowSidebar = a.showSidebar
+		idx.DefaultLanguage = a.defaultLanguage
+		idx.FontSize = a.fontSize
+		ac := a.autoCloseBrackets
+		ad := a.autoDetectOnPaste
+		idx.AutoCloseBrackets = &ac
+		idx.AutoDetectOnPaste = &ad
 		if err := a.workspace.SaveIndex(); err != nil {
 			a.saveState = "保存失败"
 			return err
@@ -1341,7 +1621,11 @@ func (a *App) syncDocumentState() {
 		a.selectedLang = b.Language
 		a.cursorMem.Save(b, caretByte)
 		spec := langservice.Spec(b.Language)
-		a.backend.SetCode(spec.CodeOptions)
+		opts := spec.CodeOptions
+		if !a.autoCloseBrackets {
+			opts.AutoClose = false
+		}
+		a.backend.SetCode(opts)
 	}
 
 	// 陷阱 2 修复：ui/codeeditor.Editor 不会自动复制 SelectionRanges 和 ExtraCarets，必须手动同步。
@@ -1372,6 +1656,9 @@ func (a *App) syncDocumentState() {
 	a.syncDecorations()
 	a.syncFindState()
 	a.snapshot.Wrap = a.wrap
+	if a.fontSize > 0 {
+		a.snapshot.FontSize = a.fontSize
+	}
 }
 
 // syncDecorations 为自绘的块内独立行号槽固定预留 44px 宽度（无彩色左条，保持干净极简边框）。
@@ -1484,6 +1771,8 @@ func (a *App) View() {
 	clear(a.mathPillByID)
 	a.imagePills = a.imagePills[:0]
 	clear(a.imagePillByID)
+	a.colorSwatches = a.colorSwatches[:0]
+	clear(a.colorSwatchByID)
 
 	var editorArea ui.Box
 	ui.Column().Fill().Background(a.theme.Background).Children(func() {
@@ -2050,6 +2339,9 @@ func (a *App) renderStatusBar() {
 			}
 			if menu.Item("在当前块下方新建块 (⌘Enter)").Clicked() {
 				a.CreateBlockAfterActive(blockengine.DefaultLanguage)
+			}
+			if menu.Item("偏好设置 (⌘,)").Clicked() {
+				a.OpenModal(ModalSettings)
 			}
 			if menu.Item("自动检测当前块语言").Clicked() {
 				a.DetectActiveBlockLanguage()

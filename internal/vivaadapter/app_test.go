@@ -1202,6 +1202,115 @@ func TestZeroBlankLineDisplayProjectionAndTabClose(t *testing.T) {
 	}
 }
 
+func TestHeynoteDocsLanguagesFeaturesAndColorSwatches(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialSampleID: "polyglot",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	var copied string
+	a.SetClipboardWriter(func(s string) error {
+		copied = s
+		return nil
+	})
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("polyglot 首帧渲染失败: %v", err)
+	}
+
+	// 1. 验证行内颜色预览色块渲染与点击复制（#3f9f6d / rgb(...) / hsl(...)）
+	swatches := a.ColorSwatches()
+	if len(swatches) < 3 {
+		t.Fatalf("CSS 块应渲染至少 3 个行内颜色色块，实际 %d (%+v)", len(swatches), swatches)
+	}
+	target := swatches[0]
+	if err := sess.Click(target.Rect.X+target.Rect.Width/2, target.Rect.Y+target.Rect.Height/2); err != nil {
+		t.Fatalf("点击颜色色块失败: %v", err)
+	}
+	if copied != target.Text {
+		t.Fatalf("点击色块后剪贴板 = %q, 期望 %q", copied, target.Text)
+	}
+
+	// 2. 验证语言选择器别名搜索（py -> Python, rs -> Rust）
+	a.OpenModal(ModalLanguagePicker)
+	a.SetModalQuery("py")
+	items := a.currentModalItems()
+	if len(items) == 0 || !strings.HasPrefix(items[0].subtitle, blockengine.LangPython) {
+		t.Fatalf("语言选择器搜索 'py' 应命中 python: %+v", items)
+	}
+	a.SetModalQuery("rs")
+	items = a.currentModalItems()
+	foundRust := false
+	for _, it := range items {
+		if strings.HasPrefix(it.subtitle, blockengine.LangRust) {
+			foundRust = true
+		}
+	}
+	if !foundRust {
+		t.Fatalf("语言选择器搜索 'rs' 应命中 rust: %+v", items)
+	}
+	a.CloseModal()
+
+	// 3. 验证 ⌘+P 中输入 '>' 自动切换为命令面板
+	a.OpenModal(ModalBufferPicker)
+	a.SetModalQuery(">base64")
+	if a.ActiveModal() != ModalCommandPalette {
+		t.Fatalf("⌘+P 输入 '>' 应切换至命令面板，实际 %v", a.ActiveModal())
+	}
+	a.CloseModal()
+
+	// 4. 验证 ⌘+Shift+F 打开全局搜索、⌘+, 打开偏好设置、⌘+=/⌘+-/⌘+0 缩放字号
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "f"}); !res.Handled || a.SidebarTab() != SidebarTabSearch {
+		t.Fatal("⌘+Shift+F 应打开侧边栏全局搜索")
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: ","}); !res.Handled || a.ActiveModal() != ModalSettings {
+		t.Fatal("⌘+, 应打开偏好设置弹窗")
+	}
+	a.CloseModal()
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "="}); !res.Handled || a.FontSize() != 15 {
+		t.Fatalf("⌘+= 应放大字号至 15，实际 %v", a.FontSize())
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "-"}); !res.Handled || a.FontSize() != 14 {
+		t.Fatalf("⌘+- 应缩小字号至 14，实际 %v", a.FontSize())
+	}
+	a.SetFontSize(18)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "0"}); !res.Handled || a.FontSize() != 14 {
+		t.Fatalf("⌘+0 应重置字号至 14，实际 %v", a.FontSize())
+	}
+
+	// 5. 验证空默认块粘贴 JSON 自动识别并切换语言
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "")
+	a.syncDocumentState()
+	if !a.PasteText(`{"auto": true, "count": 3}`) {
+		t.Fatal("空默认块粘贴合法 JSON 应自动识别并处理")
+	}
+	if a.Index().Blocks[0].Language != blockengine.LangJSON {
+		t.Fatalf("自动识别后语言应为 json，实际 %q", a.Index().Blocks[0].Language)
+	}
+
+	// 6. 验证 ⌘+Shift+X 复选框切换、块复制、块移动、Base64 转换
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "∞∞∞markdown\n- [ ] task one\n∞∞∞text\nhello")
+	a.syncDocumentState()
+	a.JumpToBlock(0)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "x"}); !res.Handled || !strings.Contains(a.Doc().String(), "- [x] task one") {
+		t.Fatalf("⌘+Shift+X 切换复选框失败: %q", a.Doc().String())
+	}
+	a.JumpToBlock(1)
+	if !a.MoveActiveBlock(-1) || a.Index().Blocks[0].Language != blockengine.LangText {
+		t.Fatalf("上移块失败: %+v", a.Index().Blocks)
+	}
+	beforeDup := len(a.Index().Blocks)
+	a.DuplicateActiveBlock()
+	if len(a.Index().Blocks) != beforeDup+1 {
+		t.Fatalf("复制当前块后数量异常: %d", len(a.Index().Blocks))
+	}
+	if !a.ApplyTextTransform("Base64 编码", func(s string) (string, error) { return editorcore.Base64Encode(s), nil }) {
+		t.Fatal("Base64 转换失败")
+	}
+	if !strings.Contains(a.Doc().String(), "aGVsbG8=") {
+		t.Fatalf("Base64 结果异常: %q", a.Doc().String())
+	}
+}
+
 func lineIndexContaining(doc, substr string) int {
 	for i, line := range strings.Split(doc, "\n") {
 		if strings.Contains(line, substr) {

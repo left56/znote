@@ -91,3 +91,43 @@ time * 2
 		t.Fatalf("time * 2 = %q, 期望 130 minutes", res[4].Formatted)
 	}
 }
+
+func TestEvaluateBlockCurrencyUnitsAndExtraFunctions(t *testing.T) {
+	input := `budget = 100 EUR in USD
+budget * 2
+100 USD to CNY
+1000 ml in l
+10 m2 in ft2
+100 kmh in mph
+10
+20
+50
+median
+log2(8) + trunc(3.9)
+`
+	res := EvaluateBlock(input)
+	if !res[0].HasValue || res[0].Formatted != "108 USD" {
+		t.Fatalf("100 EUR in USD = %+v", res[0])
+	}
+	if !res[1].HasValue || res[1].Formatted != "216 USD" {
+		t.Fatalf("budget * 2 = %+v", res[1])
+	}
+	if !res[2].HasValue || res[2].Formatted != "725 CNY" {
+		t.Fatalf("100 USD to CNY = %+v", res[2])
+	}
+	if !res[3].HasValue || res[3].Formatted != "1 l" {
+		t.Fatalf("1000 ml in l = %+v", res[3])
+	}
+	if !res[4].HasValue || res[4].Unit != "ft2" {
+		t.Fatalf("10 m2 in ft2 = %+v", res[4])
+	}
+	if !res[5].HasValue || res[5].Unit != "mph" {
+		t.Fatalf("100 kmh in mph = %+v", res[5])
+	}
+	if !res[9].HasValue || res[9].Value < 10 {
+		t.Fatalf("median = %+v", res[9])
+	}
+	if !res[10].HasValue || res[10].Formatted != "6" {
+		t.Fatalf("log2(8)+trunc(3.9) = %+v", res[10])
+	}
+}
