@@ -29,7 +29,11 @@ endif
 
 RELEASE_BUILD_FLAGS := -trimpath -ldflags="-s -w"
 
+ifeq ($(GOOS),darwin)
+RELEASE_ARCHIVE := $(APP_NAME)-$(VERSION)-$(GOOS)-$(GOARCH).dmg
+else
 RELEASE_ARCHIVE := $(APP_NAME)-$(VERSION)-$(GOOS)-$(GOARCH).tar.gz
+endif
 TEST_ARCHIVE := $(APP_NAME)-test-$(VERSION)-$(GOOS)-$(GOARCH).tar.gz
 RELEASE_APP := $(DIST_DIR)/$(APP_NAME).app
 TEST_APP := $(DIST_DIR)/$(APP_NAME)-test.app
@@ -145,6 +149,7 @@ release-app: release-bin ## 生成 macOS Release 应用包 (dist/znote.app)
 		cp $(DIST_DIR)/$(APP_NAME) $(RELEASE_APP)/Contents/MacOS/$(APP_NAME); \
 		chmod +x $(RELEASE_APP)/Contents/MacOS/$(APP_NAME); \
 		cp assets/icon/AppIcon.icns $(RELEASE_APP)/Contents/Resources/AppIcon.icns; \
+		cp internal/fonts/assets/LICENSE.txt $(RELEASE_APP)/Contents/Resources/LICENSE-MapleMono.txt; \
 		printf '%s\n' \
 			'<?xml version="1.0" encoding="UTF-8"?>' \
 			'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -183,9 +188,14 @@ release-app: release-bin ## 生成 macOS Release 应用包 (dist/znote.app)
 		fi; \
 	fi
 
-release: release-bin release-app ## 打包 Release 版（二进制、.app、tar.gz 与 SHA256SUMS）
+release: release-bin release-app ## 打包 Release 版（macOS 生成 .dmg，其他平台生成 .tar.gz 及 SHA256SUMS）
 	@if [ "$(GOOS)" = "darwin" ]; then \
-		COPYFILE_DISABLE=1 tar -czf $(DIST_DIR)/$(RELEASE_ARCHIVE) -C $(DIST_DIR) $(APP_NAME) $(APP_NAME).app; \
+		rm -rf $(DIST_DIR)/.dmg-stage $(DIST_DIR)/$(RELEASE_ARCHIVE); \
+		mkdir -p $(DIST_DIR)/.dmg-stage; \
+		cp -R $(RELEASE_APP) $(DIST_DIR)/.dmg-stage/$(APP_NAME).app; \
+		ln -s /Applications $(DIST_DIR)/.dmg-stage/Applications; \
+		hdiutil create -volname "$(APP_NAME)" -srcfolder "$(DIST_DIR)/.dmg-stage" -ov -format UDZO "$(DIST_DIR)/$(RELEASE_ARCHIVE)"; \
+		rm -rf $(DIST_DIR)/.dmg-stage; \
 	else \
 		COPYFILE_DISABLE=1 tar -czf $(DIST_DIR)/$(RELEASE_ARCHIVE) -C $(DIST_DIR) $(APP_NAME); \
 	fi
@@ -219,18 +229,18 @@ release-upload-mac: release ## 在本地打包 macOS Release 并上传到 GitHub
 		gh release edit "$(VERSION)" --draft=false; \
 	fi
 
-release-all: ## 本地打包全部 6 平台 Release（macOS arm64/amd64 + Linux amd64/arm64 + Windows amd64/arm64）
-	@rm -rf $(DIST_DIR)/.stage
+release-all: ## 本地打包全部 6 平台 Release（macOS .dmg + Linux .tar.gz + Windows .zip）
+	@rm -rf $(DIST_DIR)/.stage $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.dmg $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.tar.gz $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.zip $(DIST_DIR)/SHA256SUMS.txt
 	@mkdir -p $(DIST_DIR)/.stage
 	@if [ "$(GOOS)" = "darwin" ]; then \
 		for arch in arm64 amd64; do \
 			echo "==> Building darwin/$$arch..."; \
 			stage="$(DIST_DIR)/.stage/darwin-$$arch"; \
 			mkdir -p "$$stage/$(APP_NAME).app/Contents/MacOS" "$$stage/$(APP_NAME).app/Contents/Resources"; \
-			CGO_ENABLED=1 GOOS=darwin GOARCH="$$arch" $(GO) build $(RELEASE_BUILD_FLAGS) -o "$$stage/$(APP_NAME)" ./cmd/znote; \
-			cp "$$stage/$(APP_NAME)" "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)"; \
+			CGO_ENABLED=1 GOOS=darwin GOARCH="$$arch" $(GO) build $(RELEASE_BUILD_FLAGS) -o "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)" ./cmd/znote; \
 			chmod +x "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)"; \
 			cp assets/icon/AppIcon.icns "$$stage/$(APP_NAME).app/Contents/Resources/AppIcon.icns"; \
+			cp internal/fonts/assets/LICENSE.txt "$$stage/$(APP_NAME).app/Contents/Resources/LICENSE-MapleMono.txt"; \
 			printf '%s\n' \
 				'<?xml version="1.0" encoding="UTF-8"?>' \
 				'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -267,9 +277,8 @@ release-all: ## 本地打包全部 6 平台 Release（macOS arm64/amd64 + Linux 
 			if command -v codesign >/dev/null 2>&1; then \
 				codesign --force --sign - "$$stage/$(APP_NAME).app" 2>/dev/null || echo "警告: ad-hoc codesign 未成功，跳过签名"; \
 			fi; \
-			cp README.md "$$stage/README.md"; \
-			cp internal/fonts/assets/LICENSE.txt "$$stage/LICENSE-MapleMono.txt"; \
-			COPYFILE_DISABLE=1 tar -czf "$(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-$$arch.tar.gz" -C "$$stage" $(APP_NAME) $(APP_NAME).app README.md LICENSE-MapleMono.txt; \
+			ln -s /Applications "$$stage/Applications"; \
+			hdiutil create -volname "$(APP_NAME)" -srcfolder "$$stage" -ov -format UDZO "$(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-$$arch.dmg"; \
 		done; \
 	else \
 		echo "当前宿主机非 macOS，跳过 darwin 构建"; \
@@ -297,8 +306,15 @@ release-all: ## 本地打包全部 6 平台 Release（macOS arm64/amd64 + Linux 
 		(cd "$(DIST_DIR)/.stage" && zip -qr "../$$stem.zip" "$$stem"); \
 	done
 	@rm -rf $(DIST_DIR)/.stage
-	@cd $(DIST_DIR) && shasum -a 256 $(APP_NAME)-$(VERSION)-*.tar.gz $(APP_NAME)-$(VERSION)-*.zip > SHA256SUMS.txt
-	@ls -lh $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.tar.gz $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.zip $(DIST_DIR)/SHA256SUMS.txt
+	@cd $(DIST_DIR) && { \
+		set --; \
+		for f in $(APP_NAME)-$(VERSION)-*.dmg $(APP_NAME)-$(VERSION)-*.tar.gz $(APP_NAME)-$(VERSION)-*.zip; do \
+			if [ -f "$$f" ]; then set -- "$$@" "$$f"; fi; \
+		done; \
+		if [ "$$#" -eq 0 ]; then echo "错误: 未生成任何发布包"; exit 1; fi; \
+		shasum -a 256 "$$@" > SHA256SUMS.txt; \
+		ls -lh "$$@" SHA256SUMS.txt; \
+	}
 
 release-upload-all: release-all ## 本地打包全 6 平台并上传到 GitHub Release（默认直接发布，DRAFT=1 设为草稿）
 	@if ! command -v gh >/dev/null 2>&1; then \
@@ -309,14 +325,19 @@ release-upload-all: release-all ## 本地打包全 6 平台并上传到 GitHub R
 		echo "错误: 请通过 VERSION=vX.Y.Z 指定发布标签（例如 make release-upload-all VERSION=v0.1.0）"; \
 		exit 1; \
 	fi
-	@if gh release view "$(VERSION)" >/dev/null 2>&1; then \
+	@set --; \
+	for f in $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.dmg $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.tar.gz $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.zip; do \
+		if [ -f "$$f" ]; then set -- "$$@" "$$f"; fi; \
+	done; \
+	if [ -f "$(DIST_DIR)/SHA256SUMS.txt" ]; then set -- "$$@" "$(DIST_DIR)/SHA256SUMS.txt"; fi; \
+	if gh release view "$(VERSION)" >/dev/null 2>&1; then \
 		echo "向已有 Release $(VERSION) 上传全平台构建产物..."; \
-		gh release upload "$(VERSION)" $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.tar.gz $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.zip $(DIST_DIR)/SHA256SUMS.txt --clobber; \
+		gh release upload "$(VERSION)" "$$@" --clobber; \
 	else \
 		draft_flag=""; \
 		if [ "$(DRAFT)" = "1" ]; then draft_flag="--draft"; fi; \
 		echo "创建 Release $(VERSION) 并上传全平台构建产物..."; \
-		gh release create "$(VERSION)" $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.tar.gz $(DIST_DIR)/$(APP_NAME)-$(VERSION)-*.zip $(DIST_DIR)/SHA256SUMS.txt \
+		gh release create "$(VERSION)" "$$@" \
 			$$draft_flag --title "$(VERSION)" --generate-notes; \
 	fi
 

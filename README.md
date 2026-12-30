@@ -38,8 +38,8 @@
 
 ### macOS
 
-1. 下载 `znote-<version>-darwin-arm64.tar.gz`（Apple Silicon）或 `znote-<version>-darwin-amd64.tar.gz`（Intel）并解压。
-2. 将解压后的 **`znote.app`**（全小写，无首字母大写）拖入 `/Applications/` 目录。
+1. 下载 `znote-<version>-darwin-arm64.dmg`（Apple Silicon）或 `znote-<version>-darwin-amd64.dmg`（Intel）并双击挂载磁盘镜像。
+2. 将镜像中的 **`znote.app`**（全小写，无首字母大写）拖入 **`Applications`**（`/Applications/`）快捷方式目录。
 3. 由于安装包当前仅使用 ad-hoc 本地签名、未经过 Apple Developer ID 公证，首次安装后需在终端执行以下命令清除 macOS 隔离属性（否则可能提示“已损坏，无法打开”或“无法验证开发者”）：
 
 ```bash
@@ -286,7 +286,7 @@ go build -tags vivahead -o bin/screenshot-gen ./cmd/screenshot-gen
 # 打包测试版（生成 dist/znote-test、dist/znote-test.app、tar.gz 与 SHA256SUMS-test）
 make package-test
 
-# 打包 Release 版（优化剥离符号，生成 dist/znote、dist/znote.app、tar.gz 与 SHA256SUMS）
+# 打包 Release 版（优化剥离符号，macOS 生成 dist/znote、dist/znote.app、.dmg 与 SHA256SUMS；其他平台生成 .tar.gz）
 make release
 
 # 清理构建产物（bin/ dist/ coverage.*）
@@ -309,7 +309,7 @@ make clean-data
 git tag -a v0.1.0 -m "Release v0.1.0"
 git push origin main v0.1.0
 
-# 仅打包全 6 平台（darwin arm64/amd64 + linux amd64/arm64 + windows amd64/arm64）到 dist/
+# 仅打包全 6 平台（darwin arm64/amd64 .dmg + linux amd64/arm64 .tar.gz + windows amd64/arm64 .zip）到 dist/
 make release-all VERSION=v0.1.0
 
 # 一键打包并上传发布到 GitHub Release（加 DRAFT=1 可先创建草稿）
