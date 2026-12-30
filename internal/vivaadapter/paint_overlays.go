@@ -18,99 +18,9 @@ func (p *displayProjection) firstVisibleBlock(line int) int {
 	return sort.Search(len(p.Blocks), func(i int) bool { return p.Blocks[i].DispEndLine >= line })
 }
 
-// paintBlockBackgrounds 按块奇偶绘制干净的纯实色邻近块背景（基于无空行显示投影，无激活/非激活明暗遮罩）。
-func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
-	if d.Canvas == nil {
-		return
-	}
-	proj := a.ensureProjection()
-	if len(proj.Blocks) == 0 {
-		return
-	}
-	canvas := d.Canvas
-	bounds := d.Rect
-	baseBg := blockSurfaceColor(a.darkTheme, 0)
-	canvas.Fill(bounds, baseBg)
-
-	if a.code.LineCount() == 0 {
-		return
-	}
-	size := snapshot.FontSize
-	if size <= 0 {
-		size = d.Theme.Metrics.FontSizeM
-	}
-	_, cellHeight := canvas.MonoCellSize(size, snapshot.MonoFace)
-	if cellHeight <= 0 {
-		return
-	}
-	lineHeight := max(cellHeight, float32(int(size*1.5+0.5)))
-	contentY := bounds.Y + 8
-	contentH := max(0, bounds.Height-16)
-	scrollY := a.code.ScrollY()
-	barWidth := float32(0)
-	if !snapshot.ScrollbarID.IsZero() {
-		barWidth = 12
-	}
-	fillW := max(0, bounds.Width-barWidth)
-	firstVisLine, lastVisLine := a.code.VisibleLines()
-
-	canvas.Clip(gfx.Rect{X: bounds.X, Y: bounds.Y, Width: fillW, Height: bounds.Height})
-	defer canvas.Unclip()
-
-	for i := proj.firstVisibleBlock(firstVisLine); i < len(proj.Blocks); i++ {
-		pb := proj.Blocks[i]
-		if pb.DispStartLine > lastVisLine {
-			break
-		}
-		visStart := max(pb.DispStartLine, firstVisLine)
-		if visStart < 0 || visStart >= len(proj.LineStarts) {
-			continue
-		}
-		y0Doc, ok0 := a.code.YAtOffset(proj.LineStarts[visStart])
-		if !ok0 {
-			continue
-		}
-		y0 := contentY + y0Doc - scrollY
-		y1 := y0 + lineHeight
-		if i+1 < len(proj.Blocks) {
-			nextStartLine := proj.Blocks[i+1].DispStartLine
-			if nextStartLine >= 0 && nextStartLine < len(proj.LineStarts) {
-				if yNextDoc, okN := a.code.YAtOffset(proj.LineStarts[nextStartLine]); okN {
-					y1 = contentY + yNextDoc - scrollY
-				}
-			}
-		} else {
-			endProbe := pb.DispEnd
-			if endProbe > pb.DispStart {
-				_, lastSz := utf8.DecodeLastRuneInString(proj.Text[pb.DispStart:endProbe])
-				endProbe = max(pb.DispStart, endProbe-lastSz)
-			}
-			if yLastDoc, ok1 := a.code.YAtOffset(endProbe); ok1 {
-				y1 = contentY + yLastDoc - scrollY + lineHeight
-			}
-		}
-		top := max(bounds.Y, y0)
-		bottom := min(bounds.Y+bounds.Height, y1)
-		if i == 0 && top > bounds.Y {
-			top = bounds.Y
-		}
-		if i == len(proj.Blocks)-1 && bottom < contentY+contentH+8 {
-			bottom = bounds.Y + bounds.Height
-		}
-		if bottom > top {
-			canvas.Fill(gfx.Rect{
-				X:      bounds.X,
-				Y:      top,
-				Width:  fillW,
-				Height: bottom - top,
-			}, blockSurfaceColor(a.darkTheme, i))
-		}
-	}
-}
-
 // paintBlockOverlays 在无空行单画布编辑器之上绘制：
 // 1. 44px 块内独立行号槽（每块均从 1 起算，自动跳过内联图片垂直占位行）；
-// 2. 相邻块之间 1px 柔和横分隔线（块 i 第 1 行紧贴分隔线下方，零空行）；
+// 2. 相邻块之间的 1px 横线和当前块左侧的 3px 竖线；
 // 3. richtext 块内按原子“文字”编排的高清内联图片、选中框、拖拽缩放锚点与尺寸控制条；
 // 4. 行内颜色预览色块（#hex / rgb / hsl）；
 // 5. Math Block 行内跟随文本的可点击翠绿结果胶囊按钮。
@@ -135,7 +45,10 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	}
 	lineHeight := max(cellHeight, float32(int(size*1.5+0.5)))
 	contentY := bounds.Y + 8
-	contentH := max(0, bounds.Height-16)
+	contentH := bounds.Height - 16
+	if !snapshot.Wrap && !snapshot.HorizontalScrollbarID.IsZero() {
+		contentH -= 12 // 与 Viva 排版时预留的横向滚动条高度一致。
+	}
 	scrollY := a.code.ScrollY()
 	barWidth := float32(0)
 	if !snapshot.ScrollbarID.IsZero() {
@@ -228,7 +141,32 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	canvas.Clip(clipRect)
 	defer canvas.Unclip()
 
-	hairline := blockHairlineColor(a.darkTheme)
+	// 使用本帧排版后的行首定位块边界，自动包含软换行和图片占位行。
+	blockBottom := func(i int) float32 {
+		if i+1 < len(proj.Blocks) {
+			if next, ok := lineTopY(proj.Blocks[i+1].DispStartLine); ok {
+				return next
+			}
+		}
+		// 可滚动文档的末块一直延伸到可视区底边。
+		if a.code.MaxScrollY() > 0 {
+			return clipRect.Bottom()
+		}
+		pb := proj.Blocks[i]
+		last, ok := lineTopY(pb.DispEndLine)
+		if !ok {
+			return clipRect.Bottom()
+		}
+		// 空块也占一行。仅开启折行时查询行尾，避免每帧扫描未折行的长文本。
+		if snapshot.Wrap && pb.DispEnd > proj.LineStarts[pb.DispEndLine] {
+			if end, ok := a.code.YAtOffset(pb.DispEnd); ok {
+				return max(last+lineHeight, contentY+end-scrollY)
+			}
+		}
+		return last + lineHeight
+	}
+
+	separator := blockSeparatorColor(a.darkTheme)
 	numFontSize := max(11, size*0.88)
 	now := time.Now()
 
@@ -242,16 +180,15 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			effLang = pb.Language
 		}
 
-		// 1. 相邻块之间绘制 1px 柔和横分隔线（块 i 第 1 行紧贴其下，零空行）
-		if i > 0 && pb.DispStartLine >= firstVisLine && pb.DispStartLine <= lastVisLine {
-			if yTop, ok := lineTopY(pb.DispStartLine); ok {
-				if yTop >= contentY-1 && yTop < contentY+contentH {
-					canvas.Fill(gfx.Rect{
-						X:      bounds.X,
-						Y:      yTop,
-						Width:  max(0, bounds.Width-barWidth),
-						Height: 1,
-					}, hairline)
+		if top, ok := lineTopY(pb.DispStartLine); ok {
+			if i > 0 && top+1 > contentY && top < contentY+contentH {
+				canvas.Fill(gfx.Rect{X: bounds.X, Y: top, Width: clipRect.Width, Height: 1}, separator)
+			}
+			if i == a.activeBlock {
+				top = max(top, clipRect.Y)
+				bottom := min(blockBottom(i), clipRect.Bottom())
+				if bottom > top {
+					canvas.Fill(gfx.Rect{X: bounds.X, Y: top, Width: 3, Height: bottom - top}, activeBlockMarkerColor(a.darkTheme))
 				}
 			}
 		}

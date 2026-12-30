@@ -58,7 +58,7 @@ sudo xattr -cr /Applications/znote.app
 ## 核心功能说明
 
 - **单文档多语言块（42 种语言）**
-  - 使用 `∞∞∞<lang>` 分隔同一文档中的多个逻辑块；关闭全局连续行号，为**每个块提供从 `1` 起算的独立行号**，相邻块以纯实色背景交替与分隔线区分。
+  - 使用 `∞∞∞<lang>` 分隔同一文档中的多个逻辑块，**每个块的行号从 `1` 开始**。编辑区使用统一底色，相邻块以 1px 横线分隔，当前块左侧显示 3px 松绿色竖线。关闭行号后仍保留这两种标记。
   - 支持 42 种语言：Markdown、Plain Text、图文（`richtext`）、Math、JSON、JavaScript、TypeScript、JSX、TSX、Vue、HTML、CSS、XML、Go、Python、Rust、SQL、YAML、TOML、INI、CSV、Shell、Dockerfile、HTTP、GraphQL、Mermaid、Diff、C、C++、C#、Java、Kotlin、Swift、Dart、Scala、Groovy、PHP、Ruby、Lua、Elixir、Erlang、Clojure。
   - 语言选择器（`⌘ + L`）支持名称、ID 与常用别名模糊搜索；可开启粘贴时自动识别语言。
 

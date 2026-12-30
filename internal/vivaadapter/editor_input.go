@@ -1175,17 +1175,17 @@ func (a *App) onEditorPointer(event gfx.PointerEvent) gfx.EventResult {
 }
 
 // highlightLine 按逻辑行号定位所属块，并使用该块的语言规则生成高亮 Run。
-// 分隔符行（∞∞∞<lang>）返回空 Run，配合 paintBlockOverlays 隐藏原文本并绘制分隔线。
+// 分隔符文本使用编辑区底色，块间横线由 paintBlockOverlays 绘制。
 func (a *App) highlightLine(_ string, lineIndex int, line string, dst []components.CodeEditorRun) []components.CodeEditorRun {
 	if len(line) == 0 {
 		return dst[:0]
 	}
 	if a.index != nil {
-		if b, isDelim := a.index.IsDelimiterLine(lineIndex); isDelim && b != nil {
+		if _, isDelim := a.index.IsDelimiterLine(lineIndex); isDelim {
 			return append(dst[:0], components.CodeEditorRun{
 				Start: 0,
 				End:   len(line),
-				Color: blockSurfaceColor(a.darkTheme, b.Index),
+				Color: blockSurfaceColor(a.darkTheme),
 			})
 		}
 	}

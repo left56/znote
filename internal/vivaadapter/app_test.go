@@ -301,7 +301,7 @@ func TestFindScopeCurrentBlockAndAllBlocks(t *testing.T) {
 	delimLine := goBlock.StartLine
 	var runs []components.CodeEditorRun
 	runs = a.highlightLine(blockengine.LangGo, delimLine, "∞∞∞go", runs[:0])
-	wantDelimColor := blockSurfaceColor(a.darkTheme, goBlock.Index)
+	wantDelimColor := a.Theme().Background
 	if len(runs) != 1 || runs[0].Color != wantDelimColor {
 		t.Fatalf("分隔符行应使用所在块背景色隐藏，期望 %+v，实际 runs=%+v", wantDelimColor, runs)
 	}

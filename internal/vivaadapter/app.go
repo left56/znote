@@ -669,8 +669,10 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 		a.editorPaneRect = d.Rect
 	}
 
-	// 先绘制纯实色交替邻近块背景，消除 Viva textEntryTokens 在暗色模式下自动叠加的灰白“贴膜”与外边框。
-	a.paintBlockBackgrounds(d, snapshot)
+	// 排版前只铺统一底色。所有依赖行坐标的装饰都使用本帧 Paint 更新后的布局。
+	if d.Canvas != nil {
+		d.Canvas.Fill(d.Rect, blockSurfaceColor(a.darkTheme))
+	}
 	editorTheme := *d.Theme
 	editorTheme.Background.Alpha = 0
 	editorTheme.Input = gfx.Color{}
@@ -2746,7 +2748,7 @@ func (a *App) updateDocumentState() bool {
 	return changed
 }
 
-// syncDecorations 根据行号开关决定是否预留 44px 独立行号槽（无彩色左条，保持干净极简边框）。
+// syncDecorations 仅为行号预留 44px，当前块标记不占排版宽度。
 func (a *App) syncDecorations() {
 	if !a.showLineNumbers || a.index == nil || len(a.index.LineStarts) == 0 {
 		a.decorations.GutterWidth = 0
@@ -2927,7 +2929,7 @@ func (a *App) renderTitleTabBar() {
 	const barH = float32(36)
 	const tabH = float32(32)
 	tabBarBg := tabBarSurfaceColor(a.darkTheme)
-	activeTabBg := blockSurfaceColor(a.darkTheme, 0)
+	activeTabBg := blockSurfaceColor(a.darkTheme)
 	borderCol := blockHairlineColor(a.darkTheme)
 	leading, trailing := ui.TitlebarInsets()
 

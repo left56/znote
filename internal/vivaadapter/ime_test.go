@@ -14,6 +14,11 @@ import (
 
 func openTestSession(t testing.TB, opts Options) (*App, *headless.Session) {
 	t.Helper()
+	return openTestSessionWithCanvas(t, opts, nil)
+}
+
+func openTestSessionWithCanvas(t testing.TB, opts Options, canvas *gfx.Canvas) (*App, *headless.Session) {
+	t.Helper()
 	a, err := NewApp(opts)
 	if err != nil {
 		t.Fatalf("NewApp 失败: %v", err)
@@ -31,7 +36,7 @@ func openTestSession(t testing.TB, opts Options) (*App, *headless.Session) {
 		OnKey:      a.OnGlobalKey,
 		OnShortcut: a.OnShortcut,
 	})
-	sess, err := headless.Open(cfg, nil, headless.Options{Scale: 2})
+	sess, err := headless.Open(cfg, canvas, headless.Options{Scale: 2})
 	if err != nil {
 		t.Fatalf("headless.Open 失败: %v", err)
 	}

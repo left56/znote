@@ -6,11 +6,10 @@ import (
 )
 
 // makeTheme 构造统一、低饱和、护眼耐看的 Heynote 松绿 / 翠绿色系明暗主题。
-// 邻近块采用纯实色交替背景区分，彻底告别冷蓝灰与突兀蓝色强调色。
 func makeTheme(dark bool) gfx.Theme {
 	if dark {
 		t := gfx.DarkTheme()
-		t.Background = gfx.RGB(22, 27, 24)
+		t.Background = blockSurfaceColor(dark)
 		t.Foreground = gfx.RGB(220, 229, 223)
 		t.Card = gfx.RGB(27, 33, 30)
 		t.CardForeground = gfx.RGB(220, 229, 223)
@@ -35,7 +34,7 @@ func makeTheme(dark bool) gfx.Theme {
 		return t
 	}
 	t := gfx.LightTheme()
-	t.Background = gfx.RGB(255, 255, 255)
+	t.Background = blockSurfaceColor(dark)
 	t.Foreground = gfx.RGB(34, 43, 38)
 	t.Card = gfx.RGB(243, 246, 244)
 	t.CardForeground = gfx.RGB(34, 43, 38)
@@ -60,37 +59,29 @@ func makeTheme(dark bool) gfx.Theme {
 	return t
 }
 
-// blockSurfaceColor 返回第 blockIdx 个块的纯实色背景（按奇偶交替，温润松纸白 / 静谧深松炭）。
-func blockSurfaceColor(dark bool, blockIdx int) gfx.Color {
-	odd := blockIdx%2 == 1
+// 编辑区和活动标签页使用同一底色，插入块时后续内容保持原色。
+func blockSurfaceColor(dark bool) gfx.Color {
 	if dark {
-		if odd {
-			return gfx.RGB(28, 35, 31)
-		}
 		return gfx.RGB(22, 27, 24)
-	}
-	if odd {
-		return gfx.RGB(245, 248, 246)
 	}
 	return gfx.RGB(255, 255, 255)
 }
 
-// blockEdgeColor 返回第 blockIdx 个块的柔和松绿区分色。
-func blockEdgeColor(dark bool, blockIdx int) gfx.Color {
-	odd := blockIdx%2 == 1
+func activeBlockMarkerColor(dark bool) gfx.Color {
 	if dark {
-		if odd {
-			return gfx.RGB(70, 150, 112)
-		}
-		return gfx.RGB(84, 130, 108)
+		return gfx.RGB(82, 184, 131)
 	}
-	if odd {
-		return gfx.RGB(76, 164, 120)
-	}
-	return gfx.RGB(118, 166, 140)
+	return gfx.RGB(39, 137, 94)
 }
 
-// blockHairlineColor 返回邻近块之间 1px 分隔线的柔和实色。
+// 块间横线比侧栏和标签页边框更醒目。
+func blockSeparatorColor(dark bool) gfx.Color {
+	if dark {
+		return gfx.RGB(67, 83, 74)
+	}
+	return gfx.RGB(184, 199, 191)
+}
+
 func blockHairlineColor(dark bool) gfx.Color {
 	if dark {
 		return gfx.RGB(46, 57, 51)
