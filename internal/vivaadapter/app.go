@@ -2,17 +2,18 @@ package vivaadapter
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
-	"github.com/left56/znote/internal/bench"
 	"github.com/left56/znote/internal/blockengine"
 	"github.com/left56/znote/internal/editorcore"
+	"github.com/left56/znote/internal/i18n"
 	"github.com/left56/znote/internal/langservice"
 	"github.com/left56/znote/internal/mathblock"
 	"github.com/left56/znote/internal/persistence"
-	"github.com/left56/znote/internal/samples"
 	vivaapp "github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
@@ -25,7 +26,12 @@ import (
 // Options 配置 znote 主工作区启动参数。
 type Options struct {
 	DataDir         string
-	InitialSampleID string
+	ConfigDir       string
+	HomeDir         string
+	PlatformOS      string
+	Host            HostController
+	InitialContent  string
+	ThemeMode       string
 	DarkTheme       bool
 	DisableAutosave bool
 }
@@ -82,7 +88,14 @@ type BufferSearchHit struct {
 // App 持有 znote 编辑器的完整应用状态与 Viva UI 适配器。
 type App struct {
 	theme     gfx.Theme
+	themeMode string
 	darkTheme bool
+
+	// uiMounted 表示 View 至少在宿主事件循环或 headless 驱动下执行过一次；
+	// 仅在此时（或显式绑定 HostController 后）才调用原生外观 CGO 接口，避免非主线程单元测试死锁。
+	uiMounted             bool
+	appearanceDirty       bool
+	nativeAppearanceDirty bool
 
 	doc          *text.Editor
 	backend      *VivaTextBackend
@@ -107,9 +120,9 @@ type App struct {
 	findMatches      []text.Span
 	findTruncated    bool
 	findErr          error
-	findCompiled  *find.Query
-	showFind      bool
-	findReplacing bool
+	findCompiled     *find.Query
+	showFind         bool
+	findReplacing    bool
 
 	// Math Block 求值缓存与行内可点击结果按钮热区
 	mathCache      map[string]mathCacheEntry
@@ -147,29 +160,74 @@ type App struct {
 	copiedColorText string
 	copiedColorAt   time.Time
 
-	// 用户偏好设置（持久化在 workspace.json）
-	defaultLanguage   string
-	fontSize          float32
-	autoCloseBrackets bool
-	autoDetectOnPaste bool
+	// 用户偏好设置（工作区级持久化在 workspace.json，全局路径/热键/键位持久化在 config.json）
+	defaultLanguage      string
+	fontFamily           string
+	fontSize             float32
+	fontSizeChoice       int
+	showLineNumbers      bool
+	showWhitespace       bool
+	showIndentGuides     bool
+	showEOL              bool
+	showColorPreviews    bool
+	highlightCurrentLine bool
+	matchBrackets        bool
+	cursorBlinkMs        int
+	caretWidth           float32
+	caretWidthChoice     int
+	showTabs             bool
+	tabWidth             int
+	useSpaces            bool
+	autoIndent           bool
+	autosaveDelayMs      int
+	autoCloseBrackets    bool
+	autoDetectOnPaste    bool
+
+	// 全局配置、宿主桥与快捷键表
+	configDir       string
+	baseDataDir     string
+	homeDir         string
+	platformOS      string
+	disableAutosave bool
+	appConfig       persistence.AppConfig
+	host            HostController
+	keyBindings     map[string]string
+
+	// 光标闪烁相位状态
+	caretBlinkAnchor  time.Duration
+	lastCaretBlinkPos int
+
+	// 设置弹窗多页签、录音与字体缓存状态
+	settingsTab            SettingsTab
+	recordingBindingAction string
+	keyBindingQuery        string
+	customPathInput        string
+	hotkeyErr              string
+	pathErr                string
+	cachedMonoFonts        []string
+	monoFontsLoaded        bool
 
 	// 全局弹窗状态（命令面板 / 笔记选择器 / 语言选择器 / 移动块 / 文件夹 / 重命名）
-	activeModal   ModalKind
-	modalOpen     bool
-	modalQuery    string
-	modalTargetID string
-	modalSelected int
+	activeModal       ModalKind
+	modalOpen         bool
+	modalQuery        string
+	modalLastQuery    string
+	modalTargetID     string
+	modalSelected     int
+	modalScrollReveal bool
 
 	// 侧边栏切换、全局搜索与右下角设置菜单状态
 	sidebarTab         SidebarTab
 	sidebarSearchQuery string
 	settingsMenuOpen   bool
 	editorPaneRect     gfx.Rect
+	closedTabs         []string
 
 	// 焦点与空块两阶段全选状态
 	editorFocused         bool
 	focusEditorPending    bool
 	emptyBlockSelectArmed string
+	caseCycle             caseCycleState
 
 	// 装饰（已按需求彻底关闭块折叠与代码折叠）
 	decorations components.CodeEditorDecorations
@@ -190,54 +248,142 @@ type App struct {
 	columnDragActive bool
 	columnDragAnchor editorcore.Position
 
-	// UI 面板开关
-	showSidebar     bool
-	showDiagnostics bool
-	wrap            bool
-	sampleList      []samples.Sample
-	selectedSample  string
-	lastSample      string
+	// UI 面板开关与界面语言
+	uiLang      i18n.Locale
+	showSidebar bool
+	wrap        bool
 
 	// 持久化（多缓冲区 + 文件夹 + 图片 assets/）
-	workspace *persistence.WorkspaceStore
-	store     *persistence.Store
-	autosaver *persistence.Autosaver
-	saveState string
+	workspace     *persistence.WorkspaceStore
+	store         *persistence.Store
+	autosaver     *persistence.Autosaver
+	saveStatusKey string
 
-	// 实时状态与诊断指标
-	statusNotice   string
-	lastFrameMs    float64
-	lastEditMs     float64
-	benchRunning   bool
-	benchResults   []bench.SizeResult
-	benchEnvSummary string
+	// 实时状态
+	statusNotice string
+	lastFrameMs  float64
+	lastEditMs   float64
 }
 
-// NewApp 初始化主编辑器工作区，自动从多缓冲区工作区恢复内容或加载默认示例。
+// NewApp 初始化主编辑器工作区，自动从多缓冲区工作区恢复内容或加载默认草稿。
 func NewApp(opts Options) (*App, error) {
-	allSamples := samples.All()
-	defaultContent := allSamples[0].Content
+	defaultFontFamily, _ := EnsureEmbeddedFontsRegistered()
+	defaultContent := DefaultScratchpadContent
 	darkTheme := opts.DarkTheme
 	wrap := true
 	showSidebar := true
 
-	ws, err := persistence.NewWorkspaceStore(opts.DataDir, defaultContent, darkTheme)
+	homeDir := opts.HomeDir
+	if homeDir == "" {
+		if h, herr := os.UserHomeDir(); herr == nil {
+			homeDir = h
+		}
+	}
+	platformOS := opts.PlatformOS
+	if platformOS == "" {
+		platformOS = runtime.GOOS
+	}
+	configDir := opts.ConfigDir
+	if configDir == "" {
+		configDir = opts.DataDir
+	}
+	appCfg, _ := persistence.LoadAppConfig(configDir)
+	var themeMode string
+	switch {
+	case strings.TrimSpace(opts.ThemeMode) != "":
+		themeMode = persistence.NormalizeThemeMode(opts.ThemeMode)
+	case configDir != "":
+		themeMode = persistence.NormalizeThemeMode(appCfg.ThemeMode)
+	case opts.DarkTheme:
+		themeMode = persistence.ThemeModeDark
+	default:
+		themeMode = persistence.ThemeModeLight
+	}
+	darkTheme = opts.DarkTheme
+	switch themeMode {
+	case persistence.ThemeModeDark:
+		darkTheme = true
+	case persistence.ThemeModeLight:
+		darkTheme = false
+	}
+	bufferDir := persistence.ResolveBufferDir(opts.DataDir, appCfg, homeDir, platformOS)
+
+	ws, err := persistence.NewWorkspaceStore(bufferDir, defaultContent, darkTheme)
 	if err != nil {
 		return nil, err
 	}
 	idxState := ws.Index()
-	if opts.DataDir != "" && opts.InitialSampleID == "" {
-		darkTheme = idxState.DarkTheme
+	if bufferDir != "" && opts.InitialContent == "" {
 		wrap = idxState.Wrap
 		showSidebar = idxState.ShowSidebar
 	}
-	defaultLang := blockengine.DefaultLanguage
+	defaultLang := blockengine.DefaultNewBlockLanguage
 	if idxState.DefaultLanguage != "" {
 		defaultLang = blockengine.NormalizeLanguage(idxState.DefaultLanguage)
 	}
+	fontFamily := strings.TrimSpace(idxState.FontFamily)
+	if fontFamily == "" {
+		fontFamily = defaultFontFamily
+	}
 	fontSize := idxState.FontSize
-	if fontSize < 11 || fontSize > 24 {
+	if fontSize < 10 || fontSize > 32 {
 		fontSize = 14
+	}
+	showLineNumbers := true
+	if idxState.ShowLineNumbers != nil {
+		showLineNumbers = *idxState.ShowLineNumbers
+	}
+	showWhitespace := false
+	if idxState.ShowWhitespace != nil {
+		showWhitespace = *idxState.ShowWhitespace
+	}
+	showIndentGuides := false
+	if idxState.ShowIndentGuides != nil {
+		showIndentGuides = *idxState.ShowIndentGuides
+	}
+	showEOL := false
+	if idxState.ShowEOL != nil {
+		showEOL = *idxState.ShowEOL
+	}
+	showColorPreviews := true
+	if idxState.ShowColorPreviews != nil {
+		showColorPreviews = *idxState.ShowColorPreviews
+	}
+	highlightCurrentLine := true
+	if idxState.HighlightCurrentLine != nil {
+		highlightCurrentLine = *idxState.HighlightCurrentLine
+	}
+	matchBrackets := true
+	if idxState.MatchBrackets != nil {
+		matchBrackets = *idxState.MatchBrackets
+	}
+	cursorBlinkMs := 1000
+	if idxState.CursorBlinkMs != nil {
+		cursorBlinkMs = max(0, *idxState.CursorBlinkMs)
+	}
+	caretWidth := idxState.CaretWidth
+	if caretWidth < 1 || caretWidth > 4 {
+		caretWidth = 2
+	}
+	showTabs := true
+	if idxState.ShowTabs != nil {
+		showTabs = *idxState.ShowTabs
+	}
+	tabWidth := idxState.TabWidth
+	if tabWidth < 2 || tabWidth > 8 {
+		tabWidth = 4
+	}
+	useSpaces := false
+	if idxState.UseSpaces != nil {
+		useSpaces = *idxState.UseSpaces
+	}
+	autoIndent := true
+	if idxState.AutoIndent != nil {
+		autoIndent = *idxState.AutoIndent
+	}
+	autosaveDelayMs := idxState.AutosaveDelayMs
+	if autosaveDelayMs < 200 || autosaveDelayMs > 10000 {
+		autosaveDelayMs = 800
 	}
 	autoCloseBrackets := true
 	if idxState.AutoCloseBrackets != nil {
@@ -259,20 +405,15 @@ func NewApp(opts Options) (*App, error) {
 	cursorOffset := activeMeta.CursorByteOffset
 	blockCursors := activeMeta.BlockCursors
 
-	// 若命令行显式指定了示例，则优先载入示例。
-	selectedSample := allSamples[0].ID
-	if opts.InitialSampleID != "" {
-		if s, ok := samples.ByID(opts.InitialSampleID); ok {
-			initialText = s.Content
-			selectedSample = s.ID
-			cursorOffset = 0
-			blockCursors = nil
-		}
+	if opts.InitialContent != "" {
+		initialText = opts.InitialContent
+		cursorOffset = 0
+		blockCursors = nil
 	}
 
 	var store *persistence.Store
-	if opts.DataDir != "" {
-		store, _ = persistence.NewStore(opts.DataDir)
+	if bufferDir != "" {
+		store, _ = persistence.NewStore(bufferDir)
 	}
 
 	doc := text.NewEditor(initialText)
@@ -280,48 +421,79 @@ func NewApp(opts Options) (*App, error) {
 	backend := NewVivaTextBackend(doc)
 
 	a := &App{
-		theme:          makeTheme(darkTheme),
-		darkTheme:      darkTheme,
-		doc:            doc,
-		backend:        backend,
-		cursorMem:      blockengine.NewBlockCursorMemory(),
-		findScope:      FindScopeCurrentBlock,
-		mathCache:      make(map[string]mathCacheEntry),
-		mathPillByID:   make(map[gfx.ID]mathPillHit),
-		copiedMathLine: -1,
-		clipboardWrite: vivaapp.SetClipboardText,
-		clipboardRead:  nativeClipboardProvider{},
-		imgCache:            newImageBitmapCache(),
-		clipboardWriteImage: vivaapp.SetClipboardImage,
-		renderedImageByID:   make(map[gfx.ID]renderedImageHit),
-		imageHandleByID:     make(map[gfx.ID]renderedImageHit),
-		imageActionByID:     make(map[gfx.ID]imageActionHit),
-		colorSwatchByID:     make(map[gfx.ID]colorSwatchHit),
-		defaultLanguage:     defaultLang,
-		fontSize:            fontSize,
-		autoCloseBrackets:   autoCloseBrackets,
-		autoDetectOnPaste:   autoDetectOnPaste,
-		showSidebar:    showSidebar,
-		wrap:           wrap,
-		sampleList:     allSamples,
-		selectedSample: selectedSample,
-		lastSample:     selectedSample,
-		workspace:      ws,
-		store:          store,
-		saveState:      "已保存",
+		theme:                 makeTheme(darkTheme),
+		themeMode:             themeMode,
+		darkTheme:             darkTheme,
+		appearanceDirty:       themeMode == persistence.ThemeModeSystem,
+		nativeAppearanceDirty: true,
+		doc:                   doc,
+		backend:               backend,
+		cursorMem:             blockengine.NewBlockCursorMemory(),
+		findScope:             FindScopeCurrentBlock,
+		mathCache:             make(map[string]mathCacheEntry),
+		mathPillByID:          make(map[gfx.ID]mathPillHit),
+		copiedMathLine:        -1,
+		clipboardWrite:        vivaapp.SetClipboardText,
+		clipboardRead:         nativeClipboardProvider{},
+		imgCache:              newImageBitmapCache(),
+		clipboardWriteImage:   vivaapp.SetClipboardImage,
+		renderedImageByID:     make(map[gfx.ID]renderedImageHit),
+		imageHandleByID:       make(map[gfx.ID]renderedImageHit),
+		imageActionByID:       make(map[gfx.ID]imageActionHit),
+		colorSwatchByID:       make(map[gfx.ID]colorSwatchHit),
+		defaultLanguage:       defaultLang,
+		fontFamily:            fontFamily,
+		fontSize:              fontSize,
+		fontSizeChoice:        int(fontSize),
+		showLineNumbers:       showLineNumbers,
+		showWhitespace:        showWhitespace,
+		showIndentGuides:      showIndentGuides,
+		showEOL:               showEOL,
+		showColorPreviews:     showColorPreviews,
+		highlightCurrentLine:  highlightCurrentLine,
+		matchBrackets:         matchBrackets,
+		cursorBlinkMs:         cursorBlinkMs,
+		caretWidth:            caretWidth,
+		caretWidthChoice:      int(caretWidth),
+		showTabs:              showTabs,
+		tabWidth:              tabWidth,
+		useSpaces:             useSpaces,
+		autoIndent:            autoIndent,
+		autosaveDelayMs:       autosaveDelayMs,
+		autoCloseBrackets:     autoCloseBrackets,
+		autoDetectOnPaste:     autoDetectOnPaste,
+		configDir:             configDir,
+		baseDataDir:           opts.DataDir,
+		homeDir:               homeDir,
+		platformOS:            platformOS,
+		disableAutosave:       opts.DisableAutosave,
+		appConfig:             appCfg,
+		customPathInput:       appCfg.CustomBufferPath,
+		uiLang:                i18n.NormalizeLocale(appCfg.Language),
+		showSidebar:           showSidebar,
+		wrap:                  wrap,
+		workspace:             ws,
+		store:                 store,
+		saveStatusKey:         "status.saved",
 		snapshot: components.CodeEditorSnapshot{
 			LineNumbers:           false,
-			CurrentLine:           true,
-			MatchBrackets:         true,
+			CurrentLine:           highlightCurrentLine,
+			MatchBrackets:         matchBrackets,
+			ShowWhitespace:        showWhitespace,
+			ShowIndentGuides:      showIndentGuides,
+			ShowEOL:               showEOL,
+			CaretWidth:            caretWidth,
 			FoldGutter:            false,
 			ShowCaret:             true,
 			ScrollbarID:           codeeditor.Shown,
 			HorizontalScrollbarID: codeeditor.Shown,
 			Wrap:                  wrap,
 			FontSize:              fontSize,
-			TabWidth:              4,
+			MonoFace:              monoFaceForFamily(fontFamily),
+			TabWidth:              tabWidth,
 		},
 	}
+	a.initKeyBindings()
 
 	// 绕过 Viva ui/codeeditor.View 命中顺序缺陷：
 	// 外层 Canvas Role 保持 RoleGroup，使 interaction.TextInputHit 跳过外层 Slot 命中，
@@ -342,22 +514,28 @@ func NewApp(opts Options) (*App, error) {
 	if len(blockCursors) > 0 {
 		a.cursorMem.Import(blockCursors)
 	}
-	if cursorOffset >= 0 && cursorOffset <= len(initialText) {
-		r := doc.RuneIndex(cursorOffset)
-		doc.SetSelection(text.Range{Start: r, End: r})
-	} else {
-		doc.SetSelection(text.Range{Start: 0, End: 0})
+	if cursorOffset < 0 || cursorOffset > len(initialText) {
+		cursorOffset = 0
 	}
+	if b, _ := a.index.BlockAtOffset(cursorOffset); b != nil && b.HasDelimiter && cursorOffset < b.ContentStart {
+		cursorOffset = b.ContentStart
+	}
+	r := doc.RuneIndex(cursorOffset)
+	doc.SetSelection(text.Range{Start: r, End: r})
 	a.lastText = initialText
 
 	if store != nil && !opts.DisableAutosave {
-		a.autosaver = persistence.NewAutosaver(store, 800*time.Millisecond, func(_ time.Time, saveErr error) {
+		a.autosaver = persistence.NewAutosaver(store, time.Duration(autosaveDelayMs)*time.Millisecond, func(_ time.Time, saveErr error) {
 			if saveErr != nil {
-				a.saveState = "保存失败"
+				a.saveStatusKey = "status.save_failed"
 			} else {
-				a.saveState = "已自动保存"
+				a.saveStatusKey = "status.autosaved"
 			}
 		})
+	}
+
+	if opts.Host != nil {
+		a.SetHost(opts.Host)
 	}
 
 	a.syncDocumentState()
@@ -402,6 +580,23 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 	snapshot.Value = proj.Text
 	snapshot.Representations = proj.Representations
 	snapshot.Caret = proj.DocByteToDisp(a.doc.ByteOffset(a.doc.Caret()))
+	if a.cursorBlinkMs > 0 && d.Canvas != nil && a.activeModal == ModalNone {
+		now := d.Canvas.Now()
+		if snapshot.Caret != a.lastCaretBlinkPos || a.caretBlinkAnchor == 0 {
+			a.lastCaretBlinkPos = snapshot.Caret
+			a.caretBlinkAnchor = now
+		}
+		half := time.Duration(max(200, a.cursorBlinkMs)/2) * time.Millisecond
+		elapsed := now - a.caretBlinkAnchor
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		phase := elapsed / half
+		snapshot.ShowCaret = (phase % 2) == 0
+		d.Canvas.RequestFrameIn(half - (elapsed % half))
+	} else {
+		snapshot.ShowCaret = true
+	}
 	selection := a.doc.Selection()
 	snapshot.SelectionStart = proj.DocByteToDisp(a.doc.ByteOffset(selection.Start))
 	snapshot.SelectionEnd = proj.DocByteToDisp(a.doc.ByteOffset(selection.End))
@@ -568,11 +763,96 @@ func (a *App) routeEditorScroll(event gfx.ScrollEvent) gfx.EventResult {
 // Index 返回当前文档的块索引。
 func (a *App) Index() *blockengine.DocumentIndex { return a.index }
 
-// SetDarkTheme 切换暗色/亮色主题。
-func (a *App) SetDarkTheme(dark bool) {
-	a.darkTheme = dark
-	a.theme = makeTheme(dark)
+func resolveDarkTheme(mode string) bool {
+	switch persistence.NormalizeThemeMode(mode) {
+	case persistence.ThemeModeDark:
+		return true
+	case persistence.ThemeModeLight:
+		return false
+	default:
+		return vivaapp.SystemAppearance() != vivaapp.AppearanceLight
+	}
+}
+
+// ThemeMode 返回当前主题模式（system / dark / light）。
+func (a *App) ThemeMode() string {
+	return persistence.NormalizeThemeMode(a.themeMode)
+}
+
+// DarkTheme 返回当前实际生效的是否为暗色主题。
+func (a *App) DarkTheme() bool { return a.darkTheme }
+
+// canCallNativeAppearance 判断当前是否处于可安全调用原生外观 API 的上下文。
+func (a *App) canCallNativeAppearance() bool {
+	return a.uiMounted || a.host != nil
+}
+
+// ApplyNativeAppearance 将当前主题模式同步至 macOS 原生窗口外观（按钮、菜单、弹窗）。
+func (a *App) ApplyNativeAppearance() {
+	a.nativeAppearanceDirty = false
+	switch a.ThemeMode() {
+	case persistence.ThemeModeDark:
+		vivaapp.SetNativeAppearance(vivaapp.AppearanceDark)
+	case persistence.ThemeModeLight:
+		vivaapp.SetNativeAppearance(vivaapp.AppearanceLight)
+	default:
+		vivaapp.SetNativeAppearance(vivaapp.AppearanceUnknown)
+	}
+}
+
+// SetThemeMode 设置主题模式（system / dark / light）并持久化到 config.json。
+func (a *App) SetThemeMode(mode string) {
+	norm := persistence.NormalizeThemeMode(mode)
+	a.themeMode = norm
+	a.appConfig.ThemeMode = norm
+	switch norm {
+	case persistence.ThemeModeDark:
+		a.darkTheme = true
+		a.appearanceDirty = false
+	case persistence.ThemeModeLight:
+		a.darkTheme = false
+		a.appearanceDirty = false
+	default:
+		if a.canCallNativeAppearance() {
+			a.darkTheme = resolveDarkTheme(norm)
+			a.appearanceDirty = false
+		} else {
+			a.appearanceDirty = true
+		}
+	}
+	a.theme = makeTheme(a.darkTheme)
+	if a.canCallNativeAppearance() {
+		a.ApplyNativeAppearance()
+	} else {
+		a.nativeAppearanceDirty = true
+	}
+	a.saveAppConfig()
 	a.scheduleAutosave()
+}
+
+// SyncSystemAppearance 在跟随系统模式下检查系统外观变化并同步主题，返回主题是否发生变化。
+func (a *App) SyncSystemAppearance() bool {
+	if a.ThemeMode() != persistence.ThemeModeSystem {
+		a.appearanceDirty = false
+		return false
+	}
+	a.appearanceDirty = false
+	wantDark := resolveDarkTheme(persistence.ThemeModeSystem)
+	if wantDark == a.darkTheme {
+		return false
+	}
+	a.darkTheme = wantDark
+	a.theme = makeTheme(wantDark)
+	return true
+}
+
+// SetDarkTheme 显式切换为暗色或亮色主题（脱离跟随系统模式）。
+func (a *App) SetDarkTheme(dark bool) {
+	if dark {
+		a.SetThemeMode(persistence.ThemeModeDark)
+	} else {
+		a.SetThemeMode(persistence.ThemeModeLight)
+	}
 }
 
 // SetShowSidebar 设置是否显示左侧块导航栏。
@@ -581,10 +861,25 @@ func (a *App) SetShowSidebar(show bool) {
 	a.scheduleAutosave()
 }
 
-// SetShowDiagnostics 设置是否显示性能诊断面板。
-func (a *App) SetShowDiagnostics(show bool) {
-	a.showDiagnostics = show
+// UILanguage 返回当前界面语言。
+func (a *App) UILanguage() i18n.Locale {
+	return i18n.NormalizeLocale(string(a.uiLang))
 }
+
+// SetUILanguage 切换界面语言并持久化到 config.json（即时生效）。
+func (a *App) SetUILanguage(loc i18n.Locale) {
+	norm := i18n.NormalizeLocale(string(loc))
+	a.uiLang = norm
+	a.appConfig.Language = string(norm)
+	a.saveAppConfig()
+	a.statusNotice = i18n.LocaleDisplayName(norm)
+}
+
+// T 返回当前界面语言下的翻译文本。
+func (a *App) T(key string) string { return i18n.T(a.uiLang, key) }
+
+// Tf 返回当前界面语言下的格式化翻译文本。
+func (a *App) Tf(key string, args ...any) string { return i18n.Tf(a.uiLang, key, args...) }
 
 // SetWrap 设置是否启用自动折行。
 func (a *App) SetWrap(wrap bool) {
@@ -719,29 +1014,10 @@ func (a *App) findReplaceAll() int {
 	return len(repls)
 }
 
-// LoadSample 加载指定 ID 的内置示例。
-func (a *App) LoadSample(id string) bool {
-	s, ok := samples.ByID(id)
-	if !ok {
-		return false
-	}
-	a.doc.ReplaceRange(text.Range{Start: 0, End: a.doc.RuneCount()}, s.Content)
-	a.doc.SetSelection(text.Range{Start: 0, End: 0})
-	a.doc.SetSavePoint()
-	a.index = blockengine.Parse(s.Content, nil)
-	a.lastText = s.Content
-	a.selectedSample = id
-	a.lastSample = id
-	a.statusNotice = "已加载示例: " + s.Title
-	a.syncDocumentState()
-	a.scheduleAutosave()
-	return true
-}
-
 // DefaultLanguage 返回新建块的默认语言标识符。
 func (a *App) DefaultLanguage() string {
 	if a.defaultLanguage == "" {
-		return blockengine.DefaultLanguage
+		return blockengine.DefaultNewBlockLanguage
 	}
 	return a.defaultLanguage
 }
@@ -762,14 +1038,15 @@ func (a *App) FontSize() float32 {
 	return a.fontSize
 }
 
-// SetFontSize 设置编辑器字号（夹紧在 11..24px）并持久化。
+// SetFontSize 设置编辑器字号（夹紧在 10..32px）并持久化。
 func (a *App) SetFontSize(sz float32) {
-	if sz < 11 {
-		sz = 11
-	} else if sz > 24 {
-		sz = 24
+	if sz < 10 {
+		sz = 10
+	} else if sz > 32 {
+		sz = 32
 	}
 	a.fontSize = sz
+	a.fontSizeChoice = int(sz)
 	a.snapshot.FontSize = sz
 	a.savePrefs()
 	a.statusNotice = fmt.Sprintf("字号已调整为 %.0fpx", sz)
@@ -783,6 +1060,211 @@ func (a *App) ZoomFont(delta float32) {
 // ResetFontSize 重置编辑器字号为默认 14px。
 func (a *App) ResetFontSize() {
 	a.SetFontSize(14)
+}
+
+func monoFaceForFamily(family string) gfx.MonoFace {
+	f := strings.TrimSpace(family)
+	switch f {
+	case "":
+		return gfx.MonoFamily(EmbeddedDefaultFontFamily())
+	case persistence.SystemFontFamily:
+		return gfx.MonoSystem
+	case persistence.ClassicFontFamily:
+		return gfx.MonoClassic
+	default:
+		return gfx.MonoFamily(f)
+	}
+}
+
+// FontFamily 返回当前编辑器等宽字体族名（默认为内置 Maple Mono NF CN）。
+func (a *App) FontFamily() string { return a.fontFamily }
+
+// SetFontFamily 设置编辑器字体族并持久化。
+func (a *App) SetFontFamily(family string) {
+	f := strings.TrimSpace(family)
+	if f == "" {
+		f = EmbeddedDefaultFontFamily()
+	}
+	a.fontFamily = f
+	a.snapshot.MonoFace = monoFaceForFamily(f)
+	a.savePrefs()
+	switch f {
+	case persistence.SystemFontFamily:
+		a.statusNotice = "字体已切换为系统默认等宽"
+	case persistence.ClassicFontFamily:
+		a.statusNotice = "字体已切换为经典终端等宽"
+	default:
+		a.statusNotice = "字体已切换为 " + f
+	}
+}
+
+// AvailableMonoFonts 返回缓存的本机等宽字体族列表（首次调用时懒加载，避免每帧卡顿）。
+func (a *App) AvailableMonoFonts() []string {
+	if !a.monoFontsLoaded {
+		a.cachedMonoFonts = vivaapp.MonospaceFamilies()
+		a.monoFontsLoaded = true
+	}
+	return a.cachedMonoFonts
+}
+
+// ShowLineNumbers 返回是否显示块内独立行号。
+func (a *App) ShowLineNumbers() bool { return a.showLineNumbers }
+
+// SetShowLineNumbers 切换行号显示并持久化。
+func (a *App) SetShowLineNumbers(on bool) {
+	a.showLineNumbers = on
+	a.syncDecorations()
+	a.savePrefs()
+}
+
+// ShowWhitespace 返回是否显示空白字符标记。
+func (a *App) ShowWhitespace() bool { return a.showWhitespace }
+
+// SetShowWhitespace 切换空白字符标记显示并持久化。
+func (a *App) SetShowWhitespace(on bool) {
+	a.showWhitespace = on
+	a.snapshot.ShowWhitespace = on
+	a.savePrefs()
+}
+
+// ShowIndentGuides 返回是否显示缩进参考线。
+func (a *App) ShowIndentGuides() bool { return a.showIndentGuides }
+
+// SetShowIndentGuides 切换缩进参考线显示并持久化。
+func (a *App) SetShowIndentGuides(on bool) {
+	a.showIndentGuides = on
+	a.snapshot.ShowIndentGuides = on
+	a.savePrefs()
+}
+
+// ShowEOL 返回是否显示换行符标记。
+func (a *App) ShowEOL() bool { return a.showEOL }
+
+// SetShowEOL 切换换行符标记显示并持久化。
+func (a *App) SetShowEOL(on bool) {
+	a.showEOL = on
+	a.snapshot.ShowEOL = on
+	a.savePrefs()
+}
+
+// ShowColorPreviews 返回是否显示行内颜色预览色块。
+func (a *App) ShowColorPreviews() bool { return a.showColorPreviews }
+
+// SetShowColorPreviews 切换行内颜色预览并持久化。
+func (a *App) SetShowColorPreviews(on bool) {
+	a.showColorPreviews = on
+	a.savePrefs()
+}
+
+// HighlightCurrentLine 返回是否高亮当前行。
+func (a *App) HighlightCurrentLine() bool { return a.highlightCurrentLine }
+
+// SetHighlightCurrentLine 切换当前行高亮并持久化。
+func (a *App) SetHighlightCurrentLine(on bool) {
+	a.highlightCurrentLine = on
+	a.snapshot.CurrentLine = on
+	a.savePrefs()
+}
+
+// MatchBrackets 返回是否高亮匹配括号。
+func (a *App) MatchBrackets() bool { return a.matchBrackets }
+
+// SetMatchBrackets 切换括号匹配高亮并持久化。
+func (a *App) SetMatchBrackets(on bool) {
+	a.matchBrackets = on
+	a.snapshot.MatchBrackets = on
+	a.savePrefs()
+}
+
+// CursorBlinkMs 返回光标闪烁周期（ms，0 表示常亮不闪烁）。
+func (a *App) CursorBlinkMs() int { return a.cursorBlinkMs }
+
+// SetCursorBlinkMs 设置光标闪烁周期并持久化。
+func (a *App) SetCursorBlinkMs(ms int) {
+	if ms < 0 {
+		ms = 0
+	}
+	a.cursorBlinkMs = ms
+	a.caretBlinkAnchor = 0
+	a.savePrefs()
+}
+
+// CaretWidth 返回光标厚度（px）。
+func (a *App) CaretWidth() float32 { return a.caretWidth }
+
+// SetCaretWidth 设置光标厚度（1..4px）并持久化。
+func (a *App) SetCaretWidth(w float32) {
+	if w < 1 {
+		w = 1
+	} else if w > 4 {
+		w = 4
+	}
+	a.caretWidth = w
+	a.caretWidthChoice = int(w)
+	a.snapshot.CaretWidth = w
+	a.savePrefs()
+}
+
+// ShowTabs 返回是否显示顶部标签栏。
+func (a *App) ShowTabs() bool { return a.showTabs }
+
+// SetShowTabs 切换顶部标签栏显示并持久化。
+func (a *App) SetShowTabs(on bool) {
+	a.showTabs = on
+	a.savePrefs()
+}
+
+// TabWidth 返回 Tab 制表符宽度（2..8 空格）。
+func (a *App) TabWidth() int { return a.tabWidth }
+
+// SetTabWidth 设置 Tab 宽度并持久化。
+func (a *App) SetTabWidth(w int) {
+	if w < 2 {
+		w = 2
+	} else if w > 8 {
+		w = 8
+	}
+	a.tabWidth = w
+	a.snapshot.TabWidth = w
+	a.syncDocumentState()
+	a.savePrefs()
+}
+
+// UseSpaces 返回是否使用空格代替 Tab 缩进。
+func (a *App) UseSpaces() bool { return a.useSpaces }
+
+// SetUseSpaces 切换空格缩进并持久化。
+func (a *App) SetUseSpaces(on bool) {
+	a.useSpaces = on
+	a.syncDocumentState()
+	a.savePrefs()
+}
+
+// AutoIndent 返回是否启用自动缩进。
+func (a *App) AutoIndent() bool { return a.autoIndent }
+
+// SetAutoIndent 切换自动缩进并持久化。
+func (a *App) SetAutoIndent(on bool) {
+	a.autoIndent = on
+	a.syncDocumentState()
+	a.savePrefs()
+}
+
+// AutosaveDelayMs 返回自动保存防抖延迟（ms）。
+func (a *App) AutosaveDelayMs() int { return a.autosaveDelayMs }
+
+// SetAutosaveDelayMs 设置自动保存防抖延迟（200..10000ms）并立即生效。
+func (a *App) SetAutosaveDelayMs(ms int) {
+	if ms < 200 {
+		ms = 200
+	} else if ms > 10000 {
+		ms = 10000
+	}
+	a.autosaveDelayMs = ms
+	if a.autosaver != nil {
+		a.autosaver.SetDebounce(time.Duration(ms) * time.Millisecond)
+	}
+	a.savePrefs()
 }
 
 // AutoCloseBrackets 返回是否启用自动闭合括号与引号。
@@ -804,15 +1286,250 @@ func (a *App) SetAutoDetectOnPaste(on bool) {
 	a.savePrefs()
 }
 
+// AppConfig 返回当前全局配置拷贝。
+func (a *App) AppConfig() persistence.AppConfig { return a.appConfig }
+
+func (a *App) saveAppConfig() {
+	_ = persistence.SaveAppConfig(a.configDir, a.appConfig)
+}
+
+// SetGlobalHotkey 更新并应用系统级全局呼出热键。
+func (a *App) SetGlobalHotkey(cfg persistence.GlobalHotkeyConfig) error {
+	cfg.Key = strings.ToUpper(strings.TrimSpace(cfg.Key))
+	if cfg.Key == "" {
+		cfg.Key = "H"
+	}
+	a.appConfig.GlobalHotkey = cfg
+	a.saveAppConfig()
+	if a.host != nil {
+		if err := a.host.ApplyGlobalHotkey(cfg); err != nil {
+			a.hotkeyErr = err.Error()
+			return err
+		}
+	}
+	a.hotkeyErr = ""
+	if cfg.Enabled {
+		a.statusNotice = "已启用全局热键 " + globalHotkeyDisplay(cfg.Key, cfg.Meta, cfg.Shift, cfg.Ctrl, cfg.Alt)
+	} else {
+		a.statusNotice = "已关闭全局热键"
+	}
+	return nil
+}
+
+// SetAlwaysOnTop 更新并应用窗口置顶选项。
+func (a *App) SetAlwaysOnTop(on bool) error {
+	a.appConfig.AlwaysOnTop = on
+	a.saveAppConfig()
+	if a.host != nil {
+		return a.host.SetAlwaysOnTop(on)
+	}
+	return nil
+}
+
+// SetShowInMenuBar 更新并应用顶部菜单栏图标选项。
+func (a *App) SetShowInMenuBar(on bool) error {
+	a.appConfig.ShowInMenuBar = on
+	a.saveAppConfig()
+	if a.host != nil {
+		return a.host.SetShowInMenuBar(on)
+	}
+	return nil
+}
+
+// SetStartHidden 更新启动时隐藏窗口选项。
+func (a *App) SetStartHidden(on bool) {
+	a.appConfig.StartHidden = on
+	a.saveAppConfig()
+}
+
+// ActiveBufferDir 返回当前生效的笔记缓冲区存储目录（内存模式为空）。
+func (a *App) ActiveBufferDir() string {
+	if a.workspace == nil {
+		return ""
+	}
+	return a.workspace.Dir()
+}
+
+// ICloudSupported 返回当前平台是否支持 macOS iCloud Drive 同步。
+func (a *App) ICloudSupported() bool { return a.platformOS == "darwin" }
+
+// ICloudDir 返回 macOS iCloud Drive 下以应用名命名的笔记目录。
+func (a *App) ICloudDir() string {
+	return persistence.ICloudBufferDir(a.homeDir, persistence.ICloudAppFolderName)
+}
+
+// ICloudAvailable 检查本机是否检测到可访问的 iCloud Drive 根目录。
+func (a *App) ICloudAvailable() bool {
+	return a.ICloudSupported() && persistence.ICloudDriveAvailable(a.homeDir)
+}
+
+// SetICloudSync 开启或关闭 macOS iCloud Drive 同步（开启时自动将存储路径切至 iCloud Drive/znote）。
+func (a *App) SetICloudSync(enabled bool) error {
+	if enabled && !a.ICloudSupported() {
+		a.pathErr = "iCloud 同步仅支持 macOS"
+		return fmt.Errorf("%s", a.pathErr)
+	}
+	prev := a.appConfig
+	a.appConfig.ICloudSync = enabled
+	if enabled {
+		a.appConfig.UseCustomPath = false
+	}
+	target := persistence.ResolveBufferDir(a.baseDataDir, a.appConfig, a.homeDir, a.platformOS)
+	if target != "" {
+		if err := a.SwitchWorkspaceDir(target); err != nil {
+			a.appConfig = prev
+			a.pathErr = err.Error()
+			return err
+		}
+	}
+	a.pathErr = ""
+	a.saveAppConfig()
+	if enabled {
+		a.statusNotice = "已开启 iCloud 同步: " + target
+	} else {
+		a.statusNotice = "已关闭 iCloud 同步"
+	}
+	return nil
+}
+
+// SetCustomBufferPath 启用或关闭自定义笔记存储路径并切换工作区。
+func (a *App) SetCustomBufferPath(enabled bool, customPath string) error {
+	trimmed := strings.TrimSpace(customPath)
+	if enabled && trimmed == "" {
+		a.pathErr = "请输入或选择有效的目录路径"
+		return fmt.Errorf("%s", a.pathErr)
+	}
+	prev := a.appConfig
+	a.appConfig.UseCustomPath = enabled
+	if trimmed != "" {
+		a.appConfig.CustomBufferPath = trimmed
+		a.customPathInput = trimmed
+	}
+	if enabled {
+		a.appConfig.ICloudSync = false
+	}
+	target := persistence.ResolveBufferDir(a.baseDataDir, a.appConfig, a.homeDir, a.platformOS)
+	if target != "" {
+		if err := a.SwitchWorkspaceDir(target); err != nil {
+			a.appConfig = prev
+			a.pathErr = err.Error()
+			return err
+		}
+	}
+	a.pathErr = ""
+	a.saveAppConfig()
+	if enabled {
+		a.statusNotice = "已切换笔记路径: " + target
+	} else {
+		a.statusNotice = "已恢复默认笔记路径: " + target
+	}
+	return nil
+}
+
+// SwitchWorkspaceDir 将当前工作区安全切换到目标目录（目标无索引时非破坏性迁移已有笔记与图片）。
+func (a *App) SwitchWorkspaceDir(targetDir string) error {
+	targetDir = strings.TrimSpace(targetDir)
+	if targetDir == "" {
+		return fmt.Errorf("目标目录不能为空")
+	}
+	absTarget, err := filepath.Abs(persistence.ExpandHome(targetDir, a.homeDir))
+	if err != nil {
+		return err
+	}
+	curDir := ""
+	if a.workspace != nil {
+		curDir = a.workspace.Dir()
+		_ = a.SaveNow()
+	}
+	if curDir != "" && filepath.Clean(curDir) == filepath.Clean(absTarget) {
+		return nil
+	}
+	migrated, err := persistence.PrepareWorkspaceDir(curDir, absTarget)
+	if err != nil {
+		return err
+	}
+	newWS, err := persistence.NewWorkspaceStore(absTarget, a.doc.String(), a.darkTheme)
+	if err != nil {
+		return err
+	}
+	newStore, _ := persistence.NewStore(absTarget)
+	a.workspace = newWS
+	a.store = newStore
+	if newStore != nil && !a.disableAutosave {
+		a.autosaver = persistence.NewAutosaver(newStore, time.Duration(a.autosaveDelayMs)*time.Millisecond, func(_ time.Time, saveErr error) {
+			if saveErr != nil {
+				a.saveStatusKey = "status.save_failed"
+			} else {
+				a.saveStatusKey = "status.autosaved"
+			}
+		})
+	} else {
+		a.autosaver = nil
+	}
+	activeMeta, _ := newWS.ActiveBuffer()
+	content, err := newWS.LoadBufferContent(activeMeta.ID)
+	if err != nil {
+		return err
+	}
+	a.doc.ReplaceRange(text.Range{Start: 0, End: a.doc.RuneCount()}, content)
+	a.doc.SetSavePoint()
+	a.index = blockengine.Parse(content, nil)
+	a.proj = nil
+	a.lastText = content
+	if activeMeta.CursorByteOffset >= 0 && activeMeta.CursorByteOffset <= len(content) {
+		r := a.doc.RuneIndex(activeMeta.CursorByteOffset)
+		a.doc.SetSelection(text.Range{Start: r, End: r})
+	} else {
+		a.doc.SetSelection(text.Range{Start: 0, End: 0})
+	}
+	a.syncDocumentState()
+	a.saveStatusKey = "status.saved"
+	if migrated {
+		a.statusNotice = "已迁移笔记至: " + absTarget
+	} else {
+		a.statusNotice = "已载入笔记目录: " + absTarget
+	}
+	return nil
+}
+
 func (a *App) savePrefs() {
 	if a.workspace == nil {
 		return
 	}
 	idx := a.workspace.Index()
+	idx.DarkTheme = a.darkTheme
+	idx.Wrap = a.wrap
+	idx.ShowSidebar = a.showSidebar
 	idx.DefaultLanguage = a.defaultLanguage
+	idx.FontFamily = a.fontFamily
 	idx.FontSize = a.fontSize
+	sln := a.showLineNumbers
+	sws := a.showWhitespace
+	sig := a.showIndentGuides
+	seol := a.showEOL
+	scp := a.showColorPreviews
+	hcl := a.highlightCurrentLine
+	mb := a.matchBrackets
+	cb := a.cursorBlinkMs
+	st := a.showTabs
+	us := a.useSpaces
+	ai := a.autoIndent
 	ac := a.autoCloseBrackets
 	ad := a.autoDetectOnPaste
+	idx.ShowLineNumbers = &sln
+	idx.ShowWhitespace = &sws
+	idx.ShowIndentGuides = &sig
+	idx.ShowEOL = &seol
+	idx.ShowColorPreviews = &scp
+	idx.HighlightCurrentLine = &hcl
+	idx.MatchBrackets = &mb
+	idx.CursorBlinkMs = &cb
+	idx.CaretWidth = a.caretWidth
+	idx.ShowTabs = &st
+	idx.TabWidth = a.tabWidth
+	idx.UseSpaces = &us
+	idx.AutoIndent = &ai
+	idx.AutosaveDelayMs = a.autosaveDelayMs
 	idx.AutoCloseBrackets = &ac
 	idx.AutoDetectOnPaste = &ad
 	_ = a.workspace.SaveIndex()
@@ -932,6 +1649,104 @@ func (a *App) ApplyTextTransform(label string, fn func(string) (string, error)) 
 	}
 	a.markDocumentChanged()
 	a.statusNotice = "已执行：" + label
+	return true
+}
+
+type caseCycleState struct {
+	blockID      string
+	hasSelection bool
+	startByte    int
+	endByte      int
+	origText     string
+	lastText     string
+	step         int // 0=Upper, 1=Lower, 2=Pascal, 3=Camel
+}
+
+// CycleActiveCase 按顺序循环切换选区（或当前块）的命名风格：
+// 大写 → 小写 → 大驼峰 (PascalCase) → 小驼峰 (camelCase)。
+// 连续触发时会基于首次触发时的原文转换，避免经大写/小写后丢失原有词边界。
+func (a *App) CycleActiveCase() bool {
+	if a.index == nil || len(a.index.Blocks) == 0 || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return false
+	}
+	b := a.index.Blocks[a.activeBlock]
+	sel := a.doc.Selection()
+	val := a.doc.String()
+	hasSelection := a.doc.SelectionCount() == 1 && sel.Start != sel.End
+	var sb, eb int
+	if hasSelection {
+		sb = a.doc.ByteOffset(sel.Start)
+		eb = a.doc.ByteOffset(sel.End)
+		if eb < sb {
+			sb, eb = eb, sb
+		}
+		sb = max(sb, b.ContentStart)
+		eb = min(eb, b.ContentEnd)
+	} else {
+		sb, eb = b.ContentStart, b.ContentEnd
+	}
+	if eb <= sb || eb > len(val) {
+		a.statusNotice = "当前没有可转换的文本"
+		return false
+	}
+
+	modes := []editorcore.CaseMode{
+		editorcore.CaseUpper,
+		editorcore.CaseLower,
+		editorcore.CasePascal,
+		editorcore.CaseCamel,
+	}
+	modeKeys := []string{
+		"case.upper",
+		"case.lower",
+		"case.pascal",
+		"case.camel",
+	}
+
+	current := val[sb:eb]
+	continuing := a.caseCycle.origText != "" &&
+		a.caseCycle.blockID == b.ID &&
+		a.caseCycle.hasSelection == hasSelection &&
+		a.caseCycle.startByte == sb &&
+		a.caseCycle.endByte == eb &&
+		a.caseCycle.lastText == current
+
+	var orig string
+	nextStep := 0
+	if continuing {
+		orig = a.caseCycle.origText
+		nextStep = (a.caseCycle.step + 1) % len(modes)
+	} else {
+		orig = current
+		for i, m := range modes {
+			if editorcore.TransformCase(orig, m) != current {
+				nextStep = i
+				break
+			}
+		}
+	}
+
+	out := editorcore.TransformCase(orig, modes[nextStep])
+	sr := a.doc.RuneIndex(sb)
+	er := a.doc.RuneIndex(eb)
+	a.doc.ReplaceRange(text.Range{Start: sr, End: er}, out)
+	if hasSelection {
+		newEnd := a.doc.RuneIndex(sb + len(out))
+		a.doc.SetSelection(text.Range{Start: sr, End: newEnd})
+	} else {
+		a.doc.SetSelection(text.Range{Start: sr, End: sr})
+	}
+	a.caseCycle = caseCycleState{
+		blockID:      b.ID,
+		hasSelection: hasSelection,
+		startByte:    sb,
+		endByte:      sb + len(out),
+		origText:     orig,
+		lastText:     out,
+		step:         nextStep,
+	}
+	a.markDocumentChanged()
+	a.statusNotice = a.T(modeKeys[nextStep])
 	return true
 }
 
@@ -1209,13 +2024,18 @@ func (a *App) CreateBuffer(title string) string {
 	return a.CreateBufferInFolder(title, folderID)
 }
 
-// CreateBufferInFolder 在指定文件夹（为空表示根目录）新建空 Markdown 缓冲区并立即切换。
+// CreateBufferInFolder 在指定文件夹（为空表示根目录）新建空缓冲区并立即切换。
+// 若默认新块语言并非遗留隐式 markdown，则预置对应的 ∞∞∞<lang>\n 分隔行并将光标置于正文起点。
 func (a *App) CreateBufferInFolder(title, folderID string) string {
 	if a.workspace == nil {
 		return ""
 	}
 	_ = a.SaveNow()
-	meta, err := a.workspace.CreateBuffer(title, folderID, "")
+	initial := ""
+	if defLang := a.DefaultLanguage(); defLang != "" && defLang != blockengine.DefaultLanguage {
+		initial = blockengine.FormatDelimiterLine(defLang) + "\n"
+	}
+	meta, err := a.workspace.CreateBuffer(title, folderID, initial)
 	if err != nil {
 		a.statusNotice = err.Error()
 		return ""
@@ -1266,7 +2086,157 @@ func (a *App) CloseTab(targetID string) bool {
 			return false
 		}
 	}
+	// 记录最近关闭的标签页（去重后压栈，供 ReopenClosedTab 恢复）
+	kept := a.closedTabs[:0]
+	for _, id := range a.closedTabs {
+		if id != targetID {
+			kept = append(kept, id)
+		}
+	}
+	a.closedTabs = append(kept, targetID)
 	a.statusNotice = "已关闭标签"
+	return true
+}
+
+// ReopenClosedTab 重新打开最近关闭的标签页（⌘+⇧+T）。
+func (a *App) ReopenClosedTab() bool {
+	if a.workspace == nil {
+		return false
+	}
+	for len(a.closedTabs) > 0 {
+		last := a.closedTabs[len(a.closedTabs)-1]
+		a.closedTabs = a.closedTabs[:len(a.closedTabs)-1]
+		if a.workspace.BufferByID(last) == nil {
+			continue
+		}
+		if a.SwitchBuffer(last) {
+			a.statusNotice = "已重新打开标签"
+			return true
+		}
+	}
+	return false
+}
+
+// SwitchTabRelative 相对当前激活标签循环切换（⌃+Tab / ⌃+⇧+Tab）。
+func (a *App) SwitchTabRelative(delta int) bool {
+	tabs := a.OpenTabs()
+	if len(tabs) <= 1 || a.workspace == nil {
+		return false
+	}
+	activeID := a.workspace.Index().ActiveBufferID
+	cur := 0
+	for i, t := range tabs {
+		if t.ID == activeID {
+			cur = i
+			break
+		}
+	}
+	next := (cur + delta) % len(tabs)
+	if next < 0 {
+		next += len(tabs)
+	}
+	return a.SwitchBuffer(tabs[next].ID)
+}
+
+// SwitchToTabIndex 按零基下标切换标签页（index < 0 表示最后一个标签，⌘+1..9 / ⌘+0）。
+func (a *App) SwitchToTabIndex(index int) bool {
+	tabs := a.OpenTabs()
+	if len(tabs) == 0 {
+		return false
+	}
+	if index < 0 {
+		index = len(tabs) - 1
+	}
+	if index >= len(tabs) {
+		return false
+	}
+	return a.SwitchBuffer(tabs[index].ID)
+}
+
+// InsertDateTime 在当前光标或选区处插入当前日期时间（⌥+⇧+D）。
+func (a *App) InsertDateTime() {
+	stamp := time.Now().Format("2006-01-02 15:04")
+	a.doc.ReplaceRange(a.doc.Selection(), stamp)
+	a.markDocumentChanged()
+	a.statusNotice = "已插入日期时间"
+}
+
+// ToggleBlockComment 切换当前选区或当前行的块注释（⌥+⇧+A）。
+func (a *App) ToggleBlockComment() bool {
+	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return a.applyBlockScopedCodeCommand(components.CodeEditorToggleComment)
+	}
+	effLang := a.EffectiveBlockLanguage(a.activeBlock)
+	var openTok, closeTok string
+	switch effLang {
+	case blockengine.LangHTML, blockengine.LangXML, blockengine.LangVue, blockengine.LangMarkdown:
+		openTok, closeTok = "<!-- ", " -->"
+	case blockengine.LangPython:
+		openTok, closeTok = `"""`, `"""`
+	case blockengine.LangLua:
+		openTok, closeTok = "--[[ ", " ]]"
+	case blockengine.LangGo, blockengine.LangJavaScript, blockengine.LangTypeScript,
+		blockengine.LangJSX, blockengine.LangTSX, blockengine.LangCSS, blockengine.LangSQL,
+		blockengine.LangRust, blockengine.LangJava, blockengine.LangC, blockengine.LangCPP,
+		blockengine.LangCSharp, blockengine.LangPHP, blockengine.LangSwift, blockengine.LangKotlin,
+		blockengine.LangScala, blockengine.LangGroovy, blockengine.LangDart:
+		openTok, closeTok = "/* ", " */"
+	default:
+		return a.applyBlockScopedCodeCommand(components.CodeEditorToggleComment)
+	}
+
+	b := a.index.Blocks[a.activeBlock]
+	val := a.doc.String()
+	sel := a.doc.Selection()
+	sb, eb := a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)
+	if eb < sb {
+		sb, eb = eb, sb
+	}
+	if sb == eb {
+		line := editorcore.PositionAt(val, sb).Line
+		if line < b.ContentStartLine {
+			line = b.ContentStartLine
+		}
+		if line > b.EndLine {
+			line = b.EndLine
+		}
+		sb, eb = editorcore.LineByteRange(val, line)
+	}
+	if sb < b.ContentStart {
+		sb = b.ContentStart
+	}
+	if eb > b.ContentEnd {
+		eb = b.ContentEnd
+	}
+	if eb < sb {
+		return false
+	}
+
+	raw := val[sb:eb]
+	openTrim := strings.TrimSpace(openTok)
+	closeTrim := strings.TrimSpace(closeTok)
+	rawTrim := strings.TrimSpace(raw)
+	var next string
+	if strings.HasPrefix(rawTrim, openTrim) && strings.HasSuffix(rawTrim, closeTrim) && len(rawTrim) >= len(openTrim)+len(closeTrim) {
+		leadIdx := strings.Index(raw, openTrim)
+		tailIdx := strings.LastIndex(raw, closeTrim)
+		inner := raw[leadIdx+len(openTrim) : tailIdx]
+		if openTok != openTrim && strings.HasPrefix(inner, " ") {
+			inner = inner[1:]
+		}
+		if closeTok != closeTrim && strings.HasSuffix(inner, " ") {
+			inner = inner[:len(inner)-1]
+		}
+		next = raw[:leadIdx] + inner + raw[tailIdx+len(closeTrim):]
+	} else {
+		next = openTok + raw + closeTok
+	}
+
+	sr := a.doc.RuneIndex(sb)
+	er := a.doc.RuneIndex(eb)
+	a.doc.ReplaceRange(text.Range{Start: sr, End: er}, next)
+	a.doc.SetSelection(text.Range{Start: sr, End: a.doc.RuneIndex(sb + len(next))})
+	a.markDocumentChanged()
 	return true
 }
 
@@ -1293,12 +2263,15 @@ func (a *App) loadBufferIntoEditor(targetID string) bool {
 	} else {
 		a.cursorMem = blockengine.NewBlockCursorMemory()
 	}
-	if meta.CursorByteOffset >= 0 && meta.CursorByteOffset <= len(content) {
-		r := a.doc.RuneIndex(meta.CursorByteOffset)
-		a.doc.SetSelection(text.Range{Start: r, End: r})
-	} else {
-		a.doc.SetSelection(text.Range{Start: 0, End: 0})
+	cursorOffset := meta.CursorByteOffset
+	if cursorOffset < 0 || cursorOffset > len(content) {
+		cursorOffset = 0
 	}
+	if b, _ := a.index.BlockAtOffset(cursorOffset); b != nil && b.HasDelimiter && cursorOffset < b.ContentStart {
+		cursorOffset = b.ContentStart
+	}
+	r := a.doc.RuneIndex(cursorOffset)
+	a.doc.SetSelection(text.Range{Start: r, End: r})
 	a.syncDocumentState()
 	return true
 }
@@ -1490,6 +2463,35 @@ func (a *App) SelectAll() bool {
 	return true
 }
 
+// EffectiveBlockLanguage 返回指定块实际生效的语言（auto 块按正文动态识别）。
+func (a *App) EffectiveBlockLanguage(blockIdx int) string {
+	if a.index == nil || blockIdx < 0 || blockIdx >= len(a.index.Blocks) {
+		return blockengine.LangText
+	}
+	b := a.index.Blocks[blockIdx]
+	if b.Language != blockengine.LangAuto {
+		return b.Language
+	}
+	if a.proj != nil && a.proj.SourceText == a.index.Text && blockIdx < len(a.proj.Blocks) {
+		if eff := a.proj.Blocks[blockIdx].EffectiveLanguage; eff != "" {
+			return eff
+		}
+	}
+	return langservice.Detect(a.index.BlockContent(b))
+}
+
+// ActiveBlockStatusLanguageLabel 返回右下角状态栏显示的块语言文本（auto 块显示为 XXX(auto)）。
+func (a *App) ActiveBlockStatusLanguageLabel() string {
+	if a.index == nil || len(a.index.Blocks) == 0 || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
+		return langservice.DisplayName(blockengine.DefaultLanguage)
+	}
+	b := a.index.Blocks[a.activeBlock]
+	if b.Language == blockengine.LangAuto {
+		return fmt.Sprintf("%s(auto)", langservice.DisplayName(a.EffectiveBlockLanguage(a.activeBlock)))
+	}
+	return langservice.DisplayName(b.Language)
+}
+
 // FormatActiveBlock 格式化当前活动块正文（仅影响当前块，绝不改动其他块或分隔符）。
 func (a *App) FormatActiveBlock() {
 	if a.index == nil || a.activeBlock < 0 || a.activeBlock >= len(a.index.Blocks) {
@@ -1497,7 +2499,8 @@ func (a *App) FormatActiveBlock() {
 	}
 	b := a.index.Blocks[a.activeBlock]
 	content := a.index.BlockContent(b)
-	formatted, err := langservice.Format(b.Language, content)
+	effLang := a.EffectiveBlockLanguage(a.activeBlock)
+	formatted, err := langservice.Format(effLang, content)
 	if err != nil {
 		a.statusNotice = err.Error()
 		return
@@ -1552,7 +2555,7 @@ func (a *App) SaveNow() error {
 				meta.BlockCursors = a.cursorMem.Export()
 			}
 			if err := a.workspace.SaveBufferContent(cur.ID, val); err != nil {
-				a.saveState = "保存失败"
+				a.saveStatusKey = "status.save_failed"
 				return err
 			}
 		}
@@ -1567,13 +2570,13 @@ func (a *App) SaveNow() error {
 		idx.AutoCloseBrackets = &ac
 		idx.AutoDetectOnPaste = &ad
 		if err := a.workspace.SaveIndex(); err != nil {
-			a.saveState = "保存失败"
+			a.saveStatusKey = "status.save_failed"
 			return err
 		}
 	}
 	if a.store == nil {
 		a.doc.SetSavePoint()
-		a.saveState = "内存模式"
+		a.saveStatusKey = "status.memory"
 		return nil
 	}
 	state := a.exportViewState()
@@ -1584,11 +2587,11 @@ func (a *App) SaveNow() error {
 		err = a.store.Save(val, state)
 	}
 	if err != nil {
-		a.saveState = "保存失败"
+		a.saveStatusKey = "status.save_failed"
 		return err
 	}
 	a.doc.SetSavePoint()
-	a.saveState = "已保存"
+	a.saveStatusKey = "status.saved"
 	return nil
 }
 
@@ -1629,7 +2632,7 @@ func (a *App) scheduleAutosave() {
 
 func (a *App) markDocumentChanged() {
 	start := time.Now()
-	a.saveState = "未保存"
+	a.saveStatusKey = "status.unsaved"
 	a.emptyBlockSelectArmed = ""
 	a.syncDocumentState()
 	a.lastEditMs = float64(time.Since(start).Microseconds()) / 1000.0
@@ -1643,7 +2646,7 @@ func (a *App) syncDocumentState() {
 		a.index = blockengine.Parse(val, a.index)
 		a.proj = nil
 		a.lastText = val
-		a.saveState = "未保存"
+		a.saveStatusKey = "status.unsaved"
 		a.scheduleAutosave()
 	}
 	a.ensureProjection()
@@ -1656,8 +2659,12 @@ func (a *App) syncDocumentState() {
 		a.activeBlock = idx
 		a.selectedLang = b.Language
 		a.cursorMem.Save(b, caretByte)
-		spec := langservice.Spec(b.Language)
+		effLang := a.EffectiveBlockLanguage(idx)
+		spec := langservice.Spec(effLang)
 		opts := spec.CodeOptions
+		opts.TabWidth = a.tabWidth
+		opts.HardTabs = !a.useSpaces
+		opts.AutoIndent = a.autoIndent
 		if !a.autoCloseBrackets {
 			opts.AutoClose = false
 		}
@@ -1692,14 +2699,22 @@ func (a *App) syncDocumentState() {
 	a.syncDecorations()
 	a.syncFindState()
 	a.snapshot.Wrap = a.wrap
+	a.snapshot.MonoFace = monoFaceForFamily(a.fontFamily)
+	a.snapshot.ShowWhitespace = a.showWhitespace
+	a.snapshot.ShowIndentGuides = a.showIndentGuides
+	a.snapshot.ShowEOL = a.showEOL
+	a.snapshot.CurrentLine = a.highlightCurrentLine
+	a.snapshot.MatchBrackets = a.matchBrackets
+	a.snapshot.CaretWidth = a.caretWidth
+	a.snapshot.TabWidth = a.tabWidth
 	if a.fontSize > 0 {
 		a.snapshot.FontSize = a.fontSize
 	}
 }
 
-// syncDecorations 为自绘的块内独立行号槽固定预留 44px 宽度（无彩色左条，保持干净极简边框）。
+// syncDecorations 根据行号开关决定是否预留 44px 独立行号槽（无彩色左条，保持干净极简边框）。
 func (a *App) syncDecorations() {
-	if a.index == nil || len(a.index.LineStarts) == 0 {
+	if !a.showLineNumbers || a.index == nil || len(a.index.LineStarts) == 0 {
 		a.decorations.GutterWidth = 0
 		a.decorations.GutterBars = nil
 		return
@@ -1782,25 +2797,16 @@ func (a *App) overlapsDelimiterLine(startB, endB int) bool {
 	return false
 }
 
-// RunInlineBenchmark 执行一次同步性能基准测试并将结果展示在诊断面板中。
-func (a *App) RunInlineBenchmark() {
-	if a.benchRunning {
-		return
-	}
-	a.benchRunning = true
-	env := bench.DetectEnvironment()
-	a.benchEnvSummary = fmt.Sprintf("%s/%s · %s · %s", env.OS, env.Arch, env.GoVersion, env.CPU)
-	report := bench.RunAll()
-	a.benchResults = report.Results
-	a.benchRunning = false
-	a.statusNotice = "已完成 10KB~10MB 基准测试"
-}
-
 // View 声明 znote 的完整原生界面布局：
 // 主体从 Y=0 开始采用纯粹左右分栏（左侧通高文件树 + macOS 交通灯留白 | 1px 贯通竖线 | 右侧标题栏 Tab + 编辑区），
 // 仅在右侧 Tab 条下方绘制 1px 横分隔线，视觉与 Heynote 保持一致。
 func (a *App) View() {
 	frameStart := time.Now()
+	a.uiMounted = true
+	a.SyncSystemAppearance()
+	if a.nativeAppearanceDirty {
+		a.ApplyNativeAppearance()
+	}
 	a.syncDocumentState()
 	a.editorFocused = false
 	a.mathPills = a.mathPills[:0]
@@ -1821,20 +2827,18 @@ func (a *App) View() {
 				ui.Row().Width(1).FillHeight().Background(blockHairlineColor(a.darkTheme))
 			}
 
-			// 右侧主编辑列：顶部 36px 标题栏直接承载带关闭按钮的 Tab 条，编辑区紧接其下
+			// 右侧主编辑列：顶部 36px 标题栏直接承载带关闭按钮的 Tab 条（可隐藏），编辑区紧接其下
 			ui.Column().Fill().Children(func() {
-				a.renderTitleTabBar()
+				if a.showTabs {
+					a.renderTitleTabBar()
+				} else {
+					a.renderMinimalTopBar()
+				}
 				editorArea = ui.Column().Fill()
 				editorArea.Children(func() {
-					a.snapshot.ShowCaret = true
 					codeeditor.CanvasView("MainEditor", &a.editorCanvas).Fill()
 				})
 			})
-
-			if a.showDiagnostics {
-				ui.Divider()
-				a.renderDiagnosticsPanel()
-			}
 		})
 
 		a.renderStatusBar()
@@ -1855,6 +2859,29 @@ func (a *App) View() {
 // - 侧栏展开时：macOS 红黄绿交通灯位于左侧通高侧栏内，右侧 Tab 紧贴竖分隔线起始；
 // - 侧栏收起时：左侧自动预留 ui.TitlebarInsets() 宽度的拖动占位，避免遮挡交通灯。
 // - 激活 Tab 顶部带 2px 翠绿指示条、底部无横线，与下方编辑区无缝衔接；每个 Tab 附独立 × 关闭按钮。
+func (a *App) renderMinimalTopBar() {
+	tabBarBg := tabBarSurfaceColor(a.darkTheme)
+	borderCol := blockHairlineColor(a.darkTheme)
+	barH := float32(12)
+	if !a.showSidebar {
+		barH = 36
+	}
+	title := ""
+	if a.workspace != nil {
+		if active, ok := a.workspace.ActiveBuffer(); ok {
+			title = active.Title
+		}
+	}
+	ui.Column().FillWidth().Height(barH).Background(tabBarBg).MovesWindow().Children(func() {
+		ui.Row().Fill().Items(ui.Center).Justify(ui.Center).MovesWindow().Children(func() {
+			if !a.showSidebar && title != "" {
+				ui.Text(title).FontSize(12).Color(a.theme.MutedForeground)
+			}
+		})
+		ui.Row().FillWidth().Height(1).Background(borderCol)
+	})
+}
+
 func (a *App) renderTitleTabBar() {
 	const barH = float32(36)
 	const tabH = float32(32)
@@ -1925,17 +2952,17 @@ func (a *App) renderTitleTabBar() {
 									a.SwitchBuffer(b.ID)
 								}
 								ui.ContextMenu(titleHit, func(menu *ui.MenuItems) {
-									if menu.Item("关闭标签").Disabled(!canClose).Clicked() {
+									if menu.Item(a.T("tab.close")).Disabled(!canClose).Clicked() {
 										a.CloseTab(b.ID)
 									}
-									if menu.Item("重命名缓冲区...").Clicked() {
+									if menu.Item(a.T("tab.rename_buffer")).Clicked() {
 										a.OpenRenameBufferModal(b.ID)
 									}
-									if menu.Item("删除缓冲区").Disabled(!canDelete).Destructive().Clicked() {
+									if menu.Item(a.T("tab.delete_buffer")).Disabled(!canDelete).Destructive().Clicked() {
 										a.DeleteBuffer(b.ID)
 									}
 									menu.Separator()
-									if menu.Item("新建缓冲区...").Clicked() {
+									if menu.Item(a.T("tab.new_buffer_ellipsis")).Clicked() {
 										a.CreateBuffer("")
 									}
 								})
@@ -1950,7 +2977,7 @@ func (a *App) renderTitleTabBar() {
 										if ui.Canvas() != nil && ui.Canvas().StateOf(closeID).Hovered {
 											closeBtn = closeBtn.Background(a.theme.Muted)
 										}
-										closeBtn = closeBtn.Hit(closeID, "关闭标签 "+b.Title).Tooltip("关闭标签 (⌘W)")
+										closeBtn = closeBtn.Hit(closeID, "关闭标签 "+b.Title).Tooltip(a.T("tab.close_tip"))
 										if closeBtn.Clicked() {
 											a.CloseTab(b.ID)
 										}
@@ -1986,7 +3013,7 @@ func (a *App) renderTitleTabBar() {
 				if ui.Canvas() != nil && ui.Canvas().StateOf(plusID).Hovered {
 					plusBtn = plusBtn.Background(a.theme.Muted)
 				}
-				plusBtn = plusBtn.Hit(plusID, "新建缓冲区").Tooltip("新建缓冲区 (⌘N)")
+				plusBtn = plusBtn.Hit(plusID, a.T("tab.new_buffer")).Tooltip(a.T("tab.new_buffer_tip"))
 				if plusBtn.Clicked() {
 					a.CreateBuffer("")
 				}
@@ -2065,11 +3092,11 @@ func (a *App) renderSidebarFileTree(sidebarBg, activeBg, activeBorder, activeFg,
 
 	attachBufferContextMenu := func(target ui.Box, b persistence.BufferMeta) {
 		ui.ContextMenu(target, func(menu *ui.MenuItems) {
-			if menu.Item("重命名缓冲区...").Clicked() {
+			if menu.Item(a.T("tab.rename_buffer")).Clicked() {
 				a.OpenRenameBufferModal(b.ID)
 			}
-			menu.Sub("移动到文件夹", func(sub *ui.MenuItems) {
-				if sub.Item("根目录").Checked(b.FolderID == "").Clicked() {
+			menu.Sub(a.T("tab.move_to_folder"), func(sub *ui.MenuItems) {
+				if sub.Item(a.T("common.root")).Checked(b.FolderID == "").Clicked() {
 					a.MoveBufferToFolder(b.ID, "")
 				}
 				for _, f := range wsIdx.Folders {
@@ -2079,14 +3106,14 @@ func (a *App) renderSidebarFileTree(sidebarBg, activeBg, activeBorder, activeFg,
 					}
 				}
 			})
-			if menu.Item("删除缓冲区").Disabled(!canDeleteBuf).Destructive().Clicked() {
+			if menu.Item(a.T("tab.delete_buffer")).Disabled(!canDeleteBuf).Destructive().Clicked() {
 				a.DeleteBuffer(b.ID)
 			}
 			menu.Separator()
-			if menu.Item("新建缓冲区...").Clicked() {
+			if menu.Item(a.T("tab.new_buffer_ellipsis")).Clicked() {
 				a.CreateBufferInFolder("", b.FolderID)
 			}
-			if menu.Item("新建文件夹...").Clicked() {
+			if menu.Item(a.T("sidebar.new_folder")).Clicked() {
 				a.OpenModal(ModalNewFolder)
 			}
 		})
@@ -2137,17 +3164,17 @@ func (a *App) renderSidebarFileTree(sidebarBg, activeBg, activeBorder, activeFg,
 					a.ToggleFolderExpanded(folder.ID)
 				}
 				ui.ContextMenu(frow, func(menu *ui.MenuItems) {
-					if menu.Item("重命名文件夹...").Clicked() {
+					if menu.Item(a.T("sidebar.rename_folder")).Clicked() {
 						a.OpenRenameFolderModal(folder.ID)
 					}
-					if menu.Item("在此新建缓冲区...").Clicked() {
+					if menu.Item(a.T("sidebar.new_buf_here")).Clicked() {
 						a.CreateBufferInFolder("", folder.ID)
 					}
-					if menu.Item("删除文件夹").Destructive().Clicked() {
+					if menu.Item(a.T("sidebar.delete_folder")).Destructive().Clicked() {
 						a.DeleteFolder(folder.ID)
 					}
 					menu.Separator()
-					if menu.Item("新建文件夹...").Clicked() {
+					if menu.Item(a.T("sidebar.new_folder")).Clicked() {
 						a.OpenModal(ModalNewFolder)
 					}
 				})
@@ -2175,10 +3202,10 @@ func (a *App) renderSidebarFileTree(sidebarBg, activeBg, activeBorder, activeFg,
 			// 空白区域右键可直接新建缓冲区或文件夹
 			emptyArea := ui.Column().Fill().Hit(ui.ID(), "侧边栏空白区")
 			ui.ContextMenu(emptyArea, func(menu *ui.MenuItems) {
-				if menu.Item("新建缓冲区...").Clicked() {
+				if menu.Item(a.T("tab.new_buffer_ellipsis")).Clicked() {
 					a.CreateBufferInFolder("", "")
 				}
-				if menu.Item("新建文件夹...").Clicked() {
+				if menu.Item(a.T("sidebar.new_folder")).Clicked() {
 					a.OpenModal(ModalNewFolder)
 				}
 			})
@@ -2187,17 +3214,17 @@ func (a *App) renderSidebarFileTree(sidebarBg, activeBg, activeBorder, activeFg,
 }
 
 func (a *App) renderSidebarSearch(sidebarBg gfx.Color) {
-	ui.TextField(&a.sidebarSearchQuery, "全局搜索", "搜索所有缓冲区…").FillWidth()
+	ui.TextField(&a.sidebarSearchQuery, a.T("sidebar.search_label"), a.T("sidebar.search_ph")).FillWidth()
 	hits := a.SearchAcrossBuffers(a.sidebarSearchQuery)
 	if strings.TrimSpace(a.sidebarSearchQuery) == "" {
 		ui.Column().Fill().Pad(8).Children(func() {
-			ui.Text("输入关键词跨缓冲区检索，点击结果即可跳转。").FontSize(11).Muted()
+			ui.Text(a.T("sidebar.search_hint")).FontSize(11).Muted()
 		})
 		return
 	}
 	if len(hits) == 0 {
 		ui.Column().Fill().Pad(8).Children(func() {
-			ui.Text("未找到匹配项").FontSize(11).Muted()
+			ui.Text(a.T("sidebar.search_empty")).FontSize(11).Muted()
 		})
 		return
 	}
@@ -2232,70 +3259,25 @@ func (a *App) renderSidebarSearch(sidebarBg gfx.Color) {
 	})
 }
 
-func (a *App) renderDiagnosticsPanel() {
-	var mem runtime.MemStats
-	runtime.ReadMemStats(&mem)
-	docBytes := len(a.doc.String())
-
-	ui.Column().Width(280).FillHeight().Pad(10).Gap(8).Background(a.theme.Card).Children(func() {
-		ui.Row().FillWidth().Items(ui.Center).Children(func() {
-			ui.Text("性能诊断").FontSize(13).Weight(gfx.WeightSemibold)
-			ui.Spacer()
-			if ui.Button("运行基准").XSmall().Outline().Clicked() {
-				a.RunInlineBenchmark()
-			}
-		})
-		ui.Divider()
-		ui.Textf("文档大小: %.2f KB (%d 行)", float64(docBytes)/1024.0, len(a.index.LineStarts)).FontSize(11).Mono()
-		ui.Textf("块数量: %d", len(a.index.Blocks)).FontSize(11).Mono()
-		ui.Textf("视图构建耗时: %.2f ms", a.lastFrameMs).FontSize(11).Mono()
-		ui.Textf("最近编辑同步: %.2f ms", a.lastEditMs).FontSize(11).Mono()
-		ui.Textf("HeapAlloc: %.2f MB", float64(mem.HeapAlloc)/(1024*1024)).FontSize(11).Mono()
-		ui.Textf("多选区数量: %d", a.doc.SelectionCount()).FontSize(11).Mono()
-
-		if len(a.benchResults) > 0 {
-			ui.Divider()
-			ui.Text("10KB ~ 10MB 实测结果").FontSize(11).Weight(gfx.WeightSemibold)
-			if a.benchEnvSummary != "" {
-				ui.Text(a.benchEnvSummary).FontSize(10).Muted()
-			}
-			ui.Scroll().Fill().Children(func() {
-				ui.Column().FillWidth().Gap(6).Children(func() {
-					for _, r := range a.benchResults {
-						ui.Column().FillWidth().Pad(8).Gap(2).Radius(6).
-							Background(a.theme.Background).Border(1, a.theme.Border).Children(func() {
-							ui.Textf("%s (%.1f KB)", r.Label, float64(r.ActualBytes)/1024.0).FontSize(11).Weight(gfx.WeightSemibold)
-							ui.Textf("加载: %.2f ms | 首帧: %.2f ms", r.LoadMs, r.FirstRenderMs).FontSize(10).Mono().Muted()
-							ui.Textf("输入(无折): %.2f ms | 含折: %.2f ms", r.TypingMs, r.TypingFoldedMs).FontSize(10).Mono().Muted()
-							ui.Textf("搜索: %.2f ms | 滚动: %.2f ms", r.SearchLiteralMs, r.ScrollAvgMs).FontSize(10).Mono().Muted()
-							ui.Textf("内存增量: %.2f MB", r.MemoryDeltaMB).FontSize(10).Mono().Muted()
-						})
-					}
-				})
-			})
-		} else {
-			ui.Spacer()
-			ui.Text("点击「运行基准」可现场测算 10KB/100KB/1MB/10MB 真实性能指标。").FontSize(11).Muted()
-		}
-	})
-}
-
 func (a *App) renderStatusBar() {
 	bg, fg, mutedFg, hoverBg := statusBarColors(a.darkTheme)
 	relLine, relCol := a.ActiveBlockRelativePosition()
-	langName := "Markdown"
-	curBlockLang := blockengine.LangMarkdown
-	if a.index != nil && len(a.index.Blocks) > 0 && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
-		curBlockLang = a.index.Blocks[a.activeBlock].Language
-		langName = langservice.DisplayName(curBlockLang)
+	langName := a.ActiveBlockStatusLanguageLabel()
+	bufTitle := a.T("status.default_buffer")
+	saveKey := a.saveStatusKey
+	if saveKey == "" {
+		saveKey = "status.saved"
 	}
-	bufTitle := "草稿本"
-	updatedLabel := a.saveState
+	updatedLabel := a.T(saveKey)
 	if a.workspace != nil {
 		if active, ok := a.workspace.ActiveBuffer(); ok {
 			bufTitle = active.Title
-			if !active.UpdatedAt.IsZero() && a.saveState != "未保存" {
-				updatedLabel = active.UpdatedAt.Format("1月2日 15:04")
+			if !active.UpdatedAt.IsZero() && saveKey != "status.unsaved" {
+				if a.uiLang == i18n.LocaleEN || a.uiLang == i18n.LocaleRU {
+					updatedLabel = active.UpdatedAt.Format("01-02 15:04")
+				} else {
+					updatedLabel = active.UpdatedAt.Format("1月2日 15:04")
+				}
 			}
 		}
 	}
@@ -2303,12 +3285,12 @@ func (a *App) renderStatusBar() {
 	ui.Row().FillWidth().Height(26).PadX(8).Gap(8).Items(ui.Center).
 		Background(bg).Children(func() {
 		// 左侧：侧边栏开关图标 + 块内相对行列 + 时间/保存状态
-		if statusIconButton(iconSidebar, "切换侧边栏", "显示 / 隐藏左侧栏 (⌘B)", a.showSidebar, fg, hoverBg).Clicked() {
+		if statusIconButton(iconSidebar, a.T("status.toggle_sidebar"), a.T("status.toggle_sidebar_tip"), a.showSidebar, fg, hoverBg).Clicked() {
 			a.SetShowSidebar(!a.showSidebar)
 		}
 		ui.Textf("Ln %d Col %d", relLine, relCol).FontSize(11).Mono().Color(fg)
 		if cnt := a.doc.SelectionCount(); cnt > 1 {
-			ui.Textf("%d 光标", cnt).FontSize(11).Mono().Color(fg)
+			ui.Text(a.Tf("status.cursors", cnt)).FontSize(11).Mono().Color(fg)
 		}
 		ui.Text(updatedLabel).FontSize(11).Color(mutedFg)
 		if a.statusNotice != "" {
@@ -2319,7 +3301,7 @@ func (a *App) renderStatusBar() {
 
 		// 右侧：缓冲区名、语言名与纯图标操作按钮组
 		bufBtn := ui.Row().Height(20).PadX(6).Radius(4).Items(ui.Center).
-			Hit(ui.ID(), "选择缓冲区").Tooltip("打开笔记选择器 (⌘P)")
+			Hit(ui.ID(), a.T("status.select_buffer")).Tooltip(a.T("status.select_buffer_tip"))
 		if bufBtn.Clicked() {
 			a.OpenModal(ModalBufferPicker)
 		}
@@ -2328,7 +3310,7 @@ func (a *App) renderStatusBar() {
 		})
 
 		langBtn := ui.Row().Height(20).PadX(6).Radius(4).Items(ui.Center).
-			Hit(ui.ID(), "更改块语言").Tooltip("更改当前块语言 (⌘L)")
+			Hit(ui.ID(), a.T("status.change_lang")).Tooltip(a.T("status.change_lang_tip"))
 		if langBtn.Clicked() {
 			a.OpenModal(ModalLanguagePicker)
 		}
@@ -2336,62 +3318,56 @@ func (a *App) renderStatusBar() {
 			ui.Text(langName).FontSize(11).Color(fg)
 		})
 
-		if statusIconButton(iconFormat, "格式化当前块", "格式化当前块 (⌥⇧F)", false, fg, hoverBg).Clicked() {
-			a.FormatActiveBlock()
+		pinned := a.appConfig.AlwaysOnTop
+		pinTip := a.T("status.pin_tip")
+		if pinned {
+			pinTip = a.T("status.unpin_tip")
 		}
-		if statusIconButton(iconWrap, "切换自动折行", "切换自动折行", a.wrap, fg, hoverBg).Clicked() {
-			a.SetWrap(!a.wrap)
-		}
-		if statusIconButton(iconSearch, "查找与替换", "查找与替换 (⌘F)", a.showFind, fg, hoverBg).Clicked() {
-			a.openFindBar(false)
+		if statusIconButton(iconPin, a.T("status.pin"), pinTip, pinned, fg, hoverBg).Clicked() {
+			_ = a.SetAlwaysOnTop(!pinned)
 		}
 		themeIcon := iconMoon
-		themeTip := "切换到暗色主题"
+		themeTip := a.T("status.theme_dark_tip")
 		if a.darkTheme {
 			themeIcon = iconSun
-			themeTip = "切换到亮色主题"
+			themeTip = a.T("status.theme_light_tip")
 		}
-		if statusIconButton(themeIcon, "切换主题", themeTip, false, fg, hoverBg).Clicked() {
+		if a.ThemeMode() == persistence.ThemeModeSystem {
+			themeTip = a.T("status.theme_system_tip")
+		}
+		if statusIconButton(themeIcon, a.T("status.toggle_theme"), themeTip, false, fg, hoverBg).Clicked() {
 			a.SetDarkTheme(!a.darkTheme)
 		}
 
-		gearBtn := statusIconButton(iconSettings, "更多操作", "命令、示例与设置", a.settingsMenuOpen, fg, hoverBg)
+		gearBtn := statusIconButton(iconSettings, a.T("status.more"), a.T("status.more_tip"), a.settingsMenuOpen, fg, hoverBg)
 		if gearBtn.Clicked() {
 			a.settingsMenuOpen = !a.settingsMenuOpen
 		}
 		ui.Menu(gearBtn, &a.settingsMenuOpen, func(menu *ui.MenuItems) {
-			if menu.Item("命令面板 (⌘⇧P)").Clicked() {
+			if menu.Item(a.T("menu.command_palette")).Clicked() {
 				a.OpenModal(ModalCommandPalette)
 			}
-			if menu.Item("在当前块下方新建块 (⌘Enter)").Clicked() {
-				a.CreateBlockAfterActive(blockengine.DefaultLanguage)
+			if menu.Item(a.T("menu.new_block")).Clicked() {
+				a.CreateBlockAfterActive("")
 			}
-			if menu.Item("偏好设置 (⌘,)").Clicked() {
+			if menu.Item(a.T("menu.settings")).Clicked() {
 				a.OpenModal(ModalSettings)
 			}
-			if menu.Item("自动检测当前块语言").Clicked() {
+			if menu.Item(a.T("menu.detect_lang")).Clicked() {
 				a.DetectActiveBlockLanguage()
 			}
 			menu.Separator()
-			menu.Sub("加载内置示例", func(sub *ui.MenuItems) {
-				for _, s := range a.sampleList {
-					sample := s
-					if sub.Item(sample.Title).Checked(a.selectedSample == sample.ID).Clicked() {
-						a.LoadSample(sample.ID)
-					}
-				}
-			})
-			if menu.Item("性能诊断面板 (⌘⇧B)").Checked(a.showDiagnostics).Clicked() {
-				a.showDiagnostics = !a.showDiagnostics
-			}
-			if menu.Item("自动折行").Checked(a.wrap).Clicked() {
+			if menu.Item(a.T("menu.wrap")).Checked(a.wrap).Clicked() {
 				a.SetWrap(!a.wrap)
 			}
-			if menu.Item("暗色主题").Checked(a.darkTheme).Clicked() {
-				a.SetDarkTheme(!a.darkTheme)
+			if menu.Item(a.T("menu.theme_system")).Checked(a.ThemeMode() == persistence.ThemeModeSystem).Clicked() {
+				a.SetThemeMode(persistence.ThemeModeSystem)
+			}
+			if menu.Item(a.T("menu.dark_theme")).Checked(a.ThemeMode() == persistence.ThemeModeDark).Clicked() {
+				a.SetDarkTheme(true)
 			}
 			menu.Separator()
-			if menu.Item("立即保存 (⌘⇧S)").Clicked() {
+			if menu.Item(a.T("menu.save_now")).Clicked() {
 				_ = a.SaveNow()
 			}
 		})

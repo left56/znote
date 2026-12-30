@@ -305,3 +305,32 @@ func TestRichTextLanguageAndInlineImageTokens(t *testing.T) {
 		t.Fatalf("toks[1] 解析异常: %+v", toks[1])
 	}
 }
+
+func TestAutoBlockLanguageFirstAndDelimiterRoundTrip(t *testing.T) {
+	if len(SupportedLanguages) == 0 || SupportedLanguages[0] != LangAuto {
+		t.Fatalf("SupportedLanguages 首项应为 LangAuto, 实际 %+v", SupportedLanguages[:min(3, len(SupportedLanguages))])
+	}
+	if DefaultNewBlockLanguage != LangAuto {
+		t.Fatalf("DefaultNewBlockLanguage = %q, 期望 %q", DefaultNewBlockLanguage, LangAuto)
+	}
+	for _, alias := range []string{"auto", "AUTO", "自动", "自動", "авто"} {
+		if got := NormalizeLanguage(alias); got != LangAuto {
+			t.Errorf("NormalizeLanguage(%q) = %q, 期望 %q", alias, got, LangAuto)
+		}
+	}
+	delim := FormatDelimiterLine(LangAuto)
+	if delim != "∞∞∞auto" {
+		t.Fatalf("FormatDelimiterLine(LangAuto) = %q", delim)
+	}
+	lang, ok := ParseDelimiterLine(delim)
+	if !ok || lang != LangAuto {
+		t.Fatalf("ParseDelimiterLine(%q) = (%q, %v)", delim, lang, ok)
+	}
+	idx := Parse("∞∞∞auto\npackage main\nfunc main() {}", nil)
+	if len(idx.Blocks) != 1 || idx.Blocks[0].Language != LangAuto || !idx.Blocks[0].HasDelimiter {
+		t.Fatalf("解析 auto 块失败: %+v", idx.Blocks)
+	}
+	if got := idx.BlockContent(idx.Blocks[0]); got != "package main\nfunc main() {}" {
+		t.Fatalf("auto 块正文 = %q", got)
+	}
+}

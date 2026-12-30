@@ -164,12 +164,12 @@ func TestExtended41LanguagesHighlightDetectFormatAndAliases(t *testing.T) {
 				line = `# title`
 			case blockengine.LangShell:
 				line = `export A=1`
-			case blockengine.LangText, blockengine.LangRichText:
+			case blockengine.LangAuto, blockengine.LangText, blockengine.LangRichText:
 				line = `plain text`
 			}
 		}
 		buf = HighlightLine(lang, line, buf)
-		if lang != blockengine.LangText && lang != blockengine.LangRichText && len(buf) == 0 {
+		if lang != blockengine.LangAuto && lang != blockengine.LangText && lang != blockengine.LangRichText && len(buf) == 0 {
 			t.Errorf("扩展语言 %s 未输出高亮 Token (line=%q)", lang, line)
 		}
 		prevEnd := 0
@@ -214,6 +214,15 @@ func TestExtended41LanguagesHighlightDetectFormatAndAliases(t *testing.T) {
 	// 别名模糊检索与 JSON 压缩
 	if !MatchesQuery(blockengine.LangPython, "py") || !MatchesQuery(blockengine.LangRust, "rs") || !MatchesQuery(blockengine.LangCPP, "c++") || !MatchesQuery(blockengine.LangCSharp, "c#") {
 		t.Fatal("MatchesQuery 别名检索失败")
+	}
+	if !MatchesQuery(blockengine.LangAuto, "auto") || !MatchesQuery(blockengine.LangAuto, "自动") {
+		t.Fatal("auto 别名检索失败")
+	}
+	if spec := Spec(blockengine.LangAuto); spec.ID != blockengine.LangAuto || spec.DisplayName != "Auto" {
+		t.Fatalf("Spec(LangAuto) 异常: %+v", spec)
+	}
+	if blockengine.NormalizeLanguage("auto") != blockengine.LangAuto || blockengine.NormalizeLanguage("自动") != blockengine.LangAuto {
+		t.Fatal("NormalizeLanguage(auto) 失败")
 	}
 	if !MatchesQuery(blockengine.LangRichText, "图文") || !MatchesQuery(blockengine.LangRichText, "img") || !MatchesQuery(blockengine.LangRichText, "richtext") {
 		t.Fatal("richtext 别名检索失败")

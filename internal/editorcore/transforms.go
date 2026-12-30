@@ -19,6 +19,10 @@ const (
 	CaseLower
 	// CaseTitle 每个词首字母大写。
 	CaseTitle
+	// CasePascal 大驼峰命名（PascalCase）。
+	CasePascal
+	// CaseCamel 小驼峰命名（camelCase）。
+	CaseCamel
 )
 
 // ToggleMarkdownCheckbox 逐行切换 Markdown 待办复选框状态（- [ ] ↔ - [x]）。
@@ -151,9 +155,78 @@ func TransformCase(text string, mode CaseMode) string {
 			}
 		}
 		return b.String()
+	case CasePascal:
+		return transformCaseLines(text, true)
+	case CaseCamel:
+		return transformCaseLines(text, false)
 	default:
 		return text
 	}
+}
+
+func transformCaseLines(text string, pascal bool) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		trimmedLeft := strings.TrimLeftFunc(line, unicode.IsSpace)
+		lead := line[:len(line)-len(trimmedLeft)]
+		trimmed := strings.TrimRightFunc(trimmedLeft, unicode.IsSpace)
+		trail := trimmedLeft[len(trimmed):]
+		words := splitCaseWords(trimmed)
+		if len(words) == 0 {
+			continue
+		}
+		var b strings.Builder
+		b.Grow(len(trimmed))
+		for wi, w := range words {
+			for ri, r := range w {
+				if ri == 0 && (pascal || wi > 0) {
+					b.WriteRune(unicode.ToUpper(r))
+				} else {
+					b.WriteRune(unicode.ToLower(r))
+				}
+			}
+		}
+		lines[i] = lead + b.String() + trail
+	}
+	return strings.Join(lines, "\n")
+}
+
+// splitCaseWords 按分隔符及驼峰/缩写边界拆分为单词切片（如 userId、HTTPServer、api_v2_name）。
+func splitCaseWords(s string) []string {
+	runes := []rune(s)
+	var words []string
+	start := -1
+	flush := func(end int) {
+		if start >= 0 && end > start {
+			words = append(words, string(runes[start:end]))
+		}
+		start = -1
+	}
+	isWord := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}
+	for i, r := range runes {
+		if !isWord(r) {
+			flush(i)
+			continue
+		}
+		if start < 0 {
+			start = i
+			continue
+		}
+		prev := runes[i-1]
+		if (unicode.IsLower(prev) || unicode.IsDigit(prev)) && unicode.IsUpper(r) {
+			// 小写或数字后紧跟大写：userId / v2Api
+			flush(i)
+			start = i
+		} else if unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1]) {
+			// 连续大写缩写后进入首字母大写新词：HTTPServer / getHTTPResponse
+			flush(i)
+			start = i
+		}
+	}
+	flush(len(runes))
+	return words
 }
 
 // Base64Encode 将文本按标准 UTF-8 Base64 编码。

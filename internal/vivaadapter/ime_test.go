@@ -42,7 +42,7 @@ func openTestSession(t *testing.T, opts Options) (*App, *headless.Session) {
 // 场景 1 & 2 & 3：中文组合态、候选词窗口定位 (CaretBounds)、提交组合文本与撤销。
 func TestIMECompositionPositioningAndCommit(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "cjk-ime",
+		InitialContent:  testFixtureCJKIME,
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -169,7 +169,7 @@ func TestIMEMultilineSupplementaryUnicodeAndMixedMetrics(t *testing.T) {
 
 	// 验证中英混排下 OffsetAt 与 CaretBounds 的往返有效性
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "cjk-ime",
+		InitialContent:  testFixtureCJKIME,
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})

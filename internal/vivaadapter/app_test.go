@@ -5,11 +5,16 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/left56/znote/internal/blockengine"
 	"github.com/left56/znote/internal/editorcore"
+	"github.com/left56/znote/internal/i18n"
+	"github.com/left56/znote/internal/persistence"
+	vivaapp "github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
@@ -17,7 +22,6 @@ import (
 
 func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -32,7 +36,7 @@ func TestWorkspaceBlocksHighlightFoldSearchAndTheme(t *testing.T) {
 		lang   string
 	}{
 		{"package main", blockengine.LangGo},
-		{`"service": "znote-poc"`, blockengine.LangJSON},
+		{`"service": "znote"`, blockengine.LangJSON},
 		{"SELECT u.id, u.name", blockengine.LangSQL},
 		{"# znote 工作区草稿", blockengine.LangMarkdown},
 	} {
@@ -113,7 +117,6 @@ func TestPersistenceSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	a1, err := NewApp(Options{
 		DataDir:         dir,
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -152,7 +155,6 @@ func TestPersistenceSurvivesRestart(t *testing.T) {
 
 func TestMousePointerPositioningDragAndCollapseSelection(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -255,7 +257,6 @@ func TestMousePointerPositioningDragAndCollapseSelection(t *testing.T) {
 
 func TestFindScopeCurrentBlockAndAllBlocks(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -312,7 +313,7 @@ func TestFindScopeCurrentBlockAndAllBlocks(t *testing.T) {
 
 func TestMultiLineEditingAndMathBlock(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "math",
+		InitialContent:  testFixtureMath,
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -359,7 +360,6 @@ func TestMultiLineEditingAndMathBlock(t *testing.T) {
 
 func TestTwoStageSelectAllAndBlockScopedFormat(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -446,7 +446,6 @@ func TestTwoStageSelectAllAndBlockScopedFormat(t *testing.T) {
 
 func TestCrossBlockCopyAndPastePreservesBlocks(t *testing.T) {
 	a, _ := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -490,7 +489,6 @@ func TestCrossBlockCopyAndPastePreservesBlocks(t *testing.T) {
 
 func TestBackspaceOnEmptyBlockDeletesAndMovesToPrevious(t *testing.T) {
 	a, _ := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -530,7 +528,7 @@ func TestBackspaceOnEmptyBlockDeletesAndMovesToPrevious(t *testing.T) {
 
 func TestMathResultPillFollowsTextAndClickCopies(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "math",
+		InitialContent:  testFixtureMath,
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -579,7 +577,6 @@ func TestMathResultPillFollowsTextAndClickCopies(t *testing.T) {
 
 func TestContinuousBigTextNavigationViaNativeSession(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -707,7 +704,6 @@ func (f fakeTestClipboard) Text() (string, error)     { return f.text, nil }
 
 func TestHeynoteFullShortcutsAndBuffers(t *testing.T) {
 	a, _ := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -802,7 +798,7 @@ func TestHeynoteFullShortcutsAndBuffers(t *testing.T) {
 
 func TestRichTextInlineImageFlowSelectResizeAndCopy(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "cjk-ime",
+		InitialContent:  testFixtureCJKIME,
 		DarkTheme:       false,
 		DisableAutosave: true,
 	})
@@ -896,7 +892,13 @@ func TestRichTextInlineImageFlowSelectResizeAndCopy(t *testing.T) {
 		t.Fatalf("缩放后文档令牌应持久化新宽度: %q", a.Doc().String())
 	}
 
-	// 5. 验证选中图片后按 ⌘+= / ⌘+- 缩放与 ⌘+Shift+C 复制原图 PNG
+	// 5. 验证选中图片后可重绑缩放与复制原图快捷键（扩展命令出厂默认未绑定）
+	if _, err := a.SetKeyBinding(ActionZoomIn, "Mod+="); err != nil {
+		t.Fatalf("绑定 ActionZoomIn 失败: %v", err)
+	}
+	if _, err := a.SetKeyBinding(ActionCopyImage, "Mod+Shift+C"); err != nil {
+		t.Fatalf("绑定 ActionCopyImage 失败: %v", err)
+	}
 	wBeforeKey := resized.WidthPx
 	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "="}); !res.Handled {
 		t.Fatal("选中图片时 ⌘+= 应放大图片")
@@ -938,7 +940,6 @@ func TestRichTextInlineImageFlowSelectResizeAndCopy(t *testing.T) {
 
 func TestCmdEnterViaOnShortcutCreatesAndFocusesNewBlock(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -974,7 +975,6 @@ func TestCmdEnterViaOnShortcutCreatesAndFocusesNewBlock(t *testing.T) {
 
 func TestPerBlockLineNumbersAndRelativeStatusPos(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       false,
 		DisableAutosave: true,
 	})
@@ -1018,7 +1018,6 @@ func TestPerBlockLineNumbersAndRelativeStatusPos(t *testing.T) {
 
 func TestSidebarSearchFolderRenameAndFloatingFind(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	})
@@ -1031,13 +1030,13 @@ func TestSidebarSearchFolderRenameAndFloatingFind(t *testing.T) {
 		t.Fatalf("文件夹重命名失败: got=%q", got)
 	}
 
-	// 在根目录新建缓冲区（应无多余 ∞∞∞markdown 顶部空行）
+	// 在根目录新建缓冲区（默认使用出厂 auto 块）
 	secondBufID := a.CreateBufferInFolder("跨库检索样本", "")
 	if secondBufID == "" {
 		t.Fatal("CreateBufferInFolder 返回空 ID")
 	}
-	if a.Index().Blocks[0].HasDelimiter {
-		t.Fatal("新建空 Markdown 缓冲区不应包含多余的 ∞∞∞markdown 分隔行")
+	if a.Index().Blocks[0].Language != blockengine.LangAuto || !a.Index().Blocks[0].HasDelimiter {
+		t.Fatalf("新建默认缓冲区首块应为 auto 块: %+v", a.Index().Blocks[0])
 	}
 	a.Doc().Insert("unique_needle_token\n第二行")
 	a.syncDocumentState()
@@ -1078,7 +1077,6 @@ func TestSidebarSearchFolderRenameAndFloatingFind(t *testing.T) {
 
 func TestCustomFindOverlayOneToOneControls(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       false,
 		DisableAutosave: true,
 	})
@@ -1148,7 +1146,6 @@ func TestCustomFindOverlayOneToOneControls(t *testing.T) {
 
 func TestZeroBlankLineDisplayProjectionAndTabClose(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       false,
 		DisableAutosave: true,
 	})
@@ -1245,7 +1242,7 @@ func TestZeroBlankLineDisplayProjectionAndTabClose(t *testing.T) {
 
 func TestHeynoteDocsLanguagesFeaturesAndColorSwatches(t *testing.T) {
 	a, sess := openTestSession(t, Options{
-		InitialSampleID: "polyglot",
+		InitialContent:  testFixturePolyglot,
 		DarkTheme:       false,
 		DisableAutosave: true,
 	})
@@ -1299,23 +1296,30 @@ func TestHeynoteDocsLanguagesFeaturesAndColorSwatches(t *testing.T) {
 	}
 	a.CloseModal()
 
-	// 4. 验证 ⌘+Shift+F 打开全局搜索、⌘+, 打开偏好设置、⌘+=/⌘+-/⌘+0 缩放字号
+	// 4. 验证 ⌘+Shift+F 打开全局搜索；扩展命令（设置、字号缩放）默认未绑定，可通过 API 或重绑调用
 	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "f"}); !res.Handled || a.SidebarTab() != SidebarTabSearch {
 		t.Fatal("⌘+Shift+F 应打开侧边栏全局搜索")
 	}
-	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: ","}); !res.Handled || a.ActiveModal() != ModalSettings {
-		t.Fatal("⌘+, 应打开偏好设置弹窗")
+	if a.KeyBinding(ActionSettings) != "" || a.KeyBinding(ActionZoomIn) != "" || a.KeyBinding(ActionZoomOut) != "" || a.KeyBinding(ActionZoomReset) != "" {
+		t.Fatal("扩展命令（设置、字号缩放）出厂默认不应绑定快捷键")
+	}
+	a.OpenModal(ModalSettings)
+	if a.ActiveModal() != ModalSettings {
+		t.Fatal("打开偏好设置弹窗失败")
 	}
 	a.CloseModal()
-	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "="}); !res.Handled || a.FontSize() != 15 {
-		t.Fatalf("⌘+= 应放大字号至 15，实际 %v", a.FontSize())
+	a.ZoomFont(1)
+	if a.FontSize() != 15 {
+		t.Fatalf("ZoomFont(1) 应放大字号至 15，实际 %v", a.FontSize())
 	}
-	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "-"}); !res.Handled || a.FontSize() != 14 {
-		t.Fatalf("⌘+- 应缩小字号至 14，实际 %v", a.FontSize())
+	a.ZoomFont(-1)
+	if a.FontSize() != 14 {
+		t.Fatalf("ZoomFont(-1) 应缩小字号至 14，实际 %v", a.FontSize())
 	}
 	a.SetFontSize(18)
-	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "0"}); !res.Handled || a.FontSize() != 14 {
-		t.Fatalf("⌘+0 应重置字号至 14，实际 %v", a.FontSize())
+	a.ResetFontSize()
+	if a.FontSize() != 14 {
+		t.Fatalf("ResetFontSize 应重置字号至 14，实际 %v", a.FontSize())
 	}
 
 	// 5. 验证空默认块粘贴 JSON 自动识别并切换语言
@@ -1328,12 +1332,12 @@ func TestHeynoteDocsLanguagesFeaturesAndColorSwatches(t *testing.T) {
 		t.Fatalf("自动识别后语言应为 json，实际 %q", a.Index().Blocks[0].Language)
 	}
 
-	// 6. 验证 ⌘+Shift+X 复选框切换、块复制、块移动、Base64 转换
+	// 6. 验证 ⌘+Shift+Space 复选框切换、块复制、块移动、Base64 转换
 	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "∞∞∞markdown\n- [ ] task one\n∞∞∞text\nhello")
 	a.syncDocumentState()
 	a.JumpToBlock(0)
-	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "x"}); !res.Handled || !strings.Contains(a.Doc().String(), "- [x] task one") {
-		t.Fatalf("⌘+Shift+X 切换复选框失败: %q", a.Doc().String())
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Key: gfx.KeySpace}); !res.Handled || !strings.Contains(a.Doc().String(), "- [x] task one") {
+		t.Fatalf("⌘+Shift+Space 切换复选框失败: %q", a.Doc().String())
 	}
 	a.JumpToBlock(1)
 	if !a.MoveActiveBlock(-1) || a.Index().Blocks[0].Language != blockengine.LangText {
@@ -1349,6 +1353,914 @@ func TestHeynoteDocsLanguagesFeaturesAndColorSwatches(t *testing.T) {
 	}
 	if !strings.Contains(a.Doc().String(), "aGVsbG8=") {
 		t.Fatalf("Base64 结果异常: %q", a.Doc().String())
+	}
+}
+
+func TestLanguagePickerScrollAndKeyboardReveal(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	a.OpenModal(ModalLanguagePicker)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧渲染失败: %v", err)
+	}
+	if err := sess.Rest(); err != nil {
+		t.Fatalf("等待动画稳定失败: %v", err)
+	}
+
+	items := a.currentModalItems()
+	if len(items) != len(blockengine.SupportedLanguages) {
+		t.Fatalf("语言选择器应列出全部 %d 种语言，实际 %d", len(blockengine.SupportedLanguages), len(items))
+	}
+
+	// 验证常驻垂直滚动条与底部统计文案存在
+	sb, ok := sess.Hit("Vertical scrollbar")
+	if !ok || sb.Bounds.Width <= 0 || sb.Bounds.Height <= 0 {
+		t.Fatalf("语言选择器列表应常驻显示垂直滚动条，实际 ok=%v bounds=%+v", ok, sb.Bounds)
+	}
+	if !sess.HasText("滚动查看更多") {
+		t.Fatalf("底部应提示共 %d 种语言且可滚动查看更多，实际文本=%v", len(blockengine.SupportedLanguages), sess.Texts())
+	}
+
+	firstRow, ok := sess.Hit(items[0].title)
+	if !ok {
+		t.Fatalf("未找到首行 hit: %q", items[0].title)
+	}
+
+	// 连续按向下键超过可视区（12 次），验证选中项与列表滚动位置同步下移
+	for i := 0; i < 12; i++ {
+		if res := a.OnGlobalKey(gfx.KeyEvent{Key: gfx.KeyDown}); !res.Handled {
+			t.Fatalf("第 %d 次 KeyDown 未被处理", i+1)
+		}
+	}
+	if a.modalSelected != 12 {
+		t.Fatalf("modalSelected = %d, 期望 12", a.modalSelected)
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("向下导航后渲染失败: %v", err)
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("滚动生效帧渲染失败: %v", err)
+	}
+	targetRow, ok := sess.Hit(items[12].title)
+	if !ok {
+		t.Fatalf("未找到第 13 行 hit: %q", items[12].title)
+	}
+	if targetRow.Bounds.Y < firstRow.Bounds.Y || targetRow.Bounds.Y+targetRow.Bounds.Height > sb.Bounds.Y+sb.Bounds.Height+2 {
+		t.Fatalf("第 13 行 %q 未滚动进入可视区: row=%+v, scrollbar=%+v", items[12].title, targetRow.Bounds, sb.Bounds)
+	}
+
+	// 验证 PageDown / PageUp 翻页
+	if res := a.OnGlobalKey(gfx.KeyEvent{Key: gfx.KeyPageDown}); !res.Handled || a.modalSelected != 20 {
+		t.Fatalf("PageDown 后 modalSelected = %d, 期望 20", a.modalSelected)
+	}
+	if res := a.OnGlobalKey(gfx.KeyEvent{Key: gfx.KeyPageUp}); !res.Handled || a.modalSelected != 12 {
+		t.Fatalf("PageUp 后 modalSelected = %d, 期望 12", a.modalSelected)
+	}
+
+	// 验证筛选少量结果时重置选中索引、收起滚动条并更新底部匹配统计
+	a.SetModalQuery("rust")
+	if a.modalSelected != 0 {
+		t.Fatalf("筛选后 modalSelected = %d, 期望 0", a.modalSelected)
+	}
+	filtered := a.currentModalItems()
+	if len(filtered) == 0 || len(filtered) > 2 {
+		t.Fatalf("筛选 'rust' 结果数量异常: %+v", filtered)
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("筛选后渲染失败: %v", err)
+	}
+	if _, hasBar := sess.Hit("Vertical scrollbar"); hasBar {
+		t.Fatal("筛选结果未溢出时不应显示垂直滚动条")
+	}
+	if !sess.HasText("匹配") {
+		t.Fatalf("筛选后底部应显示匹配统计，实际文本=%v", sess.Texts())
+	}
+	a.CloseModal()
+}
+
+type mockHostController struct {
+	hotkeys     []persistence.GlobalHotkeyConfig
+	alwaysOnTop []bool
+	menuBar     []bool
+	pickedDir   string
+	openedDirs  []string
+}
+
+func (m *mockHostController) ApplyGlobalHotkey(cfg persistence.GlobalHotkeyConfig) error {
+	m.hotkeys = append(m.hotkeys, cfg)
+	return nil
+}
+
+func (m *mockHostController) SetAlwaysOnTop(enabled bool) error {
+	m.alwaysOnTop = append(m.alwaysOnTop, enabled)
+	return nil
+}
+
+func (m *mockHostController) SetShowInMenuBar(enabled bool) error {
+	m.menuBar = append(m.menuBar, enabled)
+	return nil
+}
+
+func (m *mockHostController) PickDirectory(string) (string, error) {
+	return m.pickedDir, nil
+}
+
+func (m *mockHostController) OpenDirectoryInFileManager(dir string) error {
+	m.openedDirs = append(m.openedDirs, dir)
+	return nil
+}
+
+func TestEditorStylingAndFontPreferences(t *testing.T) {
+	dir := t.TempDir()
+	a, sess := openTestSession(t, Options{
+		DataDir:         dir,
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	a.SetFontFamily("Menlo")
+	a.SetFontSize(16)
+	a.SetShowLineNumbers(false)
+	a.SetShowWhitespace(true)
+	a.SetShowIndentGuides(true)
+	a.SetShowEOL(true)
+	a.SetShowColorPreviews(false)
+	a.SetHighlightCurrentLine(false)
+	a.SetMatchBrackets(false)
+	a.SetCursorBlinkMs(500)
+	a.SetCaretWidth(3)
+	a.SetShowTabs(false)
+	a.SetTabWidth(2)
+	a.SetUseSpaces(true)
+	a.SetAutoIndent(false)
+	a.SetAutosaveDelayMs(1500)
+
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("关闭行号和标签栏后渲染失败: %v", err)
+	}
+	if a.decorations.GutterWidth != 0 {
+		t.Fatalf("关闭行号后 GutterWidth = %v, 期望 0", a.decorations.GutterWidth)
+	}
+	snap := a.Snapshot()
+	if snap.FontSize != 16 || !snap.ShowWhitespace || !snap.ShowIndentGuides || !snap.ShowEOL || snap.CurrentLine || snap.MatchBrackets || snap.CaretWidth != 3 || snap.TabWidth != 2 {
+		t.Fatalf("快照未同步编辑样式设置: %+v", snap)
+	}
+	if opts, _ := a.Doc().Code(); opts.HardTabs || opts.TabWidth != 2 || opts.AutoIndent {
+		t.Fatalf("底层编辑器 CodeOptions 未同步: %+v", opts)
+	}
+
+	// 重载应用验证全部设置持久化
+	a2, err := NewApp(Options{DataDir: dir, DisableAutosave: true})
+	if err != nil {
+		t.Fatalf("重载应用失败: %v", err)
+	}
+	if a2.FontFamily() != "Menlo" || a2.FontSize() != 16 || a2.ShowLineNumbers() || !a2.ShowWhitespace() || !a2.ShowIndentGuides() || !a2.ShowEOL() {
+		t.Fatalf("重载外观设置不一致: family=%q size=%v lineNum=%v ws=%v ig=%v eol=%v",
+			a2.FontFamily(), a2.FontSize(), a2.ShowLineNumbers(), a2.ShowWhitespace(), a2.ShowIndentGuides(), a2.ShowEOL())
+	}
+	if a2.ShowColorPreviews() || a2.HighlightCurrentLine() || a2.MatchBrackets() || a2.CursorBlinkMs() != 500 || a2.CaretWidth() != 3 {
+		t.Fatalf("重载显示/光标设置不一致: color=%v curLine=%v bracket=%v blink=%d width=%v",
+			a2.ShowColorPreviews(), a2.HighlightCurrentLine(), a2.MatchBrackets(), a2.CursorBlinkMs(), a2.CaretWidth())
+	}
+	if a2.ShowTabs() || a2.TabWidth() != 2 || !a2.UseSpaces() || a2.AutoIndent() || a2.AutosaveDelayMs() != 1500 {
+		t.Fatalf("重载编辑细节设置不一致: tabs=%v tabW=%d spaces=%v indent=%v autosave=%d",
+			a2.ShowTabs(), a2.TabWidth(), a2.UseSpaces(), a2.AutoIndent(), a2.AutosaveDelayMs())
+	}
+}
+
+func TestRebindableKeyBindingsAndConflictResolution(t *testing.T) {
+	dir := t.TempDir()
+	a, err := NewApp(Options{DataDir: dir, DisableAutosave: true})
+	if err != nil {
+		t.Fatalf("NewApp 失败: %v", err)
+	}
+
+	// 1. 重绑语言选择器为 Mod+Shift+K，旧 Mod+L 不再触发，新键可触发
+	if _, err := a.SetKeyBinding(ActionLanguagePicker, "Mod+Shift+K"); err != nil {
+		t.Fatalf("SetKeyBinding 失败: %v", err)
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "l"}); res.Handled && a.ActiveModal() == ModalLanguagePicker {
+		t.Fatal("旧快捷键 Mod+L 不应继续打开语言选择器")
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "k"}); !res.Handled || a.ActiveModal() != ModalLanguagePicker {
+		t.Fatalf("新快捷键 Mod+Shift+K 应打开语言选择器: handled=%v modal=%v", res.Handled, a.ActiveModal())
+	}
+	a.CloseModal()
+
+	// 2. 冲突检测：绑定到 Mod+N（新建缓冲区）应自动解除原动作
+	replaced, err := a.SetKeyBinding(ActionLanguagePicker, "Mod+N")
+	if err != nil {
+		t.Fatalf("冲突重绑失败: %v", err)
+	}
+	if replaced == "" || a.KeyBinding(ActionNewBuffer) != "" {
+		t.Fatalf("冲突动作应被解除: replaced=%q newBuffer=%q", replaced, a.KeyBinding(ActionNewBuffer))
+	}
+
+	// 3. 验证录制态捕获按键与 Esc 取消
+	a.OpenModal(ModalSettings)
+	a.SetSettingsTab(SettingsTabKeyBindings)
+	a.recordingBindingAction = ActionFormatBlock
+	if res := a.OnShortcut(gfx.KeyEvent{Key: gfx.KeyEscape}); !res.Handled || a.recordingBindingAction != "" {
+		t.Fatal("录制态下按 Esc 应取消录制")
+	}
+	a.recordingBindingAction = ActionFormatBlock
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierAlt, Text: "r"}); !res.Handled || a.KeyBinding(ActionFormatBlock) != "Mod+Alt+R" {
+		t.Fatalf("录制态捕获失败: handled=%v binding=%q", res.Handled, a.KeyBinding(ActionFormatBlock))
+	}
+	a.CloseModal()
+
+	// 4. 重载验证键位持久化
+	a2, err := NewApp(Options{DataDir: dir, DisableAutosave: true})
+	if err != nil {
+		t.Fatalf("重载 NewApp 失败: %v", err)
+	}
+	if a2.KeyBinding(ActionLanguagePicker) != "Mod+N" || a2.KeyBinding(ActionFormatBlock) != "Mod+Alt+R" {
+		t.Fatalf("重绑键位未持久化: lang=%q fmt=%q", a2.KeyBinding(ActionLanguagePicker), a2.KeyBinding(ActionFormatBlock))
+	}
+
+	// 5. 恢复默认
+	a2.ResetAllKeyBindings()
+	if a2.KeyBinding(ActionLanguagePicker) != "Mod+L" || a2.KeyBinding(ActionNewBuffer) != "Mod+N" {
+		t.Fatalf("恢复默认失败: lang=%q newBuf=%q", a2.KeyBinding(ActionLanguagePicker), a2.KeyBinding(ActionNewBuffer))
+	}
+}
+
+func TestGlobalHotkeyAndWindowOptions(t *testing.T) {
+	dir := t.TempDir()
+	host := &mockHostController{}
+	a, err := NewApp(Options{DataDir: dir, Host: host, DisableAutosave: true})
+	if err != nil {
+		t.Fatalf("NewApp 失败: %v", err)
+	}
+	hk := persistence.GlobalHotkeyConfig{Enabled: true, Meta: true, Shift: true, Key: "space"}
+	if err := a.SetGlobalHotkey(hk); err != nil {
+		t.Fatalf("SetGlobalHotkey 失败: %v", err)
+	}
+	if err := a.SetAlwaysOnTop(true); err != nil {
+		t.Fatalf("SetAlwaysOnTop 失败: %v", err)
+	}
+	if err := a.SetShowInMenuBar(true); err != nil {
+		t.Fatalf("SetShowInMenuBar 失败: %v", err)
+	}
+	a.SetStartHidden(true)
+
+	lastHK := host.hotkeys[len(host.hotkeys)-1]
+	if !lastHK.Enabled || lastHK.Key != "SPACE" {
+		t.Fatalf("宿主未收到更新后的全局热键: %+v", lastHK)
+	}
+	if !host.alwaysOnTop[len(host.alwaysOnTop)-1] || !host.menuBar[len(host.menuBar)-1] {
+		t.Fatalf("宿主未收到窗口/菜单栏开关更新: top=%v menu=%v", host.alwaysOnTop, host.menuBar)
+	}
+
+	a2, err := NewApp(Options{DataDir: dir, DisableAutosave: true})
+	if err != nil {
+		t.Fatalf("重载失败: %v", err)
+	}
+	cfg := a2.AppConfig()
+	if !cfg.GlobalHotkey.Enabled || cfg.GlobalHotkey.Key != "SPACE" || !cfg.AlwaysOnTop || !cfg.ShowInMenuBar || !cfg.StartHidden {
+		t.Fatalf("全局热键/窗口配置未持久化: %+v", cfg)
+	}
+}
+
+func TestCustomBufferPathAndMacOSICloudSync(t *testing.T) {
+	baseDir := t.TempDir()
+	customDir := filepath.Join(t.TempDir(), "my-notes")
+	homeDir := t.TempDir()
+	icloudRoot := persistence.ICloudDriveRoot(homeDir)
+	if err := os.MkdirAll(icloudRoot, 0o755); err != nil {
+		t.Fatalf("创建模拟 iCloud Drive 根目录失败: %v", err)
+	}
+
+	a, err := NewApp(Options{
+		DataDir:         baseDir,
+		ConfigDir:       baseDir,
+		HomeDir:         homeDir,
+		PlatformOS:      "darwin",
+		DisableAutosave: true,
+	})
+	if err != nil {
+		t.Fatalf("NewApp 失败: %v", err)
+	}
+	if !a.ICloudSupported() || !a.ICloudAvailable() {
+		t.Fatal("模拟 macOS 环境下应检测出 iCloud Drive 可用")
+	}
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "iCloud sync note content")
+	a.syncDocumentState()
+	if err := a.SaveNow(); err != nil {
+		t.Fatalf("保存初始笔记失败: %v", err)
+	}
+
+	// 开启 iCloud 同步：应自动切换至 <homeDir>/Library/Mobile Documents/com~apple~CloudDocs/znote 并迁移内容
+	if err := a.SetICloudSync(true); err != nil {
+		t.Fatalf("开启 iCloud 同步失败: %v", err)
+	}
+	if !a.AppConfig().ICloudSync || a.AppConfig().UseCustomPath {
+		t.Fatalf("开启 iCloud 同步后应与自定义路径互斥: %+v", a.AppConfig())
+	}
+	wantICloud := persistence.ICloudBufferDir(homeDir, persistence.ICloudAppFolderName)
+	if a.ActiveBufferDir() != wantICloud {
+		t.Fatalf("iCloud 路径 = %q, 期望 %q", a.ActiveBufferDir(), wantICloud)
+	}
+	if !strings.Contains(a.Doc().String(), "iCloud sync note content") {
+		t.Fatalf("迁移至 iCloud 后内容丢失: %q", a.Doc().String())
+	}
+
+	// 切换至自定义路径：应自动关闭 iCloud 同步并迁移
+	if err := a.SetCustomBufferPath(true, customDir); err != nil {
+		t.Fatalf("设置自定义路径失败: %v", err)
+	}
+	if a.AppConfig().ICloudSync || !a.AppConfig().UseCustomPath {
+		t.Fatalf("启用自定义路径后应关闭 iCloudSync 并保持互斥: %+v", a.AppConfig())
+	}
+	if a.ActiveBufferDir() != customDir {
+		t.Fatalf("自定义路径 = %q, 期望 %q", a.ActiveBufferDir(), customDir)
+	}
+	if !strings.Contains(a.Doc().String(), "iCloud sync note content") {
+		t.Fatalf("迁移至自定义目录后内容丢失: %q", a.Doc().String())
+	}
+
+	// 再次切回 iCloud 同步：应自动关闭自定义路径
+	if err := a.SetICloudSync(true); err != nil {
+		t.Fatalf("再次开启 iCloud 同步失败: %v", err)
+	}
+	if !a.AppConfig().ICloudSync || a.AppConfig().UseCustomPath {
+		t.Fatalf("再次开启 iCloud 后应关闭 UseCustomPath: %+v", a.AppConfig())
+	}
+	if err := a.SetICloudSync(false); err != nil {
+		t.Fatalf("关闭 iCloud 同步失败: %v", err)
+	}
+	if a.AppConfig().ICloudSync || a.AppConfig().UseCustomPath {
+		t.Fatalf("关闭 iCloud 后两者应均为 false: %+v", a.AppConfig())
+	}
+	if a.ActiveBufferDir() != baseDir {
+		t.Fatalf("全部关闭后应回退默认目录 %q, 实际 %q", baseDir, a.ActiveBufferDir())
+	}
+
+	// 再次启用自定义路径以验证重启恢复
+	if err := a.SetCustomBufferPath(true, customDir); err != nil {
+		t.Fatalf("重新设置自定义路径失败: %v", err)
+	}
+
+	// 重载应用：应自动读取 config.json 中的 customDir
+	a2, err := NewApp(Options{
+		DataDir:         baseDir,
+		ConfigDir:       baseDir,
+		HomeDir:         homeDir,
+		PlatformOS:      "darwin",
+		DisableAutosave: true,
+	})
+	if err != nil {
+		t.Fatalf("重载应用失败: %v", err)
+	}
+	if a2.ActiveBufferDir() != customDir {
+		t.Fatalf("重载后生效目录 = %q, 期望 %q", a2.ActiveBufferDir(), customDir)
+	}
+}
+
+func TestSettingsModalRendersAllTabs(t *testing.T) {
+	homeDir := t.TempDir()
+	_ = os.MkdirAll(persistence.ICloudDriveRoot(homeDir), 0o755)
+	a, sess := openTestSession(t, Options{
+		HomeDir:         homeDir,
+		PlatformOS:      "darwin",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	a.OpenModal(ModalSettings)
+	tabs := []struct {
+		tab  SettingsTab
+		text string
+	}{
+		{SettingsTabGeneral, "iCloud 同步"},
+		{SettingsTabAppearance, "编辑器显示"},
+		{SettingsTabEditing, "编辑行为细节"},
+		{SettingsTabKeyBindings, "恢复默认"},
+	}
+	for _, tc := range tabs {
+		a.SetSettingsTab(tc.tab)
+		if err := sess.Frame(); err != nil {
+			t.Fatalf("设置页签 %v 渲染失败: %v", tc.tab, err)
+		}
+		if !sess.HasText(tc.text) {
+			t.Fatalf("设置页签 %v 未渲染期望文案 %q", tc.tab, tc.text)
+		}
+	}
+	a.CloseModal()
+}
+
+func TestEmbeddedMapleMonoFontDefaultAndRegistration(t *testing.T) {
+	family, err := EnsureEmbeddedFontsRegistered()
+	if err != nil {
+		t.Fatalf("注册内置字体失败: %v", err)
+	}
+	if family != persistence.DefaultFontFamily {
+		t.Fatalf("注册返回的字体家族名 = %q, 期望 %q", family, persistence.DefaultFontFamily)
+	}
+
+	found := false
+	for _, f := range vivaapp.MonospaceFamilies() {
+		if f == family {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("MonospaceFamilies() 中未找到已注册的内置字体 %q", family)
+	}
+
+	dir := t.TempDir()
+	a, sess := openTestSession(t, Options{
+		DataDir:         dir,
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	if a.FontFamily() != persistence.DefaultFontFamily {
+		t.Fatalf("新应用默认字体 = %q, 期望 %q", a.FontFamily(), persistence.DefaultFontFamily)
+	}
+	if a.Snapshot().MonoFace != gfx.MonoFamily(persistence.DefaultFontFamily) {
+		t.Fatalf("默认 MonoFace = %v, 期望 %v", a.Snapshot().MonoFace, gfx.MonoFamily(persistence.DefaultFontFamily))
+	}
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("使用内置 Maple Mono NF CN 渲染首帧失败: %v", err)
+	}
+
+	// 验证切换到系统默认等宽并持久化后，重启不会覆盖回 Maple Mono NF CN
+	a.SetFontFamily(persistence.SystemFontFamily)
+	if a.Snapshot().MonoFace != gfx.MonoSystem {
+		t.Fatalf("切换系统等宽后 MonoFace = %v, 期望 MonoSystem", a.Snapshot().MonoFace)
+	}
+	a2, err := NewApp(Options{DataDir: dir, DisableAutosave: true})
+	if err != nil {
+		t.Fatalf("重载 NewApp 失败: %v", err)
+	}
+	if a2.FontFamily() != persistence.SystemFontFamily || a2.Snapshot().MonoFace != gfx.MonoSystem {
+		t.Fatalf("重载后应保留系统默认等宽: family=%q face=%v", a2.FontFamily(), a2.Snapshot().MonoFace)
+	}
+}
+
+func TestI18nLanguageSwitchLiveAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	a, sess := openTestSession(t, Options{
+		DataDir:         dir,
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	if a.UILanguage() != i18n.LocaleZHCN {
+		t.Fatalf("默认界面语言 = %q, 期望 %q", a.UILanguage(), i18n.LocaleZHCN)
+	}
+
+	a.OpenModal(ModalSettings)
+	cases := []struct {
+		loc  i18n.Locale
+		tab  SettingsTab
+		want []string
+	}{
+		{i18n.LocaleZHTW, SettingsTabGeneral, []string{"偏好設定", "介面語言"}},
+		{i18n.LocaleEN, SettingsTabAppearance, []string{"Settings", "Editor Display", "Font Family"}},
+		{i18n.LocaleRU, SettingsTabAppearance, []string{"Настройки", "Отображение редактора", "Шрифт"}},
+		{i18n.LocaleZHCN, SettingsTabGeneral, []string{"偏好设置", "界面语言"}},
+	}
+	for _, tc := range cases {
+		a.SetUILanguage(tc.loc)
+		a.SetSettingsTab(tc.tab)
+		if err := sess.Frame(); err != nil {
+			t.Fatalf("切换语言 %q 后渲染失败: %v", tc.loc, err)
+		}
+		for _, want := range tc.want {
+			if !sess.HasText(want) {
+				t.Fatalf("语言 %q 未渲染期望文案 %q", tc.loc, want)
+			}
+		}
+	}
+
+	// 验证重启持久化
+	a.SetUILanguage(i18n.LocaleRU)
+	a2, err := NewApp(Options{DataDir: dir, DisableAutosave: true})
+	if err != nil {
+		t.Fatalf("重载 NewApp 失败: %v", err)
+	}
+	if a2.UILanguage() != i18n.LocaleRU {
+		t.Fatalf("重载后语言 = %q, 期望 %q", a2.UILanguage(), i18n.LocaleRU)
+	}
+}
+
+func TestThemeFollowsSystemByDefaultAndSwitches(t *testing.T) {
+	dir := t.TempDir()
+	a, sess := openTestSession(t, Options{
+		DataDir:         dir,
+		DisableAutosave: true,
+	})
+	if a.ThemeMode() != persistence.ThemeModeSystem {
+		t.Fatalf("出厂默认 ThemeMode = %q, 期望 %q", a.ThemeMode(), persistence.ThemeModeSystem)
+	}
+
+	sess.SetSystemAppearance(vivaapp.AppearanceLight)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("亮色系统外观帧刷新失败: %v", err)
+	}
+	if a.DarkTheme() {
+		t.Fatal("跟随系统模式下系统为亮色时应使用亮色主题")
+	}
+	lightBg := a.Theme().Background
+
+	sess.SetSystemAppearance(vivaapp.AppearanceDark)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("暗色系统外观帧刷新失败: %v", err)
+	}
+	if !a.DarkTheme() {
+		t.Fatal("跟随系统模式下系统为暗色时应使用暗色主题")
+	}
+	if a.Theme().Background == lightBg {
+		t.Fatal("切换为暗色系统外观后背景色应发生变化")
+	}
+
+	// 显式选择亮色主题后，系统外观切换为暗色不应覆盖
+	a.SetThemeMode(persistence.ThemeModeLight)
+	sess.SetSystemAppearance(vivaapp.AppearanceDark)
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("固定亮色主题帧刷新失败: %v", err)
+	}
+	if a.DarkTheme() || a.ThemeMode() != persistence.ThemeModeLight {
+		t.Fatalf("固定亮色模式不应被系统外观覆盖: mode=%q dark=%v", a.ThemeMode(), a.DarkTheme())
+	}
+
+	// 重启后应保留显式主题模式
+	a2, err := NewApp(Options{DataDir: dir, DisableAutosave: true})
+	if err != nil {
+		t.Fatalf("重载 NewApp 失败: %v", err)
+	}
+	if a2.ThemeMode() != persistence.ThemeModeLight || a2.DarkTheme() {
+		t.Fatalf("重启后 ThemeMode 未持久化: mode=%q dark=%v", a2.ThemeMode(), a2.DarkTheme())
+	}
+}
+
+func TestAutoBlockLanguageStatusDisplayAndDynamicBehavior(t *testing.T) {
+	a, sess := openTestSession(t, Options{
+		InitialContent:  "∞∞∞markdown\n# 初始",
+		DarkTheme:       true,
+		DisableAutosave: true,
+	})
+	if a.DefaultLanguage() != blockengine.LangAuto {
+		t.Fatalf("出厂默认新块语言 = %q, 期望 %q", a.DefaultLanguage(), blockengine.LangAuto)
+	}
+
+	// 默认新增块应为 ∞∞∞auto
+	a.CreateBlockAfterActive("")
+	if a.Index().Blocks[a.activeBlock].Language != blockengine.LangAuto {
+		t.Fatalf("新增块语言 = %q, 期望 %q", a.Index().Blocks[a.activeBlock].Language, blockengine.LangAuto)
+	}
+	if got := a.ActiveBlockStatusLanguageLabel(); got != "Plain Text(auto)" {
+		t.Fatalf("空 auto 块状态栏文本 = %q, 期望 Plain Text(auto)", got)
+	}
+
+	// 输入 Go 代码 -> Go(auto) + 语法高亮
+	goSample := "package main\nfunc main() { fmt.Println(1) }"
+	a.Doc().Insert(goSample)
+	a.syncDocumentState()
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("Go auto 块帧刷新失败: %v", err)
+	}
+	if eff := a.EffectiveBlockLanguage(a.activeBlock); eff != blockengine.LangGo {
+		t.Fatalf("auto 识别 Go 失败: eff=%q", eff)
+	}
+	if got := a.ActiveBlockStatusLanguageLabel(); got != "Go(auto)" {
+		t.Fatalf("Go auto 块状态栏文本 = %q, 期望 Go(auto)", got)
+	}
+	if runs := a.highlightDisplayLine(a.ensureProjection().Text, 1, "package main", nil); len(runs) == 0 {
+		t.Fatal("Go auto 块未生成语法高亮 Run")
+	}
+
+	// 替换为压缩 JSON -> JSON(auto) + 格式化保留 ∞∞∞auto
+	replaceActive := func(content string) {
+		b := a.Index().Blocks[a.activeBlock]
+		sr := a.Doc().RuneIndex(b.ContentStart)
+		er := a.Doc().RuneIndex(b.ContentEnd)
+		a.Doc().ReplaceRange(text.Range{Start: sr, End: er}, content)
+		a.syncDocumentState()
+	}
+	replaceActive(`{"a":1,"b":[2]}`)
+	if got := a.ActiveBlockStatusLanguageLabel(); got != "JSON(auto)" {
+		t.Fatalf("JSON auto 块状态栏文本 = %q, 期望 JSON(auto)", got)
+	}
+	a.FormatActiveBlock()
+	if a.Index().Blocks[a.activeBlock].Language != blockengine.LangAuto {
+		t.Fatalf("格式化不应改变 auto 块声明语言: %q", a.Index().Blocks[a.activeBlock].Language)
+	}
+	if !strings.Contains(a.Index().BlockContent(a.Index().Blocks[a.activeBlock]), "\n  \"a\": 1") {
+		t.Fatalf("JSON auto 块格式化未生效: %q", a.Index().BlockContent(a.Index().Blocks[a.activeBlock]))
+	}
+
+	// 替换为 Math 表达式 -> Math(auto) + 渲染结果胶囊
+	replaceActive("price = 50\nprice * 3\nsum")
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("Math auto 块帧刷新失败: %v", err)
+	}
+	if got := a.ActiveBlockStatusLanguageLabel(); got != "Math(auto)" {
+		t.Fatalf("Math auto 块状态栏文本 = %q, 期望 Math(auto)", got)
+	}
+	if len(a.MathPills()) == 0 {
+		t.Fatal("Math auto 块应渲染实时计算结果胶囊")
+	}
+
+	// 语言选择器首项应为 Auto，并可将非 auto 块切为 auto
+	a.JumpToBlock(0)
+	a.OpenModal(ModalLanguagePicker)
+	items := a.currentModalItems()
+	if len(items) == 0 || items[0].title != "Auto" {
+		t.Fatalf("语言选择器首项应为 Auto，实际 %+v", items[:min(2, len(items))])
+	}
+	if !a.ConfirmModal() {
+		t.Fatal("确认语言选择器 Auto 选项失败")
+	}
+	if a.Index().Blocks[0].Language != blockengine.LangAuto {
+		t.Fatalf("切换为 Auto 失败: %q", a.Index().Blocks[0].Language)
+	}
+}
+
+func TestLanguagePickerHoverRowBackground(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		name := "light"
+		if dark {
+			name = "dark"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, sess := openTestSession(t, Options{
+				InitialContent:  "∞∞∞auto\nhello",
+				DarkTheme:       dark,
+				DisableAutosave: true,
+			})
+			a.OpenModal(ModalLanguagePicker)
+			if err := sess.Frame(); err != nil {
+				t.Fatalf("首帧渲染失败: %v", err)
+			}
+			if err := sess.Rest(); err != nil {
+				t.Fatalf("等待弹窗动画结束失败: %v", err)
+			}
+			hit, ok := sess.Hit("Math")
+			if !ok {
+				t.Fatal("未找到语言列表项 Math 的 Hit")
+			}
+			wantHover := modalRowHoverColor(dark)
+			hasHoverRect := func() bool {
+				for _, p := range sess.Snapshot().Primitives {
+					if p.Color == wantHover && p.Bounds == hit.Bounds {
+						return true
+					}
+				}
+				return false
+			}
+			if hasHoverRect() {
+				t.Fatal("悬停前 Math 行不应存在悬停背景矩形")
+			}
+			if err := sess.Move(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
+				t.Fatalf("移动鼠标至 Math 行失败: %v", err)
+			}
+			if err := sess.Frame(); err != nil {
+				t.Fatalf("悬停帧渲染失败: %v", err)
+			}
+			if got := sess.Snapshot().Hovered; got != hit.ID {
+				t.Fatalf("悬停后 Hovered ID = %v, 期望 %v", got, hit.ID)
+			}
+			if !hasHoverRect() {
+				t.Fatalf("鼠标悬停在 Math 行时未绘制期望悬停背景色 %+v (bounds=%+v)", wantHover, hit.Bounds)
+			}
+		})
+	}
+}
+
+func TestStatusBarPinButtonAndRemovedActions(t *testing.T) {
+	mock := &mockHostController{}
+	a, sess := openTestSession(t, Options{
+		InitialContent:  "∞∞∞auto\nhello",
+		DarkTheme:       false,
+		DisableAutosave: true,
+		Host:            mock,
+	})
+	if err := sess.Frame(); err != nil {
+		t.Fatalf("首帧渲染失败: %v", err)
+	}
+	for _, removed := range []string{a.T("act.format_block"), a.T("status.wrap"), a.T("status.find")} {
+		if _, ok := sess.Hit(removed); ok {
+			t.Fatalf("底部状态栏不应再包含按钮 %q", removed)
+		}
+	}
+	if _, ok := sess.Hit(a.T("status.pin")); !ok {
+		t.Fatal("底部状态栏缺少窗口置顶图钉按钮")
+	}
+	if err := sess.ClickLabel(a.T("status.pin")); err != nil {
+		t.Fatalf("点击置顶图钉按钮失败: %v", err)
+	}
+	if !a.AppConfig().AlwaysOnTop || len(mock.alwaysOnTop) == 0 || !mock.alwaysOnTop[len(mock.alwaysOnTop)-1] {
+		t.Fatalf("点击图钉后应启用 AlwaysOnTop: cfg=%v host=%+v", a.AppConfig().AlwaysOnTop, mock.alwaysOnTop)
+	}
+	if err := sess.ClickLabel(a.T("status.pin")); err != nil {
+		t.Fatalf("再次点击置顶图钉按钮失败: %v", err)
+	}
+	if a.AppConfig().AlwaysOnTop || mock.alwaysOnTop[len(mock.alwaysOnTop)-1] {
+		t.Fatalf("再次点击图钉后应取消 AlwaysOnTop: cfg=%v host=%+v", a.AppConfig().AlwaysOnTop, mock.alwaysOnTop)
+	}
+}
+
+func TestAllCommandPaletteItemsHaveKeyBindingsAndHeynoteDefaults(t *testing.T) {
+	a, _ := openTestSession(t, Options{
+		InitialContent:  "∞∞∞go\nline1\nline2\n∞∞∞markdown\n- [ ] item\n∞∞∞text\nalpha beta alpha",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+
+	// 1. 每个命令面板项均须对应有效的快捷键定义
+	specs := DefaultKeyBindingSpecs()
+	specSet := make(map[string]KeyBindingSpec, len(specs))
+	seenDefault := make(map[string]string)
+	for _, sp := range specs {
+		specSet[sp.ID] = sp
+		if sp.DefaultCombo == "" {
+			continue
+		}
+		parsed, ok := ParseKeyCombo(sp.DefaultCombo)
+		if !ok {
+			t.Fatalf("默认快捷键无法解析: id=%s combo=%q", sp.ID, sp.DefaultCombo)
+		}
+		canon := parsed.Canonical()
+		if prev, dup := seenDefault[canon]; dup {
+			t.Fatalf("默认快捷键冲突: %q 同时绑定在 %s 和 %s", canon, prev, sp.ID)
+		}
+		seenDefault[canon] = sp.ID
+	}
+	for _, item := range a.commandPaletteItems() {
+		if item.actionID == "" {
+			t.Fatalf("命令面板项 %q 缺少 actionID", item.title)
+		}
+		if _, ok := specSet[item.actionID]; !ok {
+			t.Fatalf("命令面板项 %q (%s) 不在 DefaultKeyBindingSpecs 中", item.title, item.actionID)
+		}
+	}
+
+	// 2. 扩展功能出厂默认必须未绑定
+	for _, extraID := range []string{
+		ActionSettings, ActionSaveNow, ActionDupBlock, ActionClearBlock, ActionCopyBlock,
+		ActionDetectLang, ActionNewFolder, ActionRenameBuffer, ActionThemeSystem,
+		ActionToggleTheme, ActionTogglePin, ActionZoomIn, ActionZoomOut, ActionZoomReset,
+		ActionZoomImgIn, ActionZoomImgOut, ActionReplace, ActionSplitLineCursors,
+		ActionMinifyJSON, ActionSortAsc, ActionSortDesc, ActionDedupLines, ActionReverseLines,
+		ActionRemoveEmptyLines, ActionTrimLines, ActionJoinLines, ActionBase64Encode, ActionBase64Decode,
+		ActionURLEncode, ActionURLDecode, ActionPasteImage, ActionCopyImage,
+	} {
+		if got := a.KeyBinding(extraID); got != "" {
+			t.Errorf("扩展命令 %s 出厂默认应为空，实际 %q", extraID, got)
+		}
+	}
+
+	// 3. 给默认未绑定的扩展命令绑定新快捷键后应立即生效
+	if _, err := a.SetKeyBinding(ActionDupBlock, "Mod+Shift+Y"); err != nil {
+		t.Fatalf("绑定 ActionDupBlock 失败: %v", err)
+	}
+	beforeBlocks := len(a.Index().Blocks)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "y"}); !res.Handled || len(a.Index().Blocks) != beforeBlocks+1 {
+		t.Fatalf("重绑后的 ActionDupBlock 未生效: handled=%v blocks=%d", res.Handled, len(a.Index().Blocks))
+	}
+	// 删除刚刚复制出的块（测试 Mod+Shift+D）
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "d"}); !res.Handled || len(a.Index().Blocks) != beforeBlocks {
+		t.Fatalf("⌘+⇧+D 删除块失败: handled=%v blocks=%d", res.Handled, len(a.Index().Blocks))
+	}
+
+	// 4. 校验新增 Heynote 默认快捷键
+	// Mod+Shift+S 切换侧边栏
+	prevSidebar := a.showSidebar
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "s"}); !res.Handled || a.showSidebar == prevSidebar {
+		t.Fatal("⌘+⇧+S 应切换侧边栏")
+	}
+	// Mod+Shift+E 打开缓冲区浏览器
+	a.SetSidebarTab(SidebarTabSearch)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "e"}); !res.Handled || a.SidebarTab() != SidebarTabBuffers || !a.showSidebar {
+		t.Fatal("⌘+⇧+E 应展开侧边栏并切到缓冲区列表")
+	}
+	// Mod+Alt+Shift+Down / Up 移动块
+	a.JumpToBlock(0)
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierAlt | gfx.ModifierShift, Key: gfx.KeyDown}); !res.Handled || a.Index().Blocks[1].Language != blockengine.LangGo {
+		t.Fatalf("⌘+⌥+⇧+↓ 下移块失败: %+v", a.Index().Blocks)
+	}
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierAlt | gfx.ModifierShift, Key: gfx.KeyUp}); !res.Handled || a.Index().Blocks[0].Language != blockengine.LangGo {
+		t.Fatalf("⌘+⌥+⇧+↑ 上移块失败: %+v", a.Index().Blocks)
+	}
+	// Alt+Shift+D 插入日期时间
+	a.JumpToBlock(0)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierAlt | gfx.ModifierShift, Text: "d"}); !res.Handled || !strings.Contains(a.Doc().String(), "20") {
+		t.Fatalf("⌥+⇧+D 插入日期时间失败: %q", a.Doc().String())
+	}
+	// Mod+/ 行注释与 Alt+Shift+A 块注释
+	a.JumpToBlock(0)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "/"}); !res.Handled || !strings.Contains(a.Index().BlockContent(a.Index().Blocks[0]), "//") {
+		t.Fatalf("⌘+/ 切换行注释失败: %q", a.Index().BlockContent(a.Index().Blocks[0]))
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierAlt | gfx.ModifierShift, Text: "a"}); !res.Handled || !strings.Contains(a.Index().BlockContent(a.Index().Blocks[0]), "/* ") {
+		t.Fatalf("⌥+⇧+A 切换块注释失败: %q", a.Index().BlockContent(a.Index().Blocks[0]))
+	}
+	// Mod+Shift+Space 切换待办复选框
+	a.JumpToBlock(1)
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Key: gfx.KeySpace}); !res.Handled || !strings.Contains(a.Doc().String(), "- [x] item") {
+		t.Fatalf("⌘+⇧+Space 切换复选框失败: %q", a.Doc().String())
+	}
+	// Mod+G / Mod+Shift+G 查找下一个/上一个
+	a.JumpToBlock(2)
+	a.OpenFindBar(false)
+	a.SetFindQuery("alpha", "")
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "g"}); !res.Handled {
+		t.Fatal("⌘+G 应触发查找下一个")
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "g"}); !res.Handled {
+		t.Fatal("⌘+⇧+G 应触发查找上一个")
+	}
+	// Alt+Down 移动行 / Mod+Shift+K 删除行
+	a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "∞∞∞text\nrowA\nrowB")
+	a.syncDocumentState()
+	a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(a.Index().Blocks[0].ContentStart), End: a.Doc().RuneIndex(a.Index().Blocks[0].ContentStart)})
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierAlt, Key: gfx.KeyDown}); !res.Handled || !strings.HasPrefix(a.Index().BlockContent(a.Index().Blocks[0]), "rowB\nrowA") {
+		t.Fatalf("⌥+↓ 移动行失败: %q", a.Index().BlockContent(a.Index().Blocks[0]))
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "k"}); !res.Handled || strings.Contains(a.Index().BlockContent(a.Index().Blocks[0]), "rowA") {
+		t.Fatalf("⌘+⇧+K 删除行失败: %q", a.Index().BlockContent(a.Index().Blocks[0]))
+	}
+
+	// 5. 标签页快捷键：Ctrl+Tab / Ctrl+Shift+Tab / Mod+1 / Mod+0 / Mod+W / Mod+Shift+T
+	id1 := a.Workspace().Index().ActiveBufferID
+	id2 := a.CreateBuffer("Tab2")
+	id3 := a.CreateBuffer("Tab3")
+	if len(a.OpenTabs()) != 3 {
+		t.Fatalf("期望 3 个标签，实际 %d", len(a.OpenTabs()))
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "1"}); !res.Handled || a.Workspace().Index().ActiveBufferID != id1 {
+		t.Fatalf("⌘+1 应切换到第 1 个标签: got=%s want=%s", a.Workspace().Index().ActiveBufferID, id1)
+	}
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierControl, Key: gfx.KeyTab}); !res.Handled || a.Workspace().Index().ActiveBufferID != id2 {
+		t.Fatalf("⌃+Tab 应切换到下一个标签: got=%s want=%s", a.Workspace().Index().ActiveBufferID, id2)
+	}
+	if res := a.OnGlobalKey(gfx.KeyEvent{Modifiers: gfx.ModifierControl | gfx.ModifierShift, Key: gfx.KeyTab}); !res.Handled || a.Workspace().Index().ActiveBufferID != id1 {
+		t.Fatalf("⌃+⇧+Tab 应切换到上一个标签: got=%s want=%s", a.Workspace().Index().ActiveBufferID, id1)
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "0"}); !res.Handled || a.Workspace().Index().ActiveBufferID != id3 {
+		t.Fatalf("⌘+0 应切换到最后一个标签: got=%s want=%s", a.Workspace().Index().ActiveBufferID, id3)
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta, Text: "w"}); !res.Handled || len(a.OpenTabs()) != 2 {
+		t.Fatalf("⌘+W 应关闭当前标签: tabs=%d", len(a.OpenTabs()))
+	}
+	if res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "t"}); !res.Handled || len(a.OpenTabs()) != 3 || a.Workspace().Index().ActiveBufferID != id3 {
+		t.Fatalf("⌘+⇧+T 应重开最近关闭的标签: tabs=%d active=%s want=%s", len(a.OpenTabs()), a.Workspace().Index().ActiveBufferID, id3)
+	}
+}
+
+func TestCycleCaseShortcutRepeatableOrder(t *testing.T) {
+	a, _ := openTestSession(t, Options{
+		InitialContent:  "∞∞∞text\nhello_world",
+		DarkTheme:       false,
+		DisableAutosave: true,
+	})
+	if got := a.KeyBinding(ActionCycleCase); got != "Mod+Shift+U" {
+		t.Fatalf("ActionCycleCase 默认快捷键 = %q, 期望 Mod+Shift+U", got)
+	}
+
+	press := func() string {
+		t.Helper()
+		res := a.OnShortcut(gfx.KeyEvent{Modifiers: gfx.ModifierMeta | gfx.ModifierShift, Text: "u"})
+		if !res.Handled {
+			t.Fatal("⌘+⇧+U 未被处理")
+		}
+		sel := a.Doc().Selection()
+		val := a.Doc().String()
+		return val[a.Doc().ByteOffset(sel.Start):a.Doc().ByteOffset(sel.End)]
+	}
+	selectAllInBlock := func(content string) {
+		t.Helper()
+		a.Doc().ReplaceRange(text.Range{Start: 0, End: a.Doc().RuneCount()}, "∞∞∞text\n"+content)
+		a.syncDocumentState()
+		b := a.Index().Blocks[0]
+		a.Doc().SetSelection(text.Range{Start: a.Doc().RuneIndex(b.ContentStart), End: a.Doc().RuneIndex(b.ContentEnd)})
+		a.syncDocumentState()
+	}
+
+	// 1. snake_case 反复按 ⌘+⇧+U：大写 → 小写 → 大驼峰 → 小驼峰 → 大写
+	selectAllInBlock("hello_world")
+	for i, want := range []string{"HELLO_WORLD", "hello_world", "HelloWorld", "helloWorld", "HELLO_WORLD"} {
+		if got := press(); got != want {
+			t.Fatalf("snake_case 第 %d 次 = %q, 期望 %q", i+1, got, want)
+		}
+	}
+
+	// 2. camelCase 经大写/小写后仍保留原有词边界
+	selectAllInBlock("userId")
+	for i, want := range []string{"USERID", "userid", "UserId", "userId"} {
+		if got := press(); got != want {
+			t.Fatalf("camelCase 第 %d 次 = %q, 期望 %q", i+1, got, want)
+		}
+	}
+
+	// 3. 已是大写时跳过无变化的大写，从 小写 → 大驼峰 → 小驼峰 → 大写 循环
+	selectAllInBlock("ALREADY_UPPER")
+	for i, want := range []string{"already_upper", "AlreadyUpper", "alreadyUpper", "ALREADY_UPPER"} {
+		if got := press(); got != want {
+			t.Fatalf("UPPER 第 %d 次 = %q, 期望 %q", i+1, got, want)
+		}
 	}
 }
 

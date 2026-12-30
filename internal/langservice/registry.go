@@ -19,6 +19,12 @@ func codeOpts(tabWidth int, hardTabs bool, indentAfter, lineComment string) edit
 }
 
 var specs = map[string]LanguageSpec{
+	blockengine.LangAuto: {
+		ID:          blockengine.LangAuto,
+		DisplayName: "Auto",
+		ShortName:   "AUTO",
+		CodeOptions: editorcore.CodeOptions{TabWidth: 4, AutoIndent: true, AutoClose: true},
+	},
 	blockengine.LangText: {
 		ID:          blockengine.LangText,
 		DisplayName: "Plain Text",
@@ -274,6 +280,7 @@ var specs = map[string]LanguageSpec{
 }
 
 var langAliases = map[string][]string{
+	blockengine.LangAuto:       {"auto", "detect", "自动", "自動", "авто"},
 	blockengine.LangText:       {"plain", "plaintext", "txt"},
 	blockengine.LangRichText:   {"richtext", "text", "image", "images", "img", "plain", "图文"},
 	blockengine.LangMarkdown:   {"md"},

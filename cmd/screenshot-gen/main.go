@@ -42,8 +42,8 @@ func capture(outPath string, opts vivaadapter.Options, setup func(*vivaadapter.A
 		TitlebarHeight: 36,
 		Width:          1160,
 		Height:         740,
-		OnKey:      a.OnGlobalKey,
-		OnShortcut: a.OnShortcut,
+		OnKey:          a.OnGlobalKey,
+		OnShortcut:     a.OnShortcut,
 		OnFileDrop: func(e gfx.FileDropEvent) gfx.EventResult {
 			if a.OnFileDrop(e) {
 				return gfx.EventResult{Handled: true, Repaint: true}
@@ -130,6 +130,56 @@ func (f fakeShotClipboard) ImagePNG() ([]byte, error) { return f.pngBytes, nil }
 func (f fakeShotClipboard) Files() ([]string, error)  { return nil, nil }
 func (f fakeShotClipboard) Text() (string, error)     { return "", nil }
 
+const (
+	shotCJKIME = `∞∞∞text
+# 中文输入法与 Unicode 补充平面测试样本
+1. 中英混排：在 Go 与 Viva UI 中编辑中文字符串。
+2. Emoji 与 ZWJ 序列：🚀 🔥 ✅ 👨‍👩‍👧‍👦 🇨🇳
+3. 补充平面汉字：𠮷 𠀀 𪚥
+∞∞∞go
+package ime
+// 混排注释 🚀
+func hello() string { return "你好，世界 𠮷" }
+`
+	shotMath = `∞∞∞math
+// 实时数学计算块
+radius = 5
+area = radius^2 * PI
+sqrt(9)
+13 inches in cm
+time = 3900 seconds to minutes
+time * 2
+单价 = 199
+数量 = 4
+折后 = 单价 * 数量 - 15%
+sum
+`
+	shotPolyglot = `∞∞∞python
+@dataclass
+class NoteItem:
+    title: str
+    done: bool = False
+∞∞∞rust
+pub struct Scratch {
+    pub title: String,
+    pub lines: usize,
+}
+∞∞∞css
+.heynote-theme {
+  accent: #3f9f6d;
+  surface: rgb(245, 248, 246);
+  highlight: hsl(149, 44%, 44%);
+  muted: rgba(34, 43, 38, 0.72);
+}
+∞∞∞http
+GET https://api.heynote.local/v1/buffers HTTP/1.1
+∞∞∞math
+budget = 100 EUR in USD
+budget * 2
+100 USD to CNY
+`
+)
+
 func main() {
 	outDir := filepath.Join("docs", "screenshots")
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -138,7 +188,6 @@ func main() {
 
 	// 1. 暗色主题纯文本多块工作区（默认收起图片托盘，满屏极简 + 每块独立行号）
 	capture(filepath.Join(outDir, "01-dark-workspace.png"), vivaadapter.Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
@@ -153,7 +202,6 @@ func main() {
 
 	// 2. 亮色主题纯文本多块工作区（松纸白 + 柔和松绿 + 独立行号）
 	capture(filepath.Join(outDir, "02-light-workspace.png"), vivaadapter.Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       false,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
@@ -168,7 +216,6 @@ func main() {
 
 	// 3. 右上角浮动查找与替换卡片 + 默认当前块高亮匹配
 	capture(filepath.Join(outDir, "03-find-replace.png"), vivaadapter.Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       false,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
@@ -183,7 +230,6 @@ func main() {
 
 	// 4. 关闭折叠后的连续大文本多块编辑与跨块选区展示
 	capture(filepath.Join(outDir, "04-continuous-blocks.png"), vivaadapter.Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
@@ -205,7 +251,7 @@ func main() {
 
 	// 5. 中英混排、Emoji 与 IME 组合态下划线展示
 	capture(filepath.Join(outDir, "05-cjk-unicode-ime.png"), vivaadapter.Options{
-		InitialSampleID: "cjk-ime",
+		InitialContent:  shotCJKIME,
 		DarkTheme:       true,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
@@ -215,21 +261,9 @@ func main() {
 		_ = sess.Compose("zhongwen_shuru")
 	})
 
-	// 6. 性能诊断面板 + 真实 10KB~10MB 基准数据
-	capture(filepath.Join(outDir, "06-diagnostics-panel.png"), vivaadapter.Options{
-		InitialSampleID: "workspace",
-		DarkTheme:       true,
-		DisableAutosave: true,
-	}, func(a *vivaadapter.App, sess *headless.Session) {
-		a.SetShowSidebar(false)
-		a.JumpToBlock(1)
-		a.SetShowDiagnostics(true)
-		a.RunInlineBenchmark()
-	})
-
 	// 7. Math Block 跟随文本的翠绿可点击快速复制结果按钮
 	capture(filepath.Join(outDir, "07-math-and-multiline.png"), vivaadapter.Options{
-		InitialSampleID: "math",
+		InitialContent:  shotMath,
 		DarkTheme:       true,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
@@ -240,7 +274,6 @@ func main() {
 
 	// 8. 全新「图文 (richtext)」块：编辑框内直接渲染图片（文字与图片同行混排）+ 选中态翠绿框/缩放锚点/尺寸条
 	capture(filepath.Join(outDir, "08-markdown-render-and-image.png"), vivaadapter.Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       false,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
@@ -264,7 +297,6 @@ func main() {
 
 	// 9. ⌘+Shift+P 命令面板弹窗
 	capture(filepath.Join(outDir, "09-command-palette.png"), vivaadapter.Options{
-		InitialSampleID: "workspace",
 		DarkTheme:       true,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {
@@ -278,7 +310,7 @@ func main() {
 
 	// 10. Heynote 文档扩展：Python/Rust/CSS 行内颜色预览色块 + HTTP + 汇率换算 Math Block
 	capture(filepath.Join(outDir, "10-polyglot-colors-currency.png"), vivaadapter.Options{
-		InitialSampleID: "polyglot",
+		InitialContent:  shotPolyglot,
 		DarkTheme:       false,
 		DisableAutosave: true,
 	}, func(a *vivaadapter.App, sess *headless.Session) {

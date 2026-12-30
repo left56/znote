@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/left56/znote/internal/blockengine"
+	"github.com/left56/znote/internal/langservice"
 	vivaapp "github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
@@ -68,8 +69,9 @@ type inlineImageSpan struct {
 
 // displayBlock 描述单个块在原始文档（a.doc）与无空行显示投影（proj.Text）之间的双向映射。
 type displayBlock struct {
-	Index    int
-	Language string
+	Index             int
+	Language          string
+	EffectiveLanguage string
 
 	DocStart     int
 	DocEnd       int
@@ -194,20 +196,21 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 			ResizeTokenStart: opts.resizeTokenStart,
 			ResizeWidth:      opts.resizeWidth,
 			Blocks: []displayBlock{{
-				Index:         0,
-				Language:      blockengine.DefaultLanguage,
-				DocStart:      0,
-				DocEnd:        len(src),
-				DocStartLine:  0,
-				DocEndLine:    max(0, len(lineStarts)-1),
-				DocStartRune:  0,
-				DocEndRune:    totalRunes,
-				DispStart:     0,
-				DispEnd:       len(src),
-				DispStartLine: 0,
-				DispEndLine:   max(0, len(lineStarts)-1),
-				DispStartRune: 0,
-				DispEndRune:   totalRunes,
+				Index:             0,
+				Language:          blockengine.DefaultLanguage,
+				EffectiveLanguage: blockengine.DefaultLanguage,
+				DocStart:          0,
+				DocEnd:            len(src),
+				DocStartLine:      0,
+				DocEndLine:        max(0, len(lineStarts)-1),
+				DocStartRune:      0,
+				DocEndRune:        totalRunes,
+				DispStart:         0,
+				DispEnd:           len(src),
+				DispStartLine:     0,
+				DispEndLine:       max(0, len(lineStarts)-1),
+				DispStartRune:     0,
+				DispEndRune:       totalRunes,
 			}},
 		}
 	}
@@ -530,21 +533,26 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 			}
 		}
 
+		effLang := blk.Language
+		if effLang == blockengine.LangAuto {
+			effLang = langservice.Detect(raw)
+		}
 		blocks = append(blocks, displayBlock{
-			Index:         i,
-			Language:      blk.Language,
-			DocStart:      cs,
-			DocEnd:        ce,
-			DocStartLine:  blk.ContentStartLine,
-			DocEndLine:    blk.EndLine,
-			DocStartRune:  docStartRune,
-			DocEndRune:    docEndRune,
-			DispStart:     blkDispStart,
-			DispEnd:       dispByte,
-			DispStartLine: blkDispLineStart,
-			DispEndLine:   dispLine,
-			DispStartRune: blkDispRuneStart,
-			DispEndRune:   dispRune,
+			Index:             i,
+			Language:          blk.Language,
+			EffectiveLanguage: effLang,
+			DocStart:          cs,
+			DocEnd:            ce,
+			DocStartLine:      blk.ContentStartLine,
+			DocEndLine:        blk.EndLine,
+			DocStartRune:      docStartRune,
+			DocEndRune:        docEndRune,
+			DispStart:         blkDispStart,
+			DispEnd:           dispByte,
+			DispStartLine:     blkDispLineStart,
+			DispEndLine:       dispLine,
+			DispStartRune:     blkDispRuneStart,
+			DispEndRune:       dispRune,
 		})
 	}
 
@@ -941,7 +949,11 @@ func (a *App) highlightDisplayLine(_ string, dispLine int, line string, dst []co
 	proj := a.ensureProjection()
 	lang := blockengine.LangText
 	if pb, ok := proj.BlockAtDisplayLine(dispLine); ok {
-		lang = pb.Language
+		if pb.EffectiveLanguage != "" {
+			lang = pb.EffectiveLanguage
+		} else {
+			lang = pb.Language
+		}
 	}
 	return a.highlightLineWithLang(lang, line, dst)
 }

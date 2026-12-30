@@ -129,7 +129,7 @@ func (a *App) drawFindOverlay(d *ui.DrawContext) {
 	}
 	a.drawFindActionIcon(canvas, toggleID, toggleRect,
 		map[bool]gfx.Icon{true: iconChevronDown, false: iconChevronRight}[a.findReplacing],
-		"切换替换行", true)
+		a.T("find.toggle_replace"), true)
 
 	// 中间对齐输入框列（Find 与 Replace 严格同 X、同宽 inputW）
 	inputX := toggleRect.X + toggleRect.Width + findCardGap
@@ -207,9 +207,9 @@ func (a *App) drawFindOverlay(d *ui.DrawContext) {
 	qSel := a.findSession.Query.Selection()
 	qSnap := components.InputSnapshot{
 		ID:             queryID,
-		Label:          "查找",
+		Label:          a.T("find.label"),
 		Value:          qVal,
-		Placeholder:    "Find...",
+		Placeholder:    a.T("find.placeholder"),
 		Focused:        findFocused,
 		HideEditorText: true,
 		ShowCaret:      findFocused,
@@ -225,13 +225,13 @@ func (a *App) drawFindOverlay(d *ui.DrawContext) {
 
 	// 绘制 4 个行内开关（1:1 复刻截图风格：激活态淡松绿底 + 1px 松绿描边）
 	a.drawFindInlineIconToggle(canvas, theme, scopeID, scopeRect, iconScopeBlock,
-		a.findScope == FindScopeCurrentBlock, "仅当前块查找（点击切换跨块）")
+		a.findScope == FindScopeCurrentBlock, a.T("find.scope_tip"))
 	a.drawFindInlineTextToggle(canvas, theme, caseID, caseRect, "Aa",
-		a.findSession.Options.CaseSensitive, "区分大小写（默认忽略大小写）")
+		a.findSession.Options.CaseSensitive, a.T("find.case_tip"))
 	a.drawFindInlineIconToggle(canvas, theme, wordID, wordRect, iconWholeWord,
-		a.findSession.Options.WholeWord, "全字匹配")
+		a.findSession.Options.WholeWord, a.T("find.word_tip"))
 	a.drawFindInlineIconToggle(canvas, theme, regexID, regexRect, iconRegexp,
-		a.findSession.Options.Regexp, "正则表达式")
+		a.findSession.Options.Regexp, a.T("find.regex_tip"))
 
 	// 右侧第 1 行操作按钮：↑ ↓ ×
 	row1BtnY := findRect.Y + (findRect.Height-findCardActionBtn)/2
@@ -239,9 +239,9 @@ func (a *App) drawFindOverlay(d *ui.DrawContext) {
 	prevRect := gfx.Rect{X: rightColX, Y: row1BtnY, Width: findCardActionBtn, Height: findCardActionBtn}
 	nextRect := gfx.Rect{X: prevRect.X + findCardActionBtn + findCardActionGap, Y: row1BtnY, Width: findCardActionBtn, Height: findCardActionBtn}
 	closeRect := gfx.Rect{X: nextRect.X + findCardActionBtn + findCardActionGap, Y: row1BtnY, Width: findCardActionBtn, Height: findCardActionBtn}
-	a.drawFindActionIcon(canvas, prevID, prevRect, iconArrowUp, "上一个匹配", hasMatches)
-	a.drawFindActionIcon(canvas, nextID, nextRect, iconArrowDown, "下一个匹配", hasMatches)
-	a.drawFindActionIcon(canvas, closeID, closeRect, iconClose, "关闭查找", true)
+	a.drawFindActionIcon(canvas, prevID, prevRect, iconArrowUp, a.T("find.prev_tip"), hasMatches)
+	a.drawFindActionIcon(canvas, nextID, nextRect, iconArrowDown, a.T("find.next_tip"), hasMatches)
+	a.drawFindActionIcon(canvas, closeID, closeRect, iconClose, a.T("find.close_tip"), true)
 
 	// 第 2 行：Replace 输入框（与 Find 严格左对齐、同宽）+ 右侧 Replace One / All 图标
 	if a.findReplacing {
@@ -267,9 +267,9 @@ func (a *App) drawFindOverlay(d *ui.DrawContext) {
 		rSel := a.findSession.Replacement.Selection()
 		rSnap := components.InputSnapshot{
 			ID:             replaceID,
-			Label:          "替换",
+			Label:          a.T("replace.label"),
 			Value:          rVal,
-			Placeholder:    "Replace...",
+			Placeholder:    a.T("replace.placeholder"),
 			Focused:        replFocused,
 			HideEditorText: true,
 			ShowCaret:      replFocused,
@@ -286,8 +286,8 @@ func (a *App) drawFindOverlay(d *ui.DrawContext) {
 		row2BtnY := replRect.Y + (replRect.Height-findCardActionBtn)/2
 		r1Rect := gfx.Rect{X: rightColX, Y: row2BtnY, Width: findCardActionBtn, Height: findCardActionBtn}
 		r2Rect := gfx.Rect{X: r1Rect.X + findCardActionBtn + findCardActionGap, Y: row2BtnY, Width: findCardActionBtn, Height: findCardActionBtn}
-		a.drawFindActionIcon(canvas, replOneID, r1Rect, iconReplaceOne, "替换当前匹配", hasMatches)
-		a.drawFindActionIcon(canvas, replAllID, r2Rect, iconReplaceAll, "替换全部匹配", hasMatches)
+		a.drawFindActionIcon(canvas, replOneID, r1Rect, iconReplaceOne, a.T("find.replace_one_tip"), hasMatches)
+		a.drawFindActionIcon(canvas, replAllID, r2Rect, iconReplaceAll, a.T("find.replace_all_tip"), hasMatches)
 	} else {
 		a.lastReplaceRect = gfx.Rect{}
 	}
@@ -431,7 +431,7 @@ func (a *App) onFindOverlayPointer(event gfx.PointerEvent) gfx.EventResult {
 		a.findReplaceCurrent()
 	case parts.At(findPartReplaceAll):
 		if count := a.findReplaceAll(); count > 0 {
-			a.statusNotice = "已替换全部匹配"
+			a.statusNotice = a.T("find.replaced_all")
 		}
 	default:
 		return gfx.EventResult{}

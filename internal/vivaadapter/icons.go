@@ -101,22 +101,14 @@ var (
 		gfx.MoveTo(8, 6), gfx.LineTo(2, 12), gfx.LineTo(8, 18),
 	)
 
-	// 格式化对齐线图标
-	iconFormat = lucideIcon(
-		gfx.MoveTo(3, 6), gfx.LineTo(21, 6),
-		gfx.MoveTo(3, 12), gfx.LineTo(15, 12),
-		gfx.MoveTo(3, 18), gfx.LineTo(18, 18),
-	)
-
-	// 自动折行图标
-	iconWrap = lucideIcon(
-		gfx.MoveTo(3, 6), gfx.LineTo(21, 6),
-		gfx.MoveTo(3, 12), gfx.LineTo(18, 12),
-		gfx.CubicTo(20, 12, 21, 13.3, 21, 15),
-		gfx.CubicTo(21, 16.7, 20, 18, 18, 18),
-		gfx.LineTo(14, 18),
-		gfx.MoveTo(16, 16), gfx.LineTo(13.5, 18), gfx.LineTo(16, 20),
-		gfx.MoveTo(3, 18), gfx.LineTo(9, 18),
+	// 窗口置顶图钉图标
+	iconPin = lucideIcon(
+		gfx.MoveTo(7, 3), gfx.LineTo(17, 3),
+		gfx.LineTo(15, 6), gfx.LineTo(15, 11),
+		gfx.LineTo(19, 15), gfx.LineTo(5, 15),
+		gfx.LineTo(9, 11), gfx.LineTo(9, 6),
+		gfx.ClosePath(),
+		gfx.MoveTo(12, 15), gfx.LineTo(12, 21.5),
 	)
 
 	// 亮色太阳图标
@@ -282,6 +274,8 @@ func statusIconButton(icon gfx.Icon, label, tooltip string, active bool, fg, hov
 	btn := ui.Row().Size(24, 20).Radius(4).Items(ui.Center).Justify(ui.Center)
 	if active {
 		btn = btn.Background(hoverBg)
+	} else {
+		btn = btn.Hover(ui.Look{}.Background(hoverBg))
 	}
 	btn = btn.Hit(ui.ID(), label).Tooltip(tooltip)
 	btn.Children(func() {

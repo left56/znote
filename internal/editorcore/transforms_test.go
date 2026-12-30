@@ -43,6 +43,28 @@ func TestTextTransformsAndCheckboxes(t *testing.T) {
 	if s := TransformCase("hello_world go", CaseTitle); s != "Hello_World Go" {
 		t.Fatalf("CaseTitle = %q", s)
 	}
+	for _, tc := range []struct {
+		in     string
+		pascal string
+		camel  string
+	}{
+		{"hello_world", "HelloWorld", "helloWorld"},
+		{"hello-world", "HelloWorld", "helloWorld"},
+		{"hello world", "HelloWorld", "helloWorld"},
+		{"userId", "UserId", "userId"},
+		{"HelloWorld", "HelloWorld", "helloWorld"},
+		{"HTTPServer", "HttpServer", "httpServer"},
+		{"getHTTPResponse", "GetHttpResponse", "getHttpResponse"},
+		{"api_v2_name", "ApiV2Name", "apiV2Name"},
+		{"  first_line\n\tsecond-line  ", "  FirstLine\n\tSecondLine  ", "  firstLine\n\tsecondLine  "},
+	} {
+		if got := TransformCase(tc.in, CasePascal); got != tc.pascal {
+			t.Errorf("CasePascal(%q) = %q, 期望 %q", tc.in, got, tc.pascal)
+		}
+		if got := TransformCase(tc.in, CaseCamel); got != tc.camel {
+			t.Errorf("CaseCamel(%q) = %q, 期望 %q", tc.in, got, tc.camel)
+		}
+	}
 
 	// Base64 与 URL 编解码
 	enc := Base64Encode("你好 Heynote!")

@@ -136,7 +136,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		barWidth = 12
 	}
 	decorWidth := a.decorations.GutterWidth
-	if decorWidth <= 0 || contentH <= 0 {
+	if contentH <= 0 {
 		return
 	}
 	inset := theme.Metrics.TextInsetX()
@@ -204,7 +204,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	}
 
 	gutterDivColor := gutterDividerColor(a.darkTheme)
-	if decorWidth > 1 {
+	if a.showLineNumbers && decorWidth > 1 {
 		canvas.Fill(gfx.Rect{
 			X:      bounds.X + decorWidth - 1,
 			Y:      bounds.Y,
@@ -229,6 +229,10 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	for i, pb := range proj.Blocks {
 		if pb.DispEndLine < firstVisLine || pb.DispStartLine > lastVisLine {
 			continue
+		}
+		effLang := pb.EffectiveLanguage
+		if effLang == "" {
+			effLang = pb.Language
 		}
 
 		// 1. 相邻块之间绘制 1px 柔和横分隔线（块 i 第 1 行紧贴其下，零空行）
@@ -261,7 +265,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			if dispLine < len(proj.DispLineDocLine) {
 				docLine = proj.DispLineDocLine[dispLine]
 			}
-			if relLine > 0 {
+			if a.showLineNumbers && decorWidth > 1 && relLine > 0 {
 				numStyle := gfx.TextStyle{
 					Size:     numFontSize,
 					Weight:   gfx.WeightRegular,
@@ -283,7 +287,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			}
 
 			// 3. 行内颜色预览色块（仅对非占位行、且不含图片令牌的位置绘制）
-			if relLine > 0 && supportsColorPreview(pb.Language) {
+			if a.showColorPreviews && relLine > 0 && supportsColorPreview(effLang) {
 				lineText := proj.LineSlice(dispLine)
 				if len(lineText) > 0 {
 					if colors := extractLineColors(lineText); len(colors) > 0 {
@@ -296,7 +300,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		}
 
 		// 4. Math Block 行内跟随文本的可点击翠绿结果胶囊按钮
-		if pb.Language == blockengine.LangMath && pb.Index >= 0 && pb.Index < len(a.index.Blocks) {
+		if effLang == blockengine.LangMath && pb.Index >= 0 && pb.Index < len(a.index.Blocks) {
 			b := a.index.Blocks[pb.Index]
 			if b.ContentStart < b.ContentEnd {
 				results := a.evalMathBlock(b)
@@ -480,7 +484,7 @@ func (a *App) drawSelectedImageToolbar(
 	now time.Time,
 ) {
 	copied := a.copiedImagePath == img.Path && now.Sub(a.copiedImageAt) < 1200*time.Millisecond
-	copyLabel := "复制"
+	copyLabel := a.T("image.copy")
 	if copied {
 		copyLabel = "✓"
 	}
@@ -491,10 +495,10 @@ func (a *App) drawSelectedImageToolbar(
 		tip    string
 	}{
 		{imgActionNone, dimText, ""},
-		{imgActionShrink, "−", "缩小图片 (⌘-)"},
-		{imgActionGrow, "+", "放大图片 (⌘+)"},
-		{imgActionReset, "1:1", "重置为原图尺寸"},
-		{imgActionCopy, copyLabel, "复制原图 PNG 到剪贴板"},
+		{imgActionShrink, "−", a.T("image.shrink_tip")},
+		{imgActionGrow, "+", a.T("image.grow_tip")},
+		{imgActionReset, "1:1", a.T("image.reset_tip")},
+		{imgActionCopy, copyLabel, a.T("image.copy_tip")},
 	}
 
 	style := gfx.TextStyle{Size: 10, Weight: gfx.WeightMedium}

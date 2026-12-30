@@ -7,8 +7,9 @@ import "strings"
 // DelimiterPrefix 是块分隔符行的固定前缀（与 Heynote 的 ∞∞∞ 保持一致）。
 const DelimiterPrefix = "∞∞∞"
 
-// 支持的 41 种规范化语言标识符（全面对齐 Heynote 官方文档，默认使用 Markdown）。
+// 支持的 43 种规范化语言标识符（含独立 auto 自动识别模式，新增块默认使用 auto）。
 const (
+	LangAuto       = "auto"
 	LangMarkdown   = "markdown"
 	LangText       = "text"
 	LangRichText   = "richtext"
@@ -51,12 +52,15 @@ const (
 	LangElixir     = "elixir"
 	LangErlang     = "erlang"
 	LangClojure    = "clojure"
-	// DefaultLanguage 是无显式分隔符或新建块时的默认语言。
+	// DefaultLanguage 是无显式分隔符的遗留隐式首块的回退语言。
 	DefaultLanguage = LangMarkdown
+	// DefaultNewBlockLanguage 是软件出厂默认的新增块语言。
+	DefaultNewBlockLanguage = LangAuto
 )
 
-// SupportedLanguages 返回按界面展示顺序排列的支持语言列表（含图文 richtext 共 42 种）。
+// SupportedLanguages 返回按界面展示顺序排列的支持语言列表（首项为独立的 auto 自动识别）。
 var SupportedLanguages = []string{
+	LangAuto,
 	LangMarkdown,
 	LangText,
 	LangRichText,
@@ -133,6 +137,8 @@ type Block struct {
 func NormalizeLanguage(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch s {
+	case "auto", "自动", "自動", "авто":
+		return LangAuto
 	case "", "plain", "plaintext", "txt", "text":
 		return LangText
 	case "richtext", "text+image", "text+images", "image", "images", "img", "图文":

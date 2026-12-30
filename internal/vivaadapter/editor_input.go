@@ -506,6 +506,11 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 	if event.Release {
 		return gfx.EventResult{}
 	}
+	// 设置 -> 快捷键：录制新组合键
+	if a.activeModal == ModalSettings && a.recordingBindingAction != "" {
+		return a.captureRecordedShortcut(event)
+	}
+
 	primary := event.Modifiers&(gfx.ModifierMeta|gfx.ModifierControl) != 0
 	shift := event.Modifiers&gfx.ModifierShift != 0
 	alt := event.Modifiers&gfx.ModifierAlt != 0
@@ -517,13 +522,10 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 			a.CloseModal()
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-		if primary && shift && !alt && lower == "p" {
-			a.OpenModal(ModalCommandPalette)
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-		if primary && !shift && !alt && lower == "p" {
-			a.OpenModal(ModalBufferPicker)
-			return gfx.EventResult{Handled: true, Repaint: true}
+		if combo, ok := KeyComboFromEvent(event); ok {
+			if act := a.matchKeyBinding(combo, []string{ActionCommandPalette, ActionBufferPicker}); act != "" {
+				return a.executeKeyBindingAction(act)
+			}
 		}
 		return gfx.EventResult{}
 	}
@@ -536,100 +538,7 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		}
 	}
 
-	// Heynote 全局字符快捷键
-	if primary && shift && !alt && lower == "p" {
-		a.OpenModal(ModalCommandPalette)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "p" {
-		a.OpenModal(ModalBufferPicker)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "l" {
-		a.OpenModal(ModalLanguagePicker)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "," {
-		a.OpenModal(ModalSettings)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !alt && (lower == "=" || lower == "+") {
-		if info, ok := a.SelectedImage(); ok {
-			a.ResizeSelectedImage(info.WidthPx + 40)
-		} else {
-			a.ZoomFont(1)
-		}
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "-" {
-		if info, ok := a.SelectedImage(); ok {
-			a.ResizeSelectedImage(info.WidthPx - 40)
-		} else {
-			a.ZoomFont(-1)
-		}
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "0" {
-		if info, ok := a.SelectedImage(); ok {
-			resetW := clampInt(info.OrigW, 120, 320)
-			if info.OrigW > 0 {
-				resetW = clampInt(info.OrigW, 48, 680)
-			}
-			a.ResizeSelectedImage(resetW)
-		} else {
-			a.ResetFontSize()
-		}
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && shift && !alt && lower == "x" {
-		a.ToggleMarkdownCheckboxActive()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "n" {
-		a.CreateBuffer("")
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "w" {
-		if a.workspace != nil && len(a.OpenTabs()) > 1 {
-			if cur, ok := a.workspace.ActiveBuffer(); ok {
-				a.CloseTab(cur.ID)
-				return gfx.EventResult{Handled: true, Repaint: true}
-			}
-		}
-		return gfx.EventResult{}
-	}
-	if primary && !shift && !alt && lower == "s" {
-		a.OpenModal(ModalMoveBlock)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && shift && !alt && lower == "s" {
-		_ = a.SaveNow()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "c" {
-		return gfx.EventResult{}
-	}
-	if primary && shift && !alt && lower == "c" {
-		if a.CopySelectedImagePNG() {
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-
-	// 查找与替换（Cmd+F / Cmd+Opt+F / Cmd+Shift+F 全局跨缓冲区搜索 / Alt+B 切换范围）
-	if primary && shift && !alt && lower == "f" {
-		a.SetShowSidebar(true)
-		a.SetSidebarTab(SidebarTabSearch)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && !shift && !alt && lower == "f" {
-		a.openFindBar(false)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if event.Modifiers&gfx.ModifierMeta != 0 && alt && !shift && (lower == "f" || event.Text == "ƒ") {
-		a.openFindBar(true)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
+	// Alt+B 切换查找作用域（仅查找栏打开时）
 	if alt && !primary && !shift && (lower == "b" || event.Text == "∫") && a.showFind {
 		if a.findScope == FindScopeCurrentBlock {
 			a.SetFindScope(FindScopeAllBlocks)
@@ -639,61 +548,49 @@ func (a *App) OnShortcut(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 
-	// 多行编辑快捷键（Cmd+D / Cmd+Shift+L / Alt+Shift+I）
-	if primary && !alt && !shift && lower == "d" {
-		scopeS, scopeE := a.activeBlockByteBounds()
-		if editorcore.AddNextOccurrenceInRange(a.backend, scopeS, scopeE, true) {
-			a.syncDocumentState()
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-		return gfx.EventResult{}
-	}
-	if primary && shift && !alt && lower == "l" {
-		scopeS, scopeE := a.activeBlockByteBounds()
-		if n := editorcore.AddAllOccurrencesInRange(a.backend, scopeS, scopeE); n > 0 {
-			a.syncDocumentState()
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-		return gfx.EventResult{}
-	}
-	if alt && shift && !primary && (lower == "i" || event.Text == "ˆ") {
-		if editorcore.SplitSelectionIntoLineCursors(a.backend) {
-			a.syncDocumentState()
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
+	// 保留 Cmd+C 给原生文本复制系统
+	if primary && !shift && !alt && lower == "c" {
 		return gfx.EventResult{}
 	}
 
-	// 两阶段全选（Cmd+A / Ctrl+A）：仅在编辑器焦点（或查找栏关闭）时生效，避免拦截查找框全选
-	if primary && !alt && !shift && lower == "a" {
-		if !a.showFind || a.editorFocused {
-			if a.SelectAll() {
+	// 通过统一可重绑快捷键表分发（涵盖全部命令面板功能与 Heynote 默认键位）
+	if combo, ok := KeyComboFromEvent(event); ok {
+		if act := a.matchAnyKeyBinding(combo); act != "" {
+			return a.executeKeyBindingAction(act)
+		}
+	}
+
+	// Tab / 缩进 / 反缩进交由内置代码编辑命令处理（其余行编辑与注释命令已纳入可重绑键位表）
+	if cmd, ok := components.CodeEditorCommandForKey(event); ok {
+		switch cmd {
+		case components.CodeEditorInsertTab, components.CodeEditorIndent, components.CodeEditorOutdent:
+			if a.applyBlockScopedCodeCommand(cmd) {
 				return gfx.EventResult{Handled: true, Repaint: true}
 			}
 		}
-		return gfx.EventResult{}
-	}
-
-	// 侧栏 / 诊断 / 格式化
-	if primary && !alt && !shift && lower == "b" {
-		a.showSidebar = !a.showSidebar
-		a.scheduleAutosave()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if primary && shift && !alt && lower == "b" {
-		a.showDiagnostics = !a.showDiagnostics
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-	if (primary || alt) && shift && !(primary && alt) && (lower == "f" || event.Text == "Ï") {
-		a.FormatActiveBlock()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	}
-
-	// 代码编辑字符快捷键（Cmd+/、Cmd+[、Cmd+]、Cmd+Shift+K），限制在当前激活块内
-	if cmd, ok := components.CodeEditorCommandForKey(event); ok && a.applyBlockScopedCodeCommand(cmd) {
-		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	return gfx.EventResult{}
+}
+
+func (a *App) captureRecordedShortcut(event gfx.KeyEvent) gfx.EventResult {
+	if event.Key == gfx.KeyEscape {
+		a.recordingBindingAction = ""
+		a.statusNotice = "已取消快捷键录制"
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if event.Key == gfx.KeyBackspace && event.Modifiers == 0 {
+		action := a.recordingBindingAction
+		a.recordingBindingAction = ""
+		_, _ = a.SetKeyBinding(action, "")
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if combo, ok := KeyComboFromEvent(event); ok {
+		action := a.recordingBindingAction
+		a.recordingBindingAction = ""
+		_, _ = a.SetKeyBinding(action, combo.Canonical())
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	return gfx.EventResult{Handled: true, Repaint: true}
 }
 
 // applyBlockScopedCodeCommand 执行 Viva 内置代码编辑命令，并确保不会越过或破坏块分隔符行。
@@ -777,10 +674,13 @@ func (a *App) activeBlockByteBounds() (start, end int) {
 	return b.ContentStart, b.ContentEnd
 }
 
-// OnGlobalKey 供 app.Config.OnKey 接入，处理弹窗导航以及完整 Heynote 块创建/拆分/跳转/多光标快捷键。
+// OnGlobalKey 供 app.Config.OnKey 接入，处理弹窗导航、快捷键录制以及完整 Heynote 块创建/拆分/跳转/多光标快捷键。
 func (a *App) OnGlobalKey(event gfx.KeyEvent) gfx.EventResult {
 	if event.Release {
 		return gfx.EventResult{}
+	}
+	if a.activeModal == ModalSettings && a.recordingBindingAction != "" {
+		return a.captureRecordedShortcut(event)
 	}
 	if a.activeModal != ModalNone {
 		if a.handleModalKey(event) {
@@ -789,52 +689,31 @@ func (a *App) OnGlobalKey(event gfx.KeyEvent) gfx.EventResult {
 		return gfx.EventResult{}
 	}
 
-	primary := event.Modifiers&(gfx.ModifierMeta|gfx.ModifierControl) != 0
-	meta := event.Modifiers&gfx.ModifierMeta != 0
+	if combo, ok := KeyComboFromEvent(event); ok && event.Key != gfx.KeyUnknown {
+		if act := a.matchAnyKeyBinding(combo); act != "" {
+			if res := a.executeKeyBindingAction(act); res.Handled {
+				return res
+			}
+		}
+	}
+
+	// 兼容次要平台别名组合（Ctrl+Alt+Up/Down 与 Ctrl+Shift+Up/Down）
 	ctrl := event.Modifiers&gfx.ModifierControl != 0
 	shift := event.Modifiers&gfx.ModifierShift != 0
 	alt := event.Modifiers&gfx.ModifierAlt != 0
-
-	// 在编辑区（或 Markdown 渲染态）均有效的 Heynote 块级快捷键
 	switch {
-	case primary && alt && !shift && event.Key == gfx.KeyEnter:
-		a.SplitActiveBlockAtCaret()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case primary && shift && !alt && event.Key == gfx.KeyEnter:
-		a.CreateBlockAtEnd(blockengine.DefaultLanguage)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case alt && shift && !primary && event.Key == gfx.KeyEnter:
-		a.CreateBlockAtStart(blockengine.DefaultLanguage)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case primary && !alt && !shift && event.Key == gfx.KeyEnter:
-		a.CreateBlockAfterActive(blockengine.DefaultLanguage)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case alt && !primary && !shift && event.Key == gfx.KeyEnter:
-		a.CreateBlockBeforeActive(blockengine.DefaultLanguage)
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case primary && shift && event.Key == gfx.KeyBackspace:
-		a.DeleteActiveBlock()
-		return gfx.EventResult{Handled: true, Repaint: true}
-	case (meta && !alt && !shift && event.Key == gfx.KeyUp) || (ctrl && alt && event.Key == gfx.KeyUp):
+	case ctrl && alt && !shift && event.Key == gfx.KeyUp:
 		a.NavigateBlock(-1)
 		return gfx.EventResult{Handled: true, Repaint: true}
-	case (meta && !alt && !shift && event.Key == gfx.KeyDown) || (ctrl && alt && event.Key == gfx.KeyDown):
+	case ctrl && alt && !shift && event.Key == gfx.KeyDown:
 		a.NavigateBlock(1)
 		return gfx.EventResult{Handled: true, Repaint: true}
-	case (primary && alt && !shift && event.Key == gfx.KeyUp) || (ctrl && shift && !alt && event.Key == gfx.KeyUp):
+	case ctrl && shift && !alt && event.Key == gfx.KeyUp:
 		if a.AddCursorVertical(true) {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
-	case (primary && alt && !shift && event.Key == gfx.KeyDown) || (ctrl && shift && !alt && event.Key == gfx.KeyDown):
+	case ctrl && shift && !alt && event.Key == gfx.KeyDown:
 		if a.AddCursorVertical(false) {
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-	case !primary && alt && shift && event.Key == gfx.KeyUp:
-		if a.applyBlockScopedCodeCommand(components.CodeEditorDuplicateLinesUp) {
-			return gfx.EventResult{Handled: true, Repaint: true}
-		}
-	case !primary && alt && shift && event.Key == gfx.KeyDown:
-		if a.applyBlockScopedCodeCommand(components.CodeEditorDuplicateLinesDown) {
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 	}
@@ -1299,8 +1178,12 @@ func (a *App) highlightLine(_ string, lineIndex int, line string, dst []componen
 	}
 	lang := blockengine.LangText
 	if a.index != nil {
-		if b, _ := a.index.BlockAtLine(lineIndex); b != nil {
-			lang = b.Language
+		if b, blockIdx := a.index.BlockAtLine(lineIndex); b != nil {
+			if b.Language == blockengine.LangAuto {
+				lang = a.EffectiveBlockLanguage(blockIdx)
+			} else {
+				lang = b.Language
+			}
 		}
 	}
 	return a.highlightLineWithLang(lang, line, dst)

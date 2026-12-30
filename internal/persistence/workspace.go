@@ -16,6 +16,13 @@ const (
 	workspaceFileName = "workspace.json"
 	buffersDirName    = "buffers"
 	assetsDirName     = "assets"
+
+	// DefaultFontFamily 是应用内置并默认启用的等宽字体族名。
+	DefaultFontFamily = "Maple Mono NF CN"
+	// SystemFontFamily 表示显式选用操作系统默认等宽字体。
+	SystemFontFamily = "system"
+	// ClassicFontFamily 表示显式选用传统终端等宽字体。
+	ClassicFontFamily = "classic"
 )
 
 // Folder 表示侧边栏中用于组织缓冲区的文件夹。
@@ -42,34 +49,109 @@ type BufferMeta struct {
 
 // WorkspaceIndex 是多缓冲区与文件夹工作区的总索引文件（workspace.json）。
 type WorkspaceIndex struct {
-	Version           int          `json:"version"`
-	ActiveBufferID    string       `json:"active_buffer_id"`
-	OpenTabs          []string     `json:"open_tabs,omitempty"`
-	Folders           []Folder     `json:"folders"`
-	Buffers           []BufferMeta `json:"buffers"`
-	DarkTheme         bool         `json:"dark_theme"`
-	Wrap              bool         `json:"wrap"`
-	ShowSidebar       bool         `json:"show_sidebar"`
-	DefaultLanguage   string       `json:"default_language,omitempty"`
-	FontSize          float32      `json:"font_size,omitempty"`
-	AutoCloseBrackets *bool        `json:"auto_close_brackets,omitempty"`
-	AutoDetectOnPaste *bool        `json:"auto_detect_on_paste,omitempty"`
-	CleanExit         bool         `json:"clean_exit"`
-	NextSeq           int          `json:"next_seq"`
+	Version              int          `json:"version"`
+	ActiveBufferID       string       `json:"active_buffer_id"`
+	OpenTabs             []string     `json:"open_tabs,omitempty"`
+	Folders              []Folder     `json:"folders"`
+	Buffers              []BufferMeta `json:"buffers"`
+	DarkTheme            bool         `json:"dark_theme"`
+	Wrap                 bool         `json:"wrap"`
+	ShowSidebar          bool         `json:"show_sidebar"`
+	DefaultLanguage      string       `json:"default_language,omitempty"`
+	FontFamily           string       `json:"font_family,omitempty"`
+	FontSize             float32      `json:"font_size,omitempty"`
+	ShowLineNumbers      *bool        `json:"show_line_numbers,omitempty"`
+	ShowWhitespace       *bool        `json:"show_whitespace,omitempty"`
+	ShowIndentGuides     *bool        `json:"show_indent_guides,omitempty"`
+	ShowEOL              *bool        `json:"show_eol,omitempty"`
+	ShowColorPreviews    *bool        `json:"show_color_previews,omitempty"`
+	HighlightCurrentLine *bool        `json:"highlight_current_line,omitempty"`
+	MatchBrackets        *bool        `json:"match_brackets,omitempty"`
+	CursorBlinkMs        *int         `json:"cursor_blink_ms,omitempty"`
+	CaretWidth           float32      `json:"caret_width,omitempty"`
+	ShowTabs             *bool        `json:"show_tabs,omitempty"`
+	TabWidth             int          `json:"tab_width,omitempty"`
+	UseSpaces            *bool        `json:"use_spaces,omitempty"`
+	AutoIndent           *bool        `json:"auto_indent,omitempty"`
+	AutosaveDelayMs      int          `json:"autosave_delay_ms,omitempty"`
+	AutoCloseBrackets    *bool        `json:"auto_close_brackets,omitempty"`
+	AutoDetectOnPaste    *bool        `json:"auto_detect_on_paste,omitempty"`
+	CleanExit            bool         `json:"clean_exit"`
+	NextSeq              int          `json:"next_seq"`
 }
 
 func boolPtr(v bool) *bool { return &v }
+func intPtr(v int) *int    { return &v }
 
 func (ws *WorkspaceStore) normalizePreferences() {
 	if strings.TrimSpace(ws.index.DefaultLanguage) == "" {
-		ws.index.DefaultLanguage = "markdown"
+		ws.index.DefaultLanguage = "auto"
+	}
+	if strings.TrimSpace(ws.index.FontFamily) == "" {
+		ws.index.FontFamily = DefaultFontFamily
 	}
 	if ws.index.FontSize <= 0 {
 		ws.index.FontSize = 14
-	} else if ws.index.FontSize < 11 {
-		ws.index.FontSize = 11
-	} else if ws.index.FontSize > 24 {
-		ws.index.FontSize = 24
+	} else if ws.index.FontSize < 10 {
+		ws.index.FontSize = 10
+	} else if ws.index.FontSize > 32 {
+		ws.index.FontSize = 32
+	}
+	if ws.index.ShowLineNumbers == nil {
+		ws.index.ShowLineNumbers = boolPtr(true)
+	}
+	if ws.index.ShowWhitespace == nil {
+		ws.index.ShowWhitespace = boolPtr(false)
+	}
+	if ws.index.ShowIndentGuides == nil {
+		ws.index.ShowIndentGuides = boolPtr(false)
+	}
+	if ws.index.ShowEOL == nil {
+		ws.index.ShowEOL = boolPtr(false)
+	}
+	if ws.index.ShowColorPreviews == nil {
+		ws.index.ShowColorPreviews = boolPtr(true)
+	}
+	if ws.index.HighlightCurrentLine == nil {
+		ws.index.HighlightCurrentLine = boolPtr(true)
+	}
+	if ws.index.MatchBrackets == nil {
+		ws.index.MatchBrackets = boolPtr(true)
+	}
+	if ws.index.CursorBlinkMs == nil {
+		ws.index.CursorBlinkMs = intPtr(1000)
+	} else if *ws.index.CursorBlinkMs < 0 {
+		ws.index.CursorBlinkMs = intPtr(0)
+	}
+	if ws.index.CaretWidth <= 0 {
+		ws.index.CaretWidth = 2
+	} else if ws.index.CaretWidth < 1 {
+		ws.index.CaretWidth = 1
+	} else if ws.index.CaretWidth > 4 {
+		ws.index.CaretWidth = 4
+	}
+	if ws.index.ShowTabs == nil {
+		ws.index.ShowTabs = boolPtr(true)
+	}
+	if ws.index.TabWidth <= 0 {
+		ws.index.TabWidth = 4
+	} else if ws.index.TabWidth < 2 {
+		ws.index.TabWidth = 2
+	} else if ws.index.TabWidth > 8 {
+		ws.index.TabWidth = 8
+	}
+	if ws.index.UseSpaces == nil {
+		ws.index.UseSpaces = boolPtr(false)
+	}
+	if ws.index.AutoIndent == nil {
+		ws.index.AutoIndent = boolPtr(true)
+	}
+	if ws.index.AutosaveDelayMs <= 0 {
+		ws.index.AutosaveDelayMs = 800
+	} else if ws.index.AutosaveDelayMs < 200 {
+		ws.index.AutosaveDelayMs = 200
+	} else if ws.index.AutosaveDelayMs > 10000 {
+		ws.index.AutosaveDelayMs = 10000
 	}
 	if ws.index.AutoCloseBrackets == nil {
 		ws.index.AutoCloseBrackets = boolPtr(true)

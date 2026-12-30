@@ -19,7 +19,7 @@ func makeTheme(dark bool) gfx.Theme {
 		t.PopoverForeground = gfx.RGB(220, 229, 223)
 		t.Muted = gfx.RGB(37, 46, 41)
 		t.MutedForeground = gfx.RGB(135, 152, 143)
-		t.Border = gfx.RGB(42, 52, 47)
+		t.Border = gfx.RGB(64, 78, 70)
 		t.Hover = gfx.RGB(42, 53, 47)
 		t.Input = gfx.RGB(53, 66, 59)
 		t.Primary = gfx.RGB(70, 168, 118)
@@ -156,6 +156,14 @@ func activeSidebarRowColors(dark bool) (bg, border, fg gfx.Color) {
 		return gfx.RGB(30, 56, 43), gfx.RGB(70, 168, 118), gfx.RGB(230, 241, 234)
 	}
 	return gfx.RGB(225, 240, 232), gfx.RGB(76, 168, 120), gfx.RGB(34, 43, 38)
+}
+
+// modalRowHoverColor 返回弹窗列表项与设置导航项鼠标悬停时的中性底色。
+func modalRowHoverColor(dark bool) gfx.Color {
+	if dark {
+		return gfx.RGB(44, 56, 50)
+	}
+	return gfx.RGB(232, 238, 234)
 }
 
 // imagePillColors 返回图片引用行末「复制图片 / 预览」胶囊的统一松绿配色。

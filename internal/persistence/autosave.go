@@ -30,6 +30,19 @@ func NewAutosaver(store *Store, debounce time.Duration, onSaved func(time.Time, 
 	}
 }
 
+// SetDebounce 动态更新自动保存防抖间隔（毫秒/时长）。
+func (a *Autosaver) SetDebounce(debounce time.Duration) {
+	if a == nil {
+		return
+	}
+	if debounce <= 0 {
+		debounce = 800 * time.Millisecond
+	}
+	a.mu.Lock()
+	a.debounce = debounce
+	a.mu.Unlock()
+}
+
 // Schedule 标记内容已修改并在防抖窗口结束后异步写入磁盘与恢复快照。
 func (a *Autosaver) Schedule(content string, state ViewState) {
 	if a == nil || a.store == nil {
