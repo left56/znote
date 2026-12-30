@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>znote · Code and Math</title>
+  <defs>
+    <linearGradient id="cover" x2=".28" y2="1">
+      <stop stop-color="#28c5ab"/><stop offset=".24" stop-color="#058779"/><stop offset="1" stop-color="#044453"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".2" y2="1">
+      <stop stop-color="#c9e4df"/><stop offset=".045" stop-color="#fbfffd"/><stop offset=".52" stop-color="#ffffff"/><stop offset="1" stop-color="#e3f1ef"/>
+    </linearGradient>
+    <linearGradient id="steel" x2="0" y2="1">
+      <stop stop-color="#fff"/><stop offset=".25" stop-color="#d7e7eb"/><stop offset=".56" stop-color="#fff"/><stop offset="1" stop-color="#9ebac4"/>
+    </linearGradient>
+    <linearGradient id="fold" x1=".8" y1="0" x2=".2" y2="1">
+      <stop stop-color="#092851"/><stop offset=".32" stop-color="#155f91"/><stop offset=".67" stop-color="#089d9a"/><stop offset="1" stop-color="#005b61"/>
+    </linearGradient>
+    <linearGradient id="blue" x2="1" y2=".1"><stop stop-color="#287ddf"/><stop offset="1" stop-color="#154990"/></linearGradient>
+    <linearGradient id="green" x2="1" y2=".2"><stop stop-color="#00847f"/><stop offset="1" stop-color="#10c7a1"/></linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%"><feGaussianBlur stdDeviation="15"/></filter>
+    <g id="ring">
+      <circle cy="201" r="42" fill="#004b51"/><circle cy="198" r="35" fill="#092e40"/>
+      <rect x="-29" y="79" width="58" height="141" rx="29" fill="url(#steel)" stroke="#476677" stroke-width="4"/>
+    </g>
+    <path id="sheet" d="M106 264H918V731Q918 875 774 875H250Q106 875 106 731Z"/>
+  </defs>
+  <rect x="112" y="145" width="800" height="799" rx="158" fill="#062336" opacity=".29" filter="url(#shadow)"/>
+  <rect x="100" y="122" width="824" height="804" rx="165" fill="url(#cover)" stroke="#055960" stroke-width="4"/>
+  <use href="#sheet" y="30" fill="#84b8bc"/><use href="#sheet" y="23" fill="#d3e7e8"/>
+  <use href="#sheet" y="13" fill="#9bc3c5"/><use href="#sheet" fill="url(#paper)"/>
+  <use href="#ring" x="266"/><use href="#ring" x="430"/><use href="#ring" x="594"/><use href="#ring" x="758"/>
+  <path fill="url(#fold)" d="M596 400L752 461 428 746 272 685Z"/>
+  <path fill="url(#blue)" d="M243 387Q243 334 296 334H704C779 334 809 411 752 461L700 507Q681 478 630 478H296Q243 478 243 425Z"/>
+  <path fill="url(#green)" d="M781 759Q781 812 728 812H320C245 812 215 735 272 685L324 639Q343 668 394 668H728Q781 668 781 721Z"/>
+  <g id="blocks" fill="none" stroke="#fff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M311 376L353 406 311 436M390 436H449"/>
+    <path d="M619 719H709M619 761H709"/>
+  </g>
+</svg>

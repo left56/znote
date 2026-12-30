@@ -27,12 +27,16 @@ func Parse(text string, previous *DocumentIndex) *DocumentIndex {
 	}
 	if previous != nil {
 		idx.nextIDSeq = previous.nextIDSeq
+		idx.Blocks = make([]Block, 0, min(len(previous.Blocks)+1, len(idx.LineStarts)))
 	}
 
 	lineCount := len(idx.LineStarts)
 	hasAnyDelimiter := false
 
-	for line := 0; line < lineCount; line++ {
+	for line, start := range idx.LineStarts {
+		if !strings.HasPrefix(text[start:], DelimiterPrefix) {
+			continue
+		}
 		ls, le := idx.lineRange(line)
 		lineText := text[ls:le]
 		lang, isDelim := ParseDelimiterLine(lineText)
@@ -115,22 +119,19 @@ func Parse(text string, previous *DocumentIndex) *DocumentIndex {
 		last.ContentEnd = len(text)
 	}
 
-	idx.reconcileMetadata(previous)
 	for i := range idx.Blocks {
-		idx.Blocks[i].Index = i
 		idx.Blocks[i].Preview = buildPreview(text, idx.Blocks[i])
 	}
+	idx.reconcileMetadata(previous)
 	return idx
 }
 
 func buildLineStarts(text string) []int {
 	lines := strings.Count(text, "\n") + 1
-	starts := make([]int, 0, lines)
-	starts = append(starts, 0)
-	for i := 0; i < len(text); i++ {
-		if text[i] == '\n' {
-			starts = append(starts, i+1)
-		}
+	starts := make([]int, lines)
+	for i := 1; i < lines; i++ {
+		start := starts[i-1]
+		starts[i] = start + strings.IndexByte(text[start:], '\n') + 1
 	}
 	return starts
 }
@@ -169,24 +170,30 @@ func (idx *DocumentIndex) reconcileMetadata(previous *DocumentIndex) {
 		return
 	}
 
-	// 块数变化时（增/删块），按“语言+起始偏移/正文前缀”做最优顺序匹配。
+	// 逆序建链，按原顺序取同语言、同摘要的旧块。下标加一，零表示链尾。
+	type key struct{ language, preview string }
+	head := make(map[key]int, len(previous.Blocks))
+	next := make([]int, len(previous.Blocks))
+	for i := len(previous.Blocks) - 1; i >= 0; i-- {
+		b := &previous.Blocks[i]
+		k := key{b.Language, b.Preview}
+		next[i] = head[k]
+		head[k] = i + 1
+	}
+
 	used := make([]bool, len(previous.Blocks))
 	for i := range idx.Blocks {
 		cur := &idx.Blocks[i]
-		curPreview := buildPreview(idx.Text, *cur)
+		k := key{cur.Language, cur.Preview}
 		matched := -1
-		// 第一轮：优先匹配相同语言且相同摘要。
-		for j := range previous.Blocks {
-			if used[j] {
-				continue
-			}
-			prev := &previous.Blocks[j]
-			if prev.Language == cur.Language && prev.Preview == curPreview && curPreview != "" {
+		// 同位置回退可能提前占用了链中的块。
+		for j := head[k] - 1; j >= 0; j = next[j] - 1 {
+			head[k] = next[j]
+			if !used[j] {
 				matched = j
 				break
 			}
 		}
-		// 第二轮：匹配相同位置附近且相同语言。
 		if matched < 0 && i < len(previous.Blocks) && !used[i] && previous.Blocks[i].Language == cur.Language {
 			matched = i
 		}
@@ -210,14 +217,21 @@ func buildPreview(text string, b Block) string {
 		return "(空块)"
 	}
 	content := text[b.ContentStart:min(b.ContentEnd, len(text))]
-	for _, rawLine := range strings.Split(content, "\n") {
+	for rawLine := range strings.SplitSeq(content, "\n") {
 		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" {
 			continue
 		}
-		runes := []rune(trimmed)
-		if len(runes) > 36 {
-			return string(runes[:36]) + "…"
+		const limit = 36
+		var prefix [limit + 1]rune
+		n := 0
+		for _, r := range trimmed {
+			if n == limit {
+				prefix[n] = '…'
+				return string(prefix[:])
+			}
+			prefix[n] = r
+			n++
 		}
 		return trimmed
 	}

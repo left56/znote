@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/left56/znote/internal/blockengine"
 	"github.com/left56/znote/internal/editorcore"
@@ -45,6 +47,15 @@ const (
 	// FindScopeAllBlocks 跨全部块查询（自动跳过隐藏的分隔符行）。
 	FindScopeAllBlocks
 )
+
+// 选区变化只改变当前命中项。跨块查找不依赖当前光标所在的块。
+type findCacheKey struct {
+	pattern string
+	options find.Options
+	block   int // -1 表示跨块查找
+	index   *blockengine.DocumentIndex
+	value   string
+}
 
 // mathCacheEntry 缓存单个 Math Block 的逐行计算结果。
 type mathCacheEntry struct {
@@ -121,6 +132,8 @@ type App struct {
 	findTruncated    bool
 	findErr          error
 	findCompiled     *find.Query
+	findKey          findCacheKey
+	marksProjection  *displayProjection
 	showFind         bool
 	findReplacing    bool
 
@@ -624,12 +637,15 @@ func (a *App) drawEditor(d *ui.DrawContext) {
 		snapshot.ExtraCarets = a.dispExtraCarets
 	}
 	if len(snapshot.Marks) > 0 {
-		a.dispMarks = a.dispMarks[:0]
-		for _, m := range snapshot.Marks {
-			a.dispMarks = append(a.dispMarks, text.Span{
-				Start: proj.DocByteToDisp(m.Start),
-				End:   proj.DocByteToDisp(m.End),
-			})
+		if a.marksProjection != proj {
+			a.dispMarks = a.dispMarks[:0]
+			for _, m := range snapshot.Marks {
+				a.dispMarks = append(a.dispMarks, text.Span{
+					Start: proj.DocByteToDisp(m.Start),
+					End:   proj.DocByteToDisp(m.End),
+				})
+			}
+			a.marksProjection = proj
 		}
 		snapshot.Marks = a.dispMarks
 	}
@@ -1904,13 +1920,22 @@ func (a *App) SetSidebarTab(tab SidebarTab) { a.sidebarTab = tab }
 func (a *App) ActiveBlockRelativePosition() (line, col int) {
 	val := a.doc.String()
 	caretB := a.doc.ByteOffset(a.doc.Caret())
-	pos := editorcore.PositionAt(val, caretB)
-	relLine := pos.Line + 1
-	if a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
-		b := a.index.Blocks[a.activeBlock]
-		relLine = max(1, pos.Line-b.ContentStartLine+1)
+	if a.index != nil && a.index.Text == val && len(a.index.LineStarts) > 0 {
+		line = lineAtOffset(a.index.LineStarts, caretB)
+		col = utf8.RuneCountInString(val[a.index.LineStarts[line]:caretB])
+	} else {
+		pos := editorcore.PositionAt(val, caretB)
+		line, col = pos.Line, pos.Column
 	}
-	return relLine, pos.Column + 1
+	if a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+		line -= a.index.Blocks[a.activeBlock].ContentStartLine
+	}
+	return max(1, line+1), col + 1
+}
+
+// lineAtOffset 在文档或显示投影的行首表上定位字节偏移。
+func lineAtOffset(starts []int, offset int) int {
+	return max(0, sort.Search(len(starts), func(i int) bool { return starts[i] > offset })-1)
 }
 
 // RenameFolderByID 重命名指定文件夹。
@@ -2634,20 +2659,28 @@ func (a *App) markDocumentChanged() {
 	start := time.Now()
 	a.saveStatusKey = "status.unsaved"
 	a.emptyBlockSelectArmed = ""
-	a.syncDocumentState()
+	a.updateDocumentState()
 	a.lastEditMs = float64(time.Since(start).Microseconds()) / 1000.0
 	a.scheduleAutosave()
 }
 
 // syncDocumentState 同步块索引、当前块语言配置、多光标快照、折叠信息与查找标记。
 func (a *App) syncDocumentState() {
+	if a.updateDocumentState() {
+		a.scheduleAutosave()
+	}
+}
+
+// 先更新光标记忆再调度自动保存，每次编辑只生成一次保存快照。
+func (a *App) updateDocumentState() bool {
 	val := a.doc.String()
-	if val != a.lastText || a.index == nil {
-		a.index = blockengine.Parse(val, a.index)
-		a.proj = nil
+	changed := val != a.lastText || a.index == nil
+	if changed {
+		if a.index == nil || a.index.Text != val {
+			a.index = blockengine.Parse(val, a.index)
+		}
 		a.lastText = val
 		a.saveStatusKey = "status.unsaved"
-		a.scheduleAutosave()
 	}
 	a.ensureProjection()
 
@@ -2710,6 +2743,7 @@ func (a *App) syncDocumentState() {
 	if a.fontSize > 0 {
 		a.snapshot.FontSize = a.fontSize
 	}
+	return changed
 }
 
 // syncDecorations 根据行号开关决定是否预留 44px 独立行号槽（无彩色左条，保持干净极简边框）。
@@ -2728,73 +2762,80 @@ func (a *App) syncFindState() {
 	if !a.showFind {
 		a.snapshot.Marks = nil
 		a.snapshot.CurrentMark = text.Span{}
+		a.findKey = findCacheKey{}
+		a.marksProjection = nil
+		a.findCompiled = nil
 		a.findMatches = nil
 		a.findTruncated = false
 		a.findErr = nil
 		return
 	}
-	pattern := a.findSession.Query.String()
-	compiled, err := find.Compile(pattern, a.findSession.Options)
-	a.findCompiled = compiled
-	a.findErr = err
-	a.findMatches = a.findMatches[:0]
-	a.findTruncated = false
-
-	val := a.doc.String()
-	if err == nil && compiled != nil && !compiled.Empty() {
-		if a.findScope == FindScopeCurrentBlock && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
-			b := a.index.Blocks[a.activeBlock]
-			if b.ContentStart < b.ContentEnd && b.ContentEnd <= len(val) {
-				sub := val[b.ContentStart:b.ContentEnd]
-				raw, trunc := compiled.Matches(nil, sub, 0)
-				a.findTruncated = trunc
-				for _, m := range raw {
-					a.findMatches = append(a.findMatches, text.Span{
-						Start: m.Start + b.ContentStart,
-						End:   m.End + b.ContentStart,
-					})
-				}
-			}
-		} else {
-			raw, trunc := compiled.Matches(nil, val, 0)
-			a.findTruncated = trunc
-			for _, m := range raw {
-				if a.overlapsDelimiterLine(m.Start, m.End) {
-					continue
-				}
-				a.findMatches = append(a.findMatches, m)
-			}
+	key := findCacheKey{
+		pattern: a.findSession.Query.String(),
+		options: a.findSession.Options,
+		block:   -1,
+		index:   a.index,
+		value:   a.doc.String(),
+	}
+	if a.findScope == FindScopeCurrentBlock && a.index != nil && a.activeBlock >= 0 && a.activeBlock < len(a.index.Blocks) {
+		key.block = a.activeBlock
+	}
+	if key != a.findKey {
+		if a.findCompiled == nil || key.pattern != a.findKey.pattern || key.options != a.findKey.options {
+			a.findCompiled, a.findErr = find.Compile(key.pattern, key.options)
+		}
+		a.findKey = key
+		a.marksProjection = nil
+		a.refreshMatches(key)
+	}
+	a.snapshot.Marks = a.findMatches
+	a.snapshot.CurrentMark = text.Span{}
+	if len(a.findMatches) > 0 {
+		sel := a.doc.Selection()
+		if i := find.Index(a.findMatches, a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)); i >= 0 {
+			a.snapshot.CurrentMark = a.findMatches[i]
 		}
 	}
+}
 
-	a.snapshot.Marks = a.findMatches
-	sel := a.doc.Selection()
-	cur := find.Index(a.findMatches, a.doc.ByteOffset(sel.Start), a.doc.ByteOffset(sel.End)) + 1
-	total := len(a.findMatches)
-	if cur > 0 && cur <= len(a.findMatches) {
-		a.snapshot.CurrentMark = a.findMatches[cur-1]
-	} else {
-		a.snapshot.CurrentMark = text.Span{}
+func (a *App) refreshMatches(key findCacheKey) {
+	a.findMatches = a.findMatches[:0]
+	a.findTruncated = false
+	if a.findErr != nil || a.findCompiled == nil || a.findCompiled.Empty() {
+		return
 	}
-	_ = total
+	if key.block >= 0 {
+		b := key.index.Blocks[key.block]
+		if b.ContentStart >= b.ContentEnd || b.ContentEnd > len(key.value) {
+			return
+		}
+		a.findMatches, a.findTruncated = a.findCompiled.Matches(a.findMatches, key.value[b.ContentStart:b.ContentEnd], 0)
+		for i := range a.findMatches {
+			a.findMatches[i].Start += b.ContentStart
+			a.findMatches[i].End += b.ContentStart
+		}
+		return
+	}
+	raw, truncated := a.findCompiled.Matches(a.findMatches, key.value, 0)
+	a.findTruncated = truncated
+	a.findMatches = raw[:0]
+	for _, m := range raw {
+		if !a.overlapsDelimiterLine(m.Start, m.End) {
+			a.findMatches = append(a.findMatches, m)
+		}
+	}
 }
 
 func (a *App) overlapsDelimiterLine(startB, endB int) bool {
 	if a.index == nil {
 		return false
 	}
-	for _, b := range a.index.Blocks {
-		if !b.HasDelimiter {
-			continue
-		}
-		if startB < b.DelimiterEnd && endB > b.DelimiterStart {
-			return true
-		}
-		if b.DelimiterStart > endB {
-			break
-		}
-	}
-	return false
+	// 仅首块可能没有分隔符。按结束位置查找首个可能相交的分隔符。
+	blocks := a.index.Blocks
+	i := sort.Search(len(blocks), func(i int) bool {
+		return blocks[i].HasDelimiter && blocks[i].DelimiterEnd > startB
+	})
+	return i < len(blocks) && blocks[i].DelimiterStart < endB
 }
 
 // View 声明 znote 的完整原生界面布局：
@@ -2895,7 +2936,7 @@ func (a *App) renderTitleTabBar() {
 		leftPad := float32(6)
 		if !a.showSidebar {
 			if leading > 0 {
-				leftPad = leading
+				leftPad = leading + 12
 			} else {
 				leftPad = 8
 			}

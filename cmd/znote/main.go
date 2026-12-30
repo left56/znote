@@ -268,20 +268,21 @@ func main() {
 		a.SyncSystemAppearance()
 		a.ApplyNativeAppearance()
 		cfg := app.Config{
-			Title:          "znote",
-			Class:          "znote",
-			Icon:           winIcon,
-			WindowMode:     app.WindowCustomTitlebar,
-			TitlebarHeight: 36,
-			Width:          1120,
-			Height:         720,
-			MinWidth:       760,
-			MinHeight:      480,
-			Invalidator:    invalidator,
-			OnKey:          a.OnGlobalKey,
-			OnShortcut:     a.OnShortcut,
-			OnActivate:     func() { windowActive.Store(true) },
-			OnDeactivate:   func() gfx.EventResult { windowActive.Store(false); return gfx.EventResult{} },
+			Title:             "znote",
+			Class:             "znote",
+			Icon:              winIcon,
+			WindowMode:        app.WindowCustomTitlebar,
+			TitlebarHeight:    36,
+			WindowBorderColor: func() app.Color { return app.Color{} },
+			Width:             1120,
+			Height:            720,
+			MinWidth:          760,
+			MinHeight:         480,
+			Invalidator:       invalidator,
+			OnKey:             a.OnGlobalKey,
+			OnShortcut:        a.OnShortcut,
+			OnActivate:        func() { windowActive.Store(true) },
+			OnDeactivate:      func() gfx.EventResult { windowActive.Store(false); return gfx.EventResult{} },
 			OnFileDrop: func(event gfx.FileDropEvent) gfx.EventResult {
 				if a.OnFileDrop(event) {
 					return gfx.EventResult{Handled: true, Repaint: true}

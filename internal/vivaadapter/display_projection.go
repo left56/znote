@@ -146,8 +146,27 @@ func (p *displayProjection) matchesLayout(opts projLayoutOpts) bool {
 		p.ResizeWidth == opts.resizeWidth
 }
 
+// 插入或删除块后，未变化的块可能仍在原位置，也可能相对文末的位置不变。
+func (prev *displayProjection) unchangedBlock(i, count int, lang, raw string) *displayBlock {
+	if prev != nil {
+		for _, j := range [...]int{i, i + len(prev.Blocks) - count} {
+			if j < 0 || j >= len(prev.Blocks) {
+				continue
+			}
+			old := &prev.Blocks[j]
+			if old.Language == lang && prev.SourceText[old.DocStart:old.DocEnd] == raw {
+				return old
+			}
+			if count == len(prev.Blocks) {
+				break
+			}
+		}
+	}
+	return nil
+}
+
 // buildDisplayProjection 基于当前文档、块索引与布局参数构建无分隔符空行且支持原子内联图片的显示投影。
-func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, opts projLayoutOpts) *displayProjection {
+func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, opts projLayoutOpts, prev *displayProjection) *displayProjection {
 	if opts.cellWidth <= 0 {
 		opts.cellWidth = 8.4
 	}
@@ -157,11 +176,11 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 	if opts.maxContentW <= 0 {
 		opts.maxContentW = 860
 	}
-	src := ""
-	if doc != nil {
-		src = doc.String()
-	}
 	if idx == nil || len(idx.Blocks) == 0 {
+		src := ""
+		if doc != nil {
+			src = doc.String()
+		}
 		totalRunes := utf8.RuneCountInString(src)
 		lineStarts := buildDispLineStarts(src)
 		logical := make([]int, len(lineStarts))
@@ -216,10 +235,13 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 	}
 
 	var b strings.Builder
-	b.Grow(len(idx.Text))
+	if len(idx.Blocks) > 1 {
+		b.Grow(len(idx.Text))
+	}
+	var singleText string
 	blocks := make([]displayBlock, 0, len(idx.Blocks))
-	segs := make([]projSeg, 0, len(idx.Blocks)*2)
-	realSegs := make([]projSeg, 0, len(idx.Blocks)*2)
+	segs := make([]projSeg, 0, len(idx.Blocks))
+	lineStarts := make([]int, 0, len(idx.LineStarts))
 	var images []inlineImageSpan
 	var reps []components.CodeRepresentation
 	var repCols map[rune]int
@@ -233,17 +255,10 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 
 	appendSeg := func(s projSeg) {
 		segs = append(segs, s)
-		if s.Kind != segSpacer {
-			realSegs = append(realSegs, s)
-		}
 	}
 
-	docRuneAt := func(byteOff int) int {
-		if doc != nil {
-			return doc.RuneIndex(byteOff)
-		}
-		return utf8.RuneCountInString(idx.Text[:clampInt(byteOff, 0, len(idx.Text))])
-	}
+	// 块按文档顺序排列，累计正文与块间分隔符的 rune 数。
+	prevEnd, prevEndRune := 0, 0
 
 	for i, blk := range idx.Blocks {
 		if i > 0 {
@@ -255,8 +270,18 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 		cs := clampInt(blk.ContentStart, 0, len(idx.Text))
 		ce := clampInt(blk.ContentEnd, cs, len(idx.Text))
 		raw := idx.Text[cs:ce]
-		docStartRune := docRuneAt(cs)
-		docEndRune := docRuneAt(ce)
+		docStartRune := prevEndRune + utf8.RuneCountInString(idx.Text[prevEnd:cs])
+		old := prev.unchangedBlock(i, len(idx.Blocks), blk.Language, raw)
+		var docEndRune int
+		switch {
+		case old != nil:
+			docEndRune = docStartRune + old.DocEndRune - old.DocStartRune
+		case ce == len(idx.Text) && doc != nil && doc.String() == idx.Text:
+			docEndRune = doc.RuneCount()
+		default:
+			docEndRune = docStartRune + utf8.RuneCountInString(raw)
+		}
+		prevEnd, prevEndRune = ce, docEndRune
 		blkDispStart := dispByte
 		blkDispRuneStart := dispRune
 		blkDispLineStart := dispLine
@@ -267,33 +292,28 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 			if lineSpan < 0 {
 				lineSpan = strings.Count(raw, "\n")
 			}
-			b.WriteString(raw)
-			if len(raw) > 0 {
-				appendSeg(projSeg{
-					Kind:          segText,
-					DocStart:      cs,
-					DocEnd:        ce,
-					DocStartRune:  docStartRune,
-					DocEndRune:    docEndRune,
-					DispStart:     dispByte,
-					DispEnd:       dispByte + len(raw),
-					DispStartRune: dispRune,
-					DispEndRune:   dispRune + rawRunes,
-				})
+			if len(idx.Blocks) == 1 {
+				singleText = raw
 			} else {
-				appendSeg(projSeg{
-					Kind:          segText,
-					DocStart:      cs,
-					DocEnd:        ce,
-					DocStartRune:  docStartRune,
-					DocEndRune:    docEndRune,
-					DispStart:     dispByte,
-					DispEnd:       dispByte,
-					DispStartRune: dispRune,
-					DispEndRune:   dispRune,
-				})
+				b.WriteString(raw)
 			}
+			appendSeg(projSeg{
+				Kind:          segText,
+				DocStart:      cs,
+				DocEnd:        ce,
+				DocStartRune:  docStartRune,
+				DocEndRune:    docEndRune,
+				DispStart:     dispByte,
+				DispEnd:       dispByte + len(raw),
+				DispStartRune: dispRune,
+				DispEndRune:   dispRune + rawRunes,
+			})
 			for li := 0; li <= lineSpan; li++ {
+				start := dispByte
+				if li > 0 {
+					start += idx.LineStarts[blk.ContentStartLine+li] - cs
+				}
+				lineStarts = append(lineStarts, start)
 				dispLineLogical = append(dispLineLogical, li+1)
 				dispLineDocLine = append(dispLineDocLine, blk.ContentStartLine+li)
 			}
@@ -325,6 +345,7 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 					dispRune++
 					dispLine++
 				}
+				lineStarts = append(lineStarts, dispByte)
 				docLine := blk.ContentStartLine + li
 				dispLineLogical = append(dispLineLogical, li+1)
 				dispLineDocLine = append(dispLineDocLine, docLine)
@@ -526,6 +547,7 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 						dispRune++
 						dispLine++
 						spacerLines[dispLine] = true
+						lineStarts = append(lineStarts, dispByte)
 						dispLineLogical = append(dispLineLogical, 0)
 						dispLineDocLine = append(dispLineDocLine, docLine)
 					}
@@ -535,7 +557,11 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 
 		effLang := blk.Language
 		if effLang == blockengine.LangAuto {
-			effLang = langservice.Detect(raw)
+			if old != nil && old.EffectiveLanguage != "" {
+				effLang = old.EffectiveLanguage
+			} else {
+				effLang = langservice.Detect(raw)
+			}
 		}
 		blocks = append(blocks, displayBlock{
 			Index:             i,
@@ -557,10 +583,23 @@ func buildDisplayProjection(doc *text.Editor, idx *blockengine.DocumentIndex, op
 	}
 
 	dispText := b.String()
+	if singleText != "" {
+		dispText = singleText
+	}
+	// 无占位行时两个映射完全相同，直接共享只读切片。
+	realSegs := segs
+	if len(spacerLines) > 0 {
+		realSegs = make([]projSeg, 0, len(segs)-len(spacerLines))
+		for _, seg := range segs {
+			if seg.Kind != segSpacer {
+				realSegs = append(realSegs, seg)
+			}
+		}
+	}
 	return &displayProjection{
-		SourceText:       src,
+		SourceText:       idx.Text,
 		Text:             dispText,
-		LineStarts:       buildDispLineStarts(dispText),
+		LineStarts:       lineStarts,
 		Blocks:           blocks,
 		TotalRunes:       dispRune,
 		Segs:             segs,
@@ -876,11 +915,10 @@ func (a *App) ensureProjection() *displayProjection {
 	if a.index == nil || a.index.Text != val {
 		a.index = blockengine.Parse(val, a.index)
 		a.lastText = val
-		a.proj = nil
 	}
 	opts := a.currentProjLayoutOpts()
 	if a.proj == nil || a.proj.SourceText != val || !a.proj.matchesLayout(opts) {
-		a.proj = buildDisplayProjection(a.doc, a.index, opts)
+		a.proj = buildDisplayProjection(a.doc, a.index, opts, a.proj)
 	}
 	return a.proj
 }

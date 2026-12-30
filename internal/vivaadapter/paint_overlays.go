@@ -3,15 +3,20 @@ package vivaadapter
 import (
 	"fmt"
 	"math"
+	"sort"
 	"time"
 	"unicode/utf8"
 
 	"github.com/left56/znote/internal/blockengine"
-	"github.com/left56/znote/internal/editorcore"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
 )
+
+// 显示块按行号有序，滚动时只访问与视口相交的部分。
+func (p *displayProjection) firstVisibleBlock(line int) int {
+	return sort.Search(len(p.Blocks), func(i int) bool { return p.Blocks[i].DispEndLine >= line })
+}
 
 // paintBlockBackgrounds 按块奇偶绘制干净的纯实色邻近块背景（基于无空行显示投影，无激活/非激活明暗遮罩）。
 func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeEditorSnapshot) {
@@ -52,9 +57,10 @@ func (a *App) paintBlockBackgrounds(d *ui.DrawContext, snapshot components.CodeE
 	canvas.Clip(gfx.Rect{X: bounds.X, Y: bounds.Y, Width: fillW, Height: bounds.Height})
 	defer canvas.Unclip()
 
-	for i, pb := range proj.Blocks {
-		if pb.DispEndLine < firstVisLine || pb.DispStartLine > lastVisLine {
-			continue
+	for i := proj.firstVisibleBlock(firstVisLine); i < len(proj.Blocks); i++ {
+		pb := proj.Blocks[i]
+		if pb.DispStartLine > lastVisLine {
+			break
 		}
 		visStart := max(pb.DispStartLine, firstVisLine)
 		if visStart < 0 || visStart >= len(proj.LineStarts) {
@@ -149,7 +155,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	rightEdge := bounds.X + bounds.Width - barWidth - 12
 
 	firstVisLine, lastVisLine := a.code.VisibleLines()
-	caretLine := editorcore.PositionAt(proj.Text, snapshot.Caret).Line
+	caretLine := lineAtOffset(proj.LineStarts, snapshot.Caret)
 	lineTopY := func(dispLine int) (float32, bool) {
 		if dispLine < 0 || dispLine >= len(proj.LineStarts) {
 			return 0, false
@@ -198,7 +204,7 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		}
 		cells := proj.displayCellsUpTo(dispLine, lineEndB, tabWidth)
 		if segStartB > lineStartB {
-			cells = proj.displayCellsUpTo(dispLine, lineEndB, tabWidth) - proj.displayCellsUpTo(dispLine, segStartB, tabWidth)
+			cells -= proj.displayCellsUpTo(dispLine, segStartB, tabWidth)
 		}
 		return textOriginX + float32(cells)*cellWidth, yRow, true
 	}
@@ -226,9 +232,10 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 	numFontSize := max(11, size*0.88)
 	now := time.Now()
 
-	for i, pb := range proj.Blocks {
-		if pb.DispEndLine < firstVisLine || pb.DispStartLine > lastVisLine {
-			continue
+	for i := proj.firstVisibleBlock(firstVisLine); i < len(proj.Blocks); i++ {
+		pb := proj.Blocks[i]
+		if pb.DispStartLine > lastVisLine {
+			break
 		}
 		effLang := pb.EffectiveLanguage
 		if effLang == "" {
@@ -304,7 +311,9 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 			b := a.index.Blocks[pb.Index]
 			if b.ContentStart < b.ContentEnd {
 				results := a.evalMathBlock(b)
-				for _, res := range results {
+				// EvaluateBlock 为每一行保留一项，包括空行和注释。
+				for j := visStart - pb.DispStartLine; j < len(results) && j <= visEnd-pb.DispStartLine; j++ {
+					res := results[j]
 					if !res.HasValue {
 						continue
 					}
@@ -374,9 +383,13 @@ func (a *App) paintBlockOverlays(d *ui.DrawContext, snapshot components.CodeEdit
 		if a.imgCache == nil {
 			a.imgCache = newImageBitmapCache()
 		}
-		for _, img := range proj.Images {
-			if img.DispLine+img.SpacerRows < firstVisLine || img.DispLine > lastVisLine {
-				continue
+		firstImage := sort.Search(len(proj.Images), func(i int) bool {
+			img := &proj.Images[i]
+			return img.DispLine+img.SpacerRows >= firstVisLine
+		})
+		for _, img := range proj.Images[firstImage:] {
+			if img.DispLine > lastVisLine {
+				break
 			}
 			yRow, okY := lineTopY(img.DispLine)
 			if !okY {

@@ -12,7 +12,7 @@ import (
 	"github.com/vivaui/viva/ui/desktop"
 )
 
-func openTestSession(t *testing.T, opts Options) (*App, *headless.Session) {
+func openTestSession(t testing.TB, opts Options) (*App, *headless.Session) {
 	t.Helper()
 	a, err := NewApp(opts)
 	if err != nil {

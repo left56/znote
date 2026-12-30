@@ -877,7 +877,7 @@ func (a *App) onEditorKey(event gfx.KeyEvent) gfx.EventResult {
 	dispTo := a.code.Move(proj.Text, dispCaret, move)
 	if move == components.TextareaMoveUp || move == components.TextareaMoveDown {
 		for guard := 0; guard < 40 && len(proj.SpacerLines) > 0; guard++ {
-			dl := editorcore.PositionAt(proj.Text, dispTo).Line
+			dl := lineAtOffset(proj.LineStarts, dispTo)
 			if !proj.SpacerLines[dl] {
 				break
 			}
@@ -905,13 +905,26 @@ func (a *App) snapOffsetOffDelimiter(byteOffset int, preferDir int) int {
 		return byteOffset
 	}
 	val := a.doc.String()
-	pos := editorcore.PositionAt(val, byteOffset)
-	b, isDelim := a.index.IsDelimiterLine(pos.Line)
+	var line int
+	if a.index.Text == val {
+		line = lineAtOffset(a.index.LineStarts, byteOffset)
+	} else {
+		// 撤销与重做可能先更新文档，稍后才同步块索引。
+		line = editorcore.PositionAt(val, byteOffset).Line
+	}
+	b, isDelim := a.index.IsDelimiterLine(line)
 	if !isDelim || b == nil {
 		return byteOffset
 	}
-	if preferDir < 0 && pos.Line > 0 {
-		_, prevEnd := editorcore.LineByteRange(val, pos.Line-1)
+	if preferDir < 0 && line > 0 {
+		if a.index.Text == val {
+			end := a.index.LineStarts[line] - 1
+			if end > 0 && val[end-1] == '\r' {
+				end--
+			}
+			return end
+		}
+		_, prevEnd := editorcore.LineByteRange(val, line-1)
 		return prevEnd
 	}
 	if b.ContentStart <= len(val) {

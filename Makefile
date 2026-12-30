@@ -45,7 +45,7 @@ TEST_RUN_FLAGS := --data-dir $(if $(DATA_DIR),$(DATA_DIR),.znote-data) --theme $
 
 .PHONY: help \
 	build build-test build-screenshot build-all \
-	package-test release-bin release-app release release-all release-upload-mac release-upload-all \
+	package-test release-bin release-app release release-mac release-all release-upload-mac release-upload-all \
 	run run-test run-release open-app \
 	test test-short test-race cover screenshots \
 	fmt vet check clean clean-data
@@ -203,7 +203,65 @@ release: release-bin release-app ## 打包 Release 版（macOS 生成 .dmg，其
 	cd $(DIST_DIR) && shasum -a 256 $(RELEASE_ARCHIVE) > SHA256SUMS-$(GOOS)-$(GOARCH).txt
 	@ls -lh $(DIST_DIR)/$(APP_NAME) $(DIST_DIR)/$(RELEASE_ARCHIVE) $(DIST_DIR)/SHA256SUMS $(DIST_DIR)/SHA256SUMS-$(GOOS)-$(GOARCH).txt
 
-release-upload-mac: release ## 在本地打包 macOS Release 并上传到 GitHub Release（配合 CI 的 Linux/Windows 包）
+release-mac: ## 在本地打包 macOS 双架构 Release（darwin/arm64 + darwin/amd64 .dmg 与 SHA256SUMS-darwin.txt）
+	@if [ "$(GOOS)" != "darwin" ]; then \
+		echo "错误: release-mac 仅支持在 macOS 上执行"; \
+		exit 1; \
+	fi
+	@rm -rf $(DIST_DIR)/.stage-mac $(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-*.dmg $(DIST_DIR)/SHA256SUMS-darwin.txt
+	@mkdir -p $(DIST_DIR)/.stage-mac
+	@for arch in arm64 amd64; do \
+		echo "==> Building darwin/$$arch..."; \
+		stage="$(DIST_DIR)/.stage-mac/darwin-$$arch"; \
+		mkdir -p "$$stage/$(APP_NAME).app/Contents/MacOS" "$$stage/$(APP_NAME).app/Contents/Resources"; \
+		CGO_ENABLED=1 GOOS=darwin GOARCH="$$arch" $(GO) build $(RELEASE_BUILD_FLAGS) -o "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)" ./cmd/znote; \
+		chmod +x "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)"; \
+		cp assets/icon/AppIcon.icns "$$stage/$(APP_NAME).app/Contents/Resources/AppIcon.icns"; \
+		cp internal/fonts/assets/LICENSE.txt "$$stage/$(APP_NAME).app/Contents/Resources/LICENSE-MapleMono.txt"; \
+		printf '%s\n' \
+			'<?xml version="1.0" encoding="UTF-8"?>' \
+			'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+			'<plist version="1.0">' \
+			'<dict>' \
+			'	<key>CFBundleDevelopmentRegion</key>' \
+			'	<string>zh_CN</string>' \
+			'	<key>CFBundleDisplayName</key>' \
+			'	<string>znote</string>' \
+			'	<key>CFBundleExecutable</key>' \
+			'	<string>$(APP_NAME)</string>' \
+			'	<key>CFBundleIconFile</key>' \
+			'	<string>AppIcon</string>' \
+			'	<key>CFBundleIdentifier</key>' \
+			'	<string>com.left56.znote</string>' \
+			'	<key>CFBundleInfoDictionaryVersion</key>' \
+			'	<string>6.0</string>' \
+			'	<key>CFBundleName</key>' \
+			'	<string>znote</string>' \
+			'	<key>CFBundlePackageType</key>' \
+			'	<string>APPL</string>' \
+			'	<key>CFBundleShortVersionString</key>' \
+			'	<string>$(PLIST_VERSION)</string>' \
+			'	<key>CFBundleVersion</key>' \
+			'	<string>$(PLIST_VERSION)</string>' \
+			'	<key>LSMinimumSystemVersion</key>' \
+			'	<string>12.0</string>' \
+			'	<key>NSHighResolutionCapable</key>' \
+			'	<true/>' \
+			'	<key>NSSupportsAutomaticGraphicsSwitching</key>' \
+			'	<true/>' \
+			'</dict>' \
+			'</plist>' > "$$stage/$(APP_NAME).app/Contents/Info.plist"; \
+		if command -v codesign >/dev/null 2>&1; then \
+			codesign --force --sign - "$$stage/$(APP_NAME).app" 2>/dev/null || echo "警告: ad-hoc codesign 未成功，跳过签名"; \
+		fi; \
+		ln -s /Applications "$$stage/Applications"; \
+		hdiutil create -volname "$(APP_NAME)" -srcfolder "$$stage" -ov -format UDZO "$(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-$$arch.dmg"; \
+	done
+	@rm -rf $(DIST_DIR)/.stage-mac
+	@cd $(DIST_DIR) && shasum -a 256 $(APP_NAME)-$(VERSION)-darwin-arm64.dmg $(APP_NAME)-$(VERSION)-darwin-amd64.dmg > SHA256SUMS-darwin.txt
+	@ls -lh $(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-arm64.dmg $(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-amd64.dmg $(DIST_DIR)/SHA256SUMS-darwin.txt
+
+release-upload-mac: release-mac ## 在本地打包 macOS 双架构 Release 并上传到 GitHub Release（配合 CI 的 Linux/Windows 包）
 	@if [ "$(GOOS)" != "darwin" ]; then \
 		echo "错误: release-upload-mac 仅支持在 macOS 上执行"; \
 		exit 1; \
@@ -218,10 +276,16 @@ release-upload-mac: release ## 在本地打包 macOS Release 并上传到 GitHub
 	fi
 	@if gh release view "$(VERSION)" >/dev/null 2>&1; then \
 		echo "向已有 Release $(VERSION) 上传 macOS 构建产物..."; \
-		gh release upload "$(VERSION)" "$(DIST_DIR)/$(RELEASE_ARCHIVE)" "$(DIST_DIR)/SHA256SUMS-$(GOOS)-$(GOARCH).txt" --clobber; \
+		gh release upload "$(VERSION)" \
+			"$(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-arm64.dmg" \
+			"$(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-amd64.dmg" \
+			"$(DIST_DIR)/SHA256SUMS-darwin.txt" --clobber; \
 	else \
 		echo "创建草稿 Release $(VERSION) 并上传 macOS 构建产物..."; \
-		gh release create "$(VERSION)" "$(DIST_DIR)/$(RELEASE_ARCHIVE)" "$(DIST_DIR)/SHA256SUMS-$(GOOS)-$(GOARCH).txt" \
+		gh release create "$(VERSION)" \
+			"$(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-arm64.dmg" \
+			"$(DIST_DIR)/$(APP_NAME)-$(VERSION)-darwin-amd64.dmg" \
+			"$(DIST_DIR)/SHA256SUMS-darwin.txt" \
 			--draft --title "$(VERSION)" --generate-notes; \
 	fi
 	@if [ "$(PUBLISH)" = "1" ]; then \
