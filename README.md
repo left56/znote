@@ -32,6 +32,29 @@
 
 ---
 
+## 安装说明
+
+从 GitHub Releases 下载对应平台的安装包（提供 `darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64` 与 `windows/amd64`、`windows/arm64`）：
+
+### macOS
+
+1. 下载 `znote-<version>-darwin-arm64.tar.gz`（Apple Silicon）或 `znote-<version>-darwin-amd64.tar.gz`（Intel）并解压。
+2. 将解压后的 **`znote.app`**（全小写，无首字母大写）拖入 `/Applications/` 目录。
+3. 由于安装包当前仅使用 ad-hoc 本地签名、未经过 Apple Developer ID 公证，首次安装后需在终端执行以下命令清除 macOS 隔离属性（否则可能提示“已损坏，无法打开”或“无法验证开发者”）：
+
+```bash
+sudo xattr -cr /Applications/znote.app
+```
+
+> 完成后即可正常从「应用程序」或聚焦搜索启动 `znote`。
+
+### Linux / Windows
+
+- **Linux**：解压 `znote-<version>-linux-<arch>.tar.gz` 后直接运行其中的 `./znote`。
+- **Windows**：解压 `znote-<version>-windows-<arch>.zip` 后双击运行其中的 `znote.exe`。
+
+---
+
 ## 核心功能说明
 
 - **单文档多语言块（42 种语言）**

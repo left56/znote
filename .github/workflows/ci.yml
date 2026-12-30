@@ -116,6 +116,11 @@ jobs:
           mkdir -p "$pkg_dir"
 
           go build -trimpath -ldflags="$LDFLAGS" -o "$pkg_dir/$BINARY" ./cmd/znote
+          if [ "$GOOS" = "linux" ]; then
+            cp assets/icon/znote.png "$pkg_dir/znote.png"
+          else
+            cp assets/icon/znote.ico "$pkg_dir/znote.ico"
+          fi
           cp README.md "$pkg_dir/README.md"
           cp internal/fonts/assets/LICENSE.txt "$pkg_dir/LICENSE-MapleMono.txt"
 

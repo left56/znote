@@ -85,9 +85,10 @@ package-test: build-test ## 打包测试版（含 macOS .app、tar.gz 与 SHA256
 	cp $(BIN_DIR)/$(APP_NAME)-test $(DIST_DIR)/$(APP_NAME)-test
 	@if [ "$(GOOS)" = "darwin" ]; then \
 		rm -rf $(TEST_APP); \
-		mkdir -p $(TEST_APP)/Contents/MacOS; \
+		mkdir -p $(TEST_APP)/Contents/MacOS $(TEST_APP)/Contents/Resources; \
 		cp $(BIN_DIR)/$(APP_NAME)-test $(TEST_APP)/Contents/MacOS/$(APP_NAME)-test; \
 		chmod +x $(TEST_APP)/Contents/MacOS/$(APP_NAME)-test; \
+		cp assets/icon/AppIcon.icns $(TEST_APP)/Contents/Resources/AppIcon.icns; \
 		printf '%s\n' \
 			'<?xml version="1.0" encoding="UTF-8"?>' \
 			'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -99,6 +100,8 @@ package-test: build-test ## 打包测试版（含 macOS .app、tar.gz 与 SHA256
 			'	<string>znote (Test)</string>' \
 			'	<key>CFBundleExecutable</key>' \
 			'	<string>$(APP_NAME)-test</string>' \
+			'	<key>CFBundleIconFile</key>' \
+			'	<string>AppIcon</string>' \
 			'	<key>CFBundleIdentifier</key>' \
 			'	<string>com.left56.znote.test</string>' \
 			'	<key>CFBundleInfoDictionaryVersion</key>' \
@@ -138,9 +141,10 @@ release-app: release-bin ## 生成 macOS Release 应用包 (dist/znote.app)
 		echo "当前目标平台为 $(GOOS)，跳过 .app 应用包构建"; \
 	else \
 		rm -rf $(RELEASE_APP); \
-		mkdir -p $(RELEASE_APP)/Contents/MacOS; \
+		mkdir -p $(RELEASE_APP)/Contents/MacOS $(RELEASE_APP)/Contents/Resources; \
 		cp $(DIST_DIR)/$(APP_NAME) $(RELEASE_APP)/Contents/MacOS/$(APP_NAME); \
 		chmod +x $(RELEASE_APP)/Contents/MacOS/$(APP_NAME); \
+		cp assets/icon/AppIcon.icns $(RELEASE_APP)/Contents/Resources/AppIcon.icns; \
 		printf '%s\n' \
 			'<?xml version="1.0" encoding="UTF-8"?>' \
 			'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -152,6 +156,8 @@ release-app: release-bin ## 生成 macOS Release 应用包 (dist/znote.app)
 			'	<string>znote</string>' \
 			'	<key>CFBundleExecutable</key>' \
 			'	<string>$(APP_NAME)</string>' \
+			'	<key>CFBundleIconFile</key>' \
+			'	<string>AppIcon</string>' \
 			'	<key>CFBundleIdentifier</key>' \
 			'	<string>com.left56.znote</string>' \
 			'	<key>CFBundleInfoDictionaryVersion</key>' \
@@ -220,10 +226,11 @@ release-all: ## 本地打包全部 6 平台 Release（macOS arm64/amd64 + Linux 
 		for arch in arm64 amd64; do \
 			echo "==> Building darwin/$$arch..."; \
 			stage="$(DIST_DIR)/.stage/darwin-$$arch"; \
-			mkdir -p "$$stage/$(APP_NAME).app/Contents/MacOS"; \
+			mkdir -p "$$stage/$(APP_NAME).app/Contents/MacOS" "$$stage/$(APP_NAME).app/Contents/Resources"; \
 			CGO_ENABLED=1 GOOS=darwin GOARCH="$$arch" $(GO) build $(RELEASE_BUILD_FLAGS) -o "$$stage/$(APP_NAME)" ./cmd/znote; \
 			cp "$$stage/$(APP_NAME)" "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)"; \
 			chmod +x "$$stage/$(APP_NAME).app/Contents/MacOS/$(APP_NAME)"; \
+			cp assets/icon/AppIcon.icns "$$stage/$(APP_NAME).app/Contents/Resources/AppIcon.icns"; \
 			printf '%s\n' \
 				'<?xml version="1.0" encoding="UTF-8"?>' \
 				'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -235,6 +242,8 @@ release-all: ## 本地打包全部 6 平台 Release（macOS arm64/amd64 + Linux 
 				'	<string>znote</string>' \
 				'	<key>CFBundleExecutable</key>' \
 				'	<string>$(APP_NAME)</string>' \
+				'	<key>CFBundleIconFile</key>' \
+				'	<string>AppIcon</string>' \
 				'	<key>CFBundleIdentifier</key>' \
 				'	<string>com.left56.znote</string>' \
 				'	<key>CFBundleInfoDictionaryVersion</key>' \
@@ -271,6 +280,7 @@ release-all: ## 本地打包全部 6 平台 Release（macOS arm64/amd64 + Linux 
 		stage="$(DIST_DIR)/.stage/$$stem"; \
 		mkdir -p "$$stage"; \
 		CGO_ENABLED=0 GOOS=linux GOARCH="$$arch" $(GO) build $(RELEASE_BUILD_FLAGS) -o "$$stage/$(APP_NAME)" ./cmd/znote; \
+		cp assets/icon/znote.png "$$stage/znote.png"; \
 		cp README.md "$$stage/README.md"; \
 		cp internal/fonts/assets/LICENSE.txt "$$stage/LICENSE-MapleMono.txt"; \
 		tar -czf "$(DIST_DIR)/$$stem.tar.gz" -C "$(DIST_DIR)/.stage" "$$stem"; \
@@ -281,6 +291,7 @@ release-all: ## 本地打包全部 6 平台 Release（macOS arm64/amd64 + Linux 
 		stage="$(DIST_DIR)/.stage/$$stem"; \
 		mkdir -p "$$stage"; \
 		CGO_ENABLED=0 GOOS=windows GOARCH="$$arch" $(GO) build -trimpath -ldflags="-s -w -H=windowsgui" -o "$$stage/$(APP_NAME).exe" ./cmd/znote; \
+		cp assets/icon/znote.ico "$$stage/znote.ico"; \
 		cp README.md "$$stage/README.md"; \
 		cp internal/fonts/assets/LICENSE.txt "$$stage/LICENSE-MapleMono.txt"; \
 		(cd "$(DIST_DIR)/.stage" && zip -qr "../$$stem.zip" "$$stem"); \

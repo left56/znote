@@ -2,6 +2,7 @@
 package main
 
 import (
+	_ "embed"
 	"flag"
 	"log"
 	"os"
@@ -13,10 +14,14 @@ import (
 	"github.com/left56/znote/internal/persistence"
 	"github.com/left56/znote/internal/vivaadapter"
 	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/app/iconpng"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
 	"github.com/vivaui/viva/ui/desktop"
 )
+
+//go:embed appicon.png
+var appIconPNG []byte
 
 func init() {
 	// macOS AppKit 要求 GUI 事件循环与窗口操作固定在主线程。
@@ -253,6 +258,10 @@ func main() {
 	var windowActive atomic.Bool
 	var host *desktopHost
 	invalidator := new(app.Invalidator)
+	winIcon, iconErr := iconpng.DecodeFit(appIconPNG, 512)
+	if iconErr != nil {
+		log.Printf("解码应用图标失败: %v", iconErr)
+	}
 
 	err = app.RunApplication(func(application *app.Application) error {
 		// 此时已在 macOS 主线程上，先同步系统真实外观再创建窗口，避免首帧闪烁。
@@ -260,6 +269,8 @@ func main() {
 		a.ApplyNativeAppearance()
 		cfg := app.Config{
 			Title:          "znote",
+			Class:          "znote",
+			Icon:           winIcon,
 			WindowMode:     app.WindowCustomTitlebar,
 			TitlebarHeight: 36,
 			Width:          1120,
