@@ -1,0 +1,205 @@
+name: Release (Linux & Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0); defaults to current ref name"
+        required: false
+        type: string
+      draft:
+        description: "Keep release as draft until local macOS package is uploaded"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet and tests
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            binary: znote
+            ldflags: -s -w
+            ext: tar.gz
+          - goos: linux
+            goarch: arm64
+            binary: znote
+            ldflags: -s -w
+            ext: tar.gz
+          - goos: windows
+            goarch: amd64
+            binary: znote.exe
+            ldflags: -s -w -H=windowsgui
+            ext: zip
+          - goos: windows
+            goarch: arm64
+            binary: znote.exe
+            ldflags: -s -w -H=windowsgui
+            ext: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [ -z "$tag" ]; then
+            echo "Release tag is empty" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package release archive
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          BINARY: ${{ matrix.binary }}
+          LDFLAGS: ${{ matrix.ldflags }}
+          EXT: ${{ matrix.ext }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          stem="znote-${TAG_NAME}-${GOOS}-${GOARCH}"
+          pkg_dir="dist/$stem"
+          archive="${stem}.${EXT}"
+          mkdir -p "$pkg_dir"
+
+          go build -trimpath -ldflags="$LDFLAGS" -o "$pkg_dir/$BINARY" ./cmd/znote
+          cp README.md "$pkg_dir/README.md"
+          cp internal/fonts/assets/LICENSE.txt "$pkg_dir/LICENSE-MapleMono.txt"
+
+          if [ "$EXT" = "tar.gz" ]; then
+            tar -czf "dist/$archive" -C dist "$stem"
+          else
+            (cd dist && zip -qr "$archive" "$stem")
+          fi
+
+          (cd dist && sha256sum "$archive" > "SHA256SUMS-${GOOS}-${GOARCH}.txt")
+          ls -lh "dist/$archive" "dist/SHA256SUMS-${GOOS}-${GOARCH}.txt"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          retention-days: 14
+          path: |
+            dist/znote-${{ steps.meta.outputs.tag }}-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.ext }}
+            dist/SHA256SUMS-${{ matrix.goos }}-${{ matrix.goarch }}.txt
+
+  release:
+    name: Upload to GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Merge checksums and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [ -z "$tag" ]; then
+            echo "Release tag is empty" >&2
+            exit 1
+          fi
+
+          # 合并为独立文件名，避免与本地上传的 macOS 校验文件 SHA256SUMS-darwin-<arch>.txt 冲突。
+          cat release-assets/SHA256SUMS-linux-amd64.txt \
+              release-assets/SHA256SUMS-linux-arm64.txt \
+              release-assets/SHA256SUMS-windows-amd64.txt \
+              release-assets/SHA256SUMS-windows-arm64.txt \
+              > release-assets/SHA256SUMS-linux-windows.txt
+          rm -f release-assets/SHA256SUMS-linux-amd64.txt \
+                release-assets/SHA256SUMS-linux-arm64.txt \
+                release-assets/SHA256SUMS-windows-amd64.txt \
+                release-assets/SHA256SUMS-windows-arm64.txt
+          ls -lh release-assets/
+
+          files=(
+            "release-assets/znote-${tag}-linux-amd64.tar.gz"
+            "release-assets/znote-${tag}-linux-arm64.tar.gz"
+            "release-assets/znote-${tag}-windows-amd64.zip"
+            "release-assets/znote-${tag}-windows-arm64.zip"
+            "release-assets/SHA256SUMS-linux-windows.txt"
+          )
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; uploading/overwriting Linux & Windows assets..."
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            draft_flag="--draft"
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRAFT" = "false" ]; then
+              draft_flag=""
+            fi
+            echo "Creating release $tag (${draft_flag:-published})..."
+            gh release create "$tag" "${files[@]}" \
+              $draft_flag \
+              --title "$tag" \
+              --generate-notes
+          fi

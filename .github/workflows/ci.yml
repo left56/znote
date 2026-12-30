@@ -1,0 +1,138 @@
+name: CI (Linux & Windows)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+
+      - name: Run unit tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+
+      - name: Cross-vet Linux and Windows targets
+        if: runner.os == 'Linux'
+        run: |
+          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Cross-vetting $os/$arch..."
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go vet ./...
+          done
+
+  build-clients:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            binary: znote
+            ldflags: -s -w
+            ext: tar.gz
+          - goos: linux
+            goarch: arm64
+            binary: znote
+            ldflags: -s -w
+            ext: tar.gz
+          - goos: windows
+            goarch: amd64
+            binary: znote.exe
+            ldflags: -s -w -H=windowsgui
+            ext: zip
+          - goos: windows
+            goarch: arm64
+            binary: znote.exe
+            ldflags: -s -w -H=windowsgui
+            ext: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+
+      - name: Build and package client
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          BINARY: ${{ matrix.binary }}
+          LDFLAGS: ${{ matrix.ldflags }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          pkg_dir="dist/znote-${GOOS}-${GOARCH}"
+          archive="znote-ci-${GOOS}-${GOARCH}.${EXT}"
+          mkdir -p "$pkg_dir"
+
+          go build -trimpath -ldflags="$LDFLAGS" -o "$pkg_dir/$BINARY" ./cmd/znote
+          cp README.md "$pkg_dir/README.md"
+          cp internal/fonts/assets/LICENSE.txt "$pkg_dir/LICENSE-MapleMono.txt"
+
+          if [ "$EXT" = "tar.gz" ]; then
+            tar -czf "dist/$archive" -C dist "znote-${GOOS}-${GOARCH}"
+          else
+            (cd dist && zip -qr "$archive" "znote-${GOOS}-${GOARCH}")
+          fi
+
+          (cd dist && sha256sum "$archive" > "SHA256SUMS-${GOOS}-${GOARCH}.txt")
+          ls -lh "dist/$archive" "dist/SHA256SUMS-${GOOS}-${GOARCH}.txt"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: znote-${{ matrix.goos }}-${{ matrix.goarch }}
+          retention-days: 14
+          path: |
+            dist/znote-ci-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.ext }}
+            dist/SHA256SUMS-${{ matrix.goos }}-${{ matrix.goarch }}.txt

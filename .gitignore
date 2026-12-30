@@ -1,16 +1,39 @@
-# 编译产物
+# 编译与打包产物
 /bin/
+/dist/
 /znote
+/znote-test
 /phase1-probe
 /screenshot-gen
 *.exe
 *.app/
+*.tar.gz
+*.zip
+*.dmg
+SHA256SUMS*
 
-# 本地运行数据与临时文件
-.znote-data/
-*.tmp
-.DS_Store
-
-# 测试覆盖率
+# 测试覆盖率与性能分析产物
 *.out
+*.test
+*.prof
+*.pprof
 coverage.html
+
+# 本地运行数据、临时文件与系统/编辑器文件
+.znote-data*/
+.znote-test*/
+*.tmp
+*.bak
+*.log
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 早期 POC 探针与评估报告文档（保留 docs/screenshots/ 供 README 展示）
+/cmd/phase1-probe/
+/docs/*.md
